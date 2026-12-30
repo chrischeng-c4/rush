@@ -27,6 +27,7 @@ const CALLS: &[(&str, &str, bool)] = &[
 
 struct Rig {
     dir: PathBuf,
+    base: String,
     daemon: Child,
     requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
@@ -140,6 +141,7 @@ impl Rig {
             .expect("spawn rush --daemon");
         let rig = Rig {
             dir,
+            base,
             daemon,
             requests,
             stop,
@@ -174,6 +176,8 @@ impl Rig {
             .current_dir(&self.dir)
             .env("PATH", path)
             .env("RUSH_DAEMON_DIR", self.dir.join("d"))
+            .env("RUSH_GH_API_BASE", &self.base)
+            .env("RUSH_GLAB_API_BASE", format!("{}/api/v4", self.base))
             .stdin(Stdio::null());
         for (k, v) in env {
             cmd.env(k, v);

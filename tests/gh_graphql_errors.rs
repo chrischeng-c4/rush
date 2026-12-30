@@ -33,6 +33,7 @@ struct Reply {
 
 struct Rig {
     dir: PathBuf,
+    base: String,
     daemon: Child,
     reply: Arc<Mutex<Reply>>,
     requests: Arc<Mutex<Vec<String>>>,
@@ -87,7 +88,7 @@ impl Rig {
         let daemon = common::command(common::RUSH)
             .args(["--daemon", "--dir"])
             .arg(&daemon_dir)
-            .env("RUSH_GH_API_BASE", base)
+            .env("RUSH_GH_API_BASE", &base)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -95,6 +96,7 @@ impl Rig {
             .expect("spawn rush --daemon");
         let rig = Rig {
             dir,
+            base,
             daemon,
             reply,
             requests,
@@ -131,6 +133,7 @@ impl Rig {
                 format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
             )
             .env("RUSH_DAEMON_DIR", self.dir.join("d"))
+            .env("RUSH_GH_API_BASE", &self.base)
             .env("RUSH_TEST_NATIVE_STUB_DIR", self.dir.join("bin"))
             .env("GH_TOKEN", "fake-token")
             .env_remove("GH_HOST")

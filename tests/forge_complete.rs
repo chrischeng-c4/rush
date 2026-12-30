@@ -237,6 +237,8 @@ impl Rig {
             .env("PATH", self.stand_ins.path())
             .env("RUSH_TEST_NATIVE_STUB_DIR", self.stand_ins.dir())
             .env("RUSH_DAEMON_DIR", &self.dir.0)
+            .env("RUSH_GH_API_BASE", &self.api.base)
+            .env("RUSH_GLAB_API_BASE", &self.api.base)
             .env("GH_TOKEN", "fake-token")
             .env("GITLAB_TOKEN", "fake-token")
             .stdin(Stdio::null())
@@ -381,7 +383,7 @@ fn api_paginate_stops_at_the_reply_size_limit() {
 }
 
 #[test]
-fn a_reply_that_takes_too_long_uses_the_original_program() {
+fn a_reply_that_takes_too_long_does_not_repeat_the_read() {
     for program in ["gh", "glab"] {
         let rig = Rig::new(|path, base| match page_of(path) {
             1 => linked("[1]", base, "/items?page=2"),
@@ -391,9 +393,10 @@ fn a_reply_that_takes_too_long_uses_the_original_program() {
             &format!("{program} api --paginate items"),
             &[("RUSH_TEST_RPC_TIMEOUT_MS", "1500")],
         );
+        assert_failed(&rig, &out, 2);
         let what = describe(&rig, &out);
-        assert_eq!(rig.runs(), 1, "{what}");
-        assert_eq!(stdout(&out), "", "{what}");
+        assert_eq!(out.status.code(), Some(1), "{what}");
+        assert_eq!(rig.api.requests(), ["/items", "/items?page=2"], "{what}");
     }
 }
 

@@ -882,6 +882,11 @@ fn read_fallback_replies_require_proof_before_local_execution() {
         (r#"{"ok":false,"error":"busy"}"#, true),
         (r#"{"ok":false,"error":"upgrading"}"#, true),
         (r#"{"ok":false,"error":"unknown reply"}"#, false),
+        (r#"{"fallback":true,"read_started":false}"#, false),
+        (
+            r#"{"ok":false,"error":"unknown reply","read_started":false}"#,
+            false,
+        ),
         (
             r#"{"ok":false,"error":"upgrading","read_started":true}"#,
             false,

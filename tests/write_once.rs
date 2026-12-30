@@ -246,6 +246,7 @@ fn dead_socket(path: &Path) {
 struct Client {
     dir: Dir,
     stand_ins: common::StandIns,
+    local_api: Api,
 }
 
 impl Client {
@@ -253,7 +254,12 @@ impl Client {
         let dir = Dir::new();
         let stand_ins = common::StandIns::install(&dir.0.join("bin"), &["gh", "glab"]);
         std::fs::write(dir.0.join("input.json"), r#"{"a":1}"#).unwrap();
-        Client { dir, stand_ins }
+        let local_api = Api::start(|_, _| Answer::Reply(500, "unexpected local request"));
+        Client {
+            dir,
+            stand_ins,
+            local_api,
+        }
     }
 
     fn command(&self, script: &str, env: &[(&str, &str)]) -> std::process::Command {
@@ -267,6 +273,8 @@ impl Client {
             .env("PATH", self.stand_ins.path())
             .env("RUSH_TEST_NATIVE_STUB_DIR", self.stand_ins.dir())
             .env("RUSH_DAEMON_DIR", &self.dir.0)
+            .env("RUSH_GH_API_BASE", &self.local_api.base)
+            .env("RUSH_GLAB_API_BASE", &self.local_api.base)
             .env("GH_TOKEN", "fake-token")
             .env("GITLAB_TOKEN", "fake-token")
             .stdin(Stdio::null())
@@ -293,6 +301,10 @@ fn stderr(out: &Output) -> String {
 
 #[track_caller]
 fn assert_unknown_outcome(client: &Client, out: &Output, what: &str) {
+    assert!(
+        client.local_api.seen.lock().unwrap().is_empty(),
+        "{what}: repeated locally"
+    );
     assert_eq!(client.runs(), 0, "{what}: ran the original program again");
     assert_ne!(out.status.code(), Some(0), "{what}");
     assert!(stderr(out).contains(NOTE), "{what}: {}", stderr(out));
@@ -417,6 +429,8 @@ fn a_read_does_not_repeat_an_unknown_or_incomplete_reply() {
         "",
         "{}\n",
         "{\"ok\":true,\"fallback\":true}\n",
+        "{\"fallback\":true,\"read_started\":false}\n",
+        "{\"ok\":false,\"error\":\"unknown reply\",\"read_started\":false}\n",
         "{\"ok\":true,\"exit_code\":0}\n",
     ] {
         for script in READS {
@@ -425,6 +439,26 @@ fn a_read_does_not_repeat_an_unknown_or_incomplete_reply() {
             let out = client.run(script);
             assert_ne!(out.status.code(), Some(0), "{script}: {}", stderr(&out));
             assert_eq!(client.runs(), 0, "{script}");
+            assert!(client.local_api.seen.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_known_read_fallback_still_runs_the_original_once() {
+    for reply in [
+        "{\"ok\":false,\"error\":\"unknown op\"}\n",
+        "{\"ok\":false,\"error\":\"busy\"}\n",
+        "{\"ok\":true,\"fallback\":true,\"read_started\":false}\n",
+        "{\"ok\":true,\"fallback\":true,\"read_started\":true}\n",
+    ] {
+        for script in READS {
+            let client = Client::new();
+            fake_daemon(&client.dir.0, reply);
+            let out = client.run(script);
+            assert_eq!(out.status.code(), Some(0), "{script}: {}", stderr(&out));
+            assert_eq!(client.runs(), 1, "{script}");
+            assert!(client.local_api.seen.lock().unwrap().is_empty());
         }
     }
 }
@@ -434,6 +468,8 @@ fn a_write_does_not_repeat_an_unproven_fallback() {
     for reply in [
         "{\"ok\":true,\"fallback\":true}\n",
         "{\"ok\":false,\"error\":\"unknown reply\"}\n",
+        "{\"fallback\":true,\"write_may_have_happened\":false}\n",
+        "{\"ok\":false,\"error\":\"unknown reply\",\"write_may_have_happened\":false}\n",
         "{\"ok\":true,\"fallback\":true,\"write_may_have_happened\":true}\n",
     ] {
         for script in [GH_WRITES[0], GLAB_WRITES[5]] {

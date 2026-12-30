@@ -301,6 +301,7 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
         // glab sends a token only to a known host (gitlab.com, GITLAB_HOST, config.yml).
         ("GITLAB_HOST", "gitlab.example.com"),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
+        ("RUSH_GLAB_API_BASE", &server.base_url),
         ("HANGAR_SESSION_ID", "glab-dbg"),
         ("PATH", path_env.as_str()),
         ("HOME", home_empty.to_str().unwrap()),
@@ -557,6 +558,7 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
         // glab sends a token only to a known host (gitlab.com, GITLAB_HOST, config.yml).
         ("GITLAB_HOST", "gitlab.example.com"),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
+        ("RUSH_GLAB_API_BASE", &server.base_url),
         ("PATH", path_env.as_str()),
         ("HOME", home_empty.to_str().unwrap()),
         ("GLAB_TOKEN", "glpat-FROM_GLAB_TOKEN"),
@@ -579,6 +581,7 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
     .unwrap();
     let env_cfg = [
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
+        ("RUSH_GLAB_API_BASE", &server.base_url),
         ("PATH", path_env.as_str()),
         ("GLAB_CONFIG_DIR", cfg_dir.to_str().unwrap()),
     ];
@@ -597,6 +600,7 @@ fn glab_daemon_mock_server_read_write_parity_and_redaction() {
         // glab sends a token only to a known host (gitlab.com, GITLAB_HOST, config.yml).
         ("GITLAB_HOST", "gitlab.example.com"),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
+        ("RUSH_GLAB_API_BASE", &server.base_url),
         ("PATH", path_env.as_str()),
         ("GLAB_CONFIG_DIR", empty_cfg.to_str().unwrap()),
     ];
@@ -668,12 +672,22 @@ fn glab_transparent_fallbacks_and_rush_external_without_network() {
     make_executable(&fake_glab);
     let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
 
-    // Start daemon with debug tracing enabled (no mock server needed for fallback checks!)
-    let daemon = DaemonGuard::start(&dir, &[("PATH", &path_env)]);
+    // A local endpoint is kept even for forms that should send no request.
+    let Some(server) = MockServer::start(mock_reply) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = DaemonGuard::start(
+        &dir,
+        &[
+            ("PATH", &path_env),
+            ("RUSH_GLAB_API_BASE", &server.base_url),
+        ],
+    );
     let _ = daemon.rpc("{\"op\":\"set_debug\",\"session_id\":\"fb-dbg\",\"enabled\":true}");
 
     let env = [
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
+        ("RUSH_GLAB_API_BASE", &server.base_url),
         ("HANGAR_SESSION_ID", "fb-dbg"),
         ("PATH", path_env.as_str()),
         ("GITLAB_TOKEN", "glpat-TEST_SECRET"),
@@ -728,6 +742,7 @@ fn glab_transparent_fallbacks_and_rush_external_without_network() {
 
     thread::sleep(Duration::from_millis(120));
     let st = daemon.rpc("{\"op\":\"status\"}");
+    assert!(server.take_recorded().is_empty());
     daemon.stop();
 
     assert_no_secret_leak(&dir, &st, "glpat-TEST_SECRET");
@@ -741,6 +756,9 @@ fn glab_transparent_fallbacks_and_rush_external_without_network() {
 #[test]
 fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
     let dir = unique_dir("guard");
+    let Some(server) = MockServer::start(mock_reply) else {
+        return common::skipped("no loopback");
+    };
     let repo_dir = dir.join("repo");
     std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
 
@@ -786,7 +804,8 @@ fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
             .current_dir(&repo_dir)
             .env("GUARD_LOG", &log_file)
             .env("HOME", &dir)
-            .env_remove("RUSH_DAEMON_DIR")
+            .env("RUSH_DAEMON_DIR", dir.join("no-daemon"))
+            .env("RUSH_GLAB_API_BASE", &server.base_url)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -844,5 +863,6 @@ fn glab_guard_blocks_api_delete_and_allows_safe_glab_ops() {
         );
     }
 
+    assert!(server.take_recorded().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -240,6 +240,10 @@ impl Rig {
             .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
             .env("RUSH_DAEMON_DIR", self.dir.join("d"))
             .stdin(Stdio::null());
+        if let Some(server) = &self.server {
+            cmd.env("RUSH_GH_API_BASE", &server.base)
+                .env("RUSH_GLAB_API_BASE", format!("{}/api/v4", server.base));
+        }
         cmd.output().expect("run rush")
     }
 

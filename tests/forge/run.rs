@@ -566,6 +566,11 @@ impl Rig {
             .env("HTTP_PROXY", DEAD_PROXY)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("RUSH_DAEMON_DIR", self.sandbox.dir("daemon"))
+            .env("RUSH_GH_API_BASE", &self.server.base_url)
+            .env(
+                "RUSH_GLAB_API_BASE",
+                format!("{}/api/v4", self.server.base_url),
+            )
             .env("RUSH_TEST_NATIVE_STUB_DIR", &bin);
         if case.tool == "gh" {
             cmd.env("GH_CONFIG_DIR", self.sandbox.dir("gh"))

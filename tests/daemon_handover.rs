@@ -431,6 +431,8 @@ fn a_candidate_that_is_killed_leaves_the_list_for_the_next_daemon() {
 #[test]
 fn a_request_that_waits_at_the_stop_is_refused_and_not_dropped() {
     let mut daemon = Daemon::new("queued");
+    let (base, count) = api();
+    use_api(&mut daemon, base);
     daemon.start();
     daemon.signal(libc::SIGSTOP);
     let mut state = 0;
@@ -451,6 +453,7 @@ fn a_request_that_waits_at_the_stop_is_refused_and_not_dropped() {
     // "Not run": the client may run the original program, and nothing is left unsure.
     assert!(reply.contains("\"ok\":false"), "{reply:?}");
     daemon.wait_exit();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -579,15 +582,20 @@ fn finish_a_request_at_the_stop(daemon: &mut Daemon, mut client: UnixStream) -> 
 #[test]
 fn a_request_that_is_still_being_sent_at_the_stop_is_refused() {
     let mut daemon = Daemon::new("large-request");
+    let (base, count) = api();
+    use_api(&mut daemon, base);
     daemon.start();
     let client = daemon.connect();
     let replies = finish_a_request_at_the_stop(&mut daemon, client);
     assert_eq!(replies, "{\"ok\":false,\"error\":\"upgrading\"}\n");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn a_second_request_that_is_still_being_sent_at_the_stop_is_refused() {
     let mut daemon = Daemon::new("second-request");
+    let (base, count) = api();
+    use_api(&mut daemon, base);
     daemon.start();
     let mut client = daemon.connect();
     writeln!(client, r#"{{"op":"set_gate","limit":3}}"#).unwrap();
@@ -596,6 +604,7 @@ fn a_second_request_that_is_still_being_sent_at_the_stop_is_refused() {
     assert!(first.contains("\"ok\":true"), "{first}");
     let replies = finish_a_request_at_the_stop(&mut daemon, client);
     assert_eq!(replies, "{\"ok\":false,\"error\":\"upgrading\"}\n");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
 }
 
 /// A connection whose requests are all answered gets no further line: the reply to
@@ -646,14 +655,19 @@ fn use_api(daemon: &mut Daemon, base: String) {
 }
 
 /// `gh` of rush, on a `PATH` that has no original `gh`.
-fn gh(daemon: &Daemon) -> Child {
+fn gh(daemon: &Daemon, base: &str, script: &str) -> Child {
+    assert!(base.starts_with("http://127.0.0.1:"));
     common::command(common::RUSH)
         .env_clear()
         .env("HOME", &daemon.dir)
         .env("RUSH_DAEMON_DIR", &daemon.dir)
         .env("PATH", &daemon.dir)
         .env("GH_TOKEN", "test")
-        .args(["-c", "gh api rate_limit"])
+        .env("RUSH_GH_API_BASE", base)
+        .env("GH_CONFIG_DIR", daemon.dir.join("gh"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -677,12 +691,14 @@ fn a_gh_request_to_a_prepared_daemon_waits_for_the_successor() {
     use_api(&mut daemon, base);
     daemon.start();
     assert!(daemon.prepare().contains("\"ok\":true"));
-    let mut client = gh(&daemon);
+    let (caller_base, caller_count) = api();
+    let mut client = gh(&daemon, &caller_base, "gh api rate_limit");
     sleep(Duration::from_millis(300));
     assert!(client.try_wait().unwrap().is_none(), "it did not wait");
     daemon.shut_down();
     daemon.successor();
     assert_served_once(client, &count);
+    assert_eq!(caller_count.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -692,19 +708,32 @@ fn a_gh_request_between_the_daemons_waits_for_the_successor() {
     use_api(&mut daemon, base);
     daemon.start();
     daemon.hand_over();
-    let mut client = gh(&daemon);
+    let (caller_base, caller_count) = api();
+    let mut client = gh(&daemon, &caller_base, "gh api rate_limit");
     sleep(Duration::from_millis(300));
     assert!(client.try_wait().unwrap().is_none(), "it did not wait");
     daemon.successor();
     assert_served_once(client, &count);
+    assert_eq!(caller_count.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn a_gh_request_without_a_handover_does_not_wait() {
     let daemon = Daemon::new("gh-alone");
+    let (base, count) = api();
     let start = Instant::now();
-    let out = gh(&daemon).wait_with_output().unwrap();
+    assert_served_once(gh(&daemon, &base, "gh api rate_limit"), &count);
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    let (base, count) = api();
+    let start = Instant::now();
+    let out = gh(&daemon, &base, "gh api --slurp rate_limit")
+        .wait_with_output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(127));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("command not found"));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 
@@ -712,10 +741,11 @@ fn a_gh_request_without_a_handover_does_not_wait() {
 #[test]
 fn a_write_without_a_reply_is_not_sent_again() {
     let daemon = Daemon::new("gh-lost");
+    let (api_base, api_count) = api();
     let marker = daemon.dir.join("upgrading");
     fs::write(&marker, format!("pid {}", std::process::id())).unwrap();
     let listener = UnixListener::bind(daemon.dir.join("rpc.sock")).unwrap();
-    let requests = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -723,7 +753,7 @@ fn a_write_without_a_reply_is_not_sent_again() {
             BufReader::new(stream.unwrap())
                 .read_line(&mut line)
                 .unwrap();
-            seen.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(line);
         }
     });
     let out = common::command(common::RUSH)
@@ -732,11 +762,21 @@ fn a_write_without_a_reply_is_not_sent_again() {
         .env("RUSH_DAEMON_DIR", &daemon.dir)
         .env("PATH", &daemon.dir)
         .env("GH_TOKEN", "test")
+        .env("RUSH_GH_API_BASE", &api_base)
+        .env("GH_CONFIG_DIR", daemon.dir.join("gh"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["-c", "gh issue comment 1 -R owner/repo --body text"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("may already have happened"), "{error}");
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains(r#""op":"gh_write_v2""#));
+    assert!(requests[0].contains(r#""kind":"issue_comment""#));
+    assert_ne!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert_eq!(api_count.load(Ordering::SeqCst), 0);
 }

@@ -121,6 +121,7 @@ fn run_rush_gh(
     daemon_dir: &Path,
     path_env: &str,
     cwd: &Path,
+    api_base: &str,
     token: &str,
     extra_env: &[(&str, &str)],
 ) -> std::process::Output {
@@ -133,6 +134,7 @@ fn run_rush_gh(
             path_env.split(':').next().unwrap(),
         )
         .env("RUSH_DAEMON_DIR", daemon_dir)
+        .env("RUSH_GH_API_BASE", api_base)
         .env("GH_TOKEN", token)
         .env("HANGAR_SESSION_ID", "gh-write-sess");
     for (k, v) in extra_env {
@@ -218,6 +220,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -245,6 +248,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -267,6 +271,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -297,6 +302,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -351,6 +357,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -380,6 +387,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -400,6 +408,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -440,6 +449,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &git_work,
+        &server.base_url,
         token,
         &[],
     );
@@ -471,6 +481,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -501,6 +512,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -517,6 +529,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -549,6 +562,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -579,6 +593,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -604,6 +619,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -626,6 +642,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -643,6 +660,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -673,6 +691,7 @@ fn gh_write_commands_parity_against_mock_server() {
         &dir,
         &path_env,
         &work,
+        &server.base_url,
         token,
         &[],
     );
@@ -803,7 +822,7 @@ fn gh_write_interactive_and_ambiguous_forms_fallback_cleanly() {
     ];
 
     for (cmd, extra) in fallback_cases {
-        let out = run_rush_gh(cmd, &dir, &path_env, &work, token, extra);
+        let out = run_rush_gh(cmd, &dir, &path_env, &work, base, token, extra);
         assert!(
             out.status.success(),
             "fallback case `{cmd}` failed: stderr={}",
