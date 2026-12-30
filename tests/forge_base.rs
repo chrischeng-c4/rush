@@ -884,10 +884,158 @@ fn check_api_jq(rig: &Rig, command: &str, status: i32, stdout: &str, paths: &[&s
             "{context}"
         );
         assert!(
-            sent.iter().all(|r| r.method == "GET"
-                && r.header("authorization") == Some("Bearer fake-token-not-real")),
+            sent.iter().all(
+                |r| r.method == (if r.path == "/graphql" { "POST" } else { "GET" })
+                    && r.header("authorization") == Some("Bearer fake-token-not-real")
+            ),
             "{context}"
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_formats_each_top_level_result_without_changing_nested_values() {
+    for (body, filter, expected) in [
+        ("null", ".", "\n"),
+        (
+            r#"{"value":null,"empty":"","literal":"null","nested":[null,{"n":null}]}"#,
+            ".missing, .value, .empty, empty, .literal, .nested",
+            "\n\n\nnull\n[null,{\"n\":null}]\n",
+        ),
+        ("null", "empty", ""),
+        ("null", r#""null""#, "null\n"),
+        ("{}", "[.missing]", "[null]\n"),
+        ("{}", "{a:.missing}", "{\"a\":null}\n"),
+    ] {
+        let rig = jq_pages(&[("200 OK", body)]);
+        check_api_jq(
+            &rig,
+            &format!("gh api jq --jq '{filter}'"),
+            0,
+            expected,
+            &["/jq"],
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_keeps_blank_lines_across_pages() {
+    for (pages, expected) in [
+        ([("200 OK", "null"), ("200 OK", r#""null""#)], "\nnull\n"),
+        ([("204 No Content", ""), ("200 OK", "null")], "\n"),
+        ([("200 OK", "null"), ("200 OK", "null")], "\n\n"),
+    ] {
+        let rig = jq_pages(&pages);
+        check_api_jq(
+            &rig,
+            "gh api jq --paginate --jq '.'",
+            0,
+            expected,
+            &["/jq", "/jq?page=2"],
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_uses_the_same_format_for_existing_non_rest_reads() {
+    const ITEM: &str = r#"{"number":17,"title":"fixture","closed_at":null,"merged_at":null,"head":{"sha":"deadbeef"}}"#;
+    let rig = Rig::with_reply(|req| {
+        let path = req.path.split('?').next().unwrap();
+        match path {
+            "/repos/acme/demo/issues/17" | "/repos/acme/demo/pulls/17" => Reply::new("200 OK", ITEM),
+            "/repos/acme/demo/issues" | "/repos/acme/demo/pulls" => Reply::new("200 OK", format!("[{ITEM}]")),
+            "/repos/acme/demo/commits/deadbeef/check-runs" => Reply::new("200 OK", r#"{"check_runs":[{"name":"fixture","status":"completed","conclusion":"success"}]}"#),
+            "/repos/acme/demo/commits/deadbeef/status" => Reply::new("200 OK", r#"{"statuses":[]}"#),
+            "/graphql" => {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.body, r#"{"query":"query Q { viewer { name login } }"}"#);
+                Reply::new("200 OK", r#"{"data":{"viewer":{"name":null,"login":"fixture"}}}"#)
+            }
+            _ => Reply::new("404 Not Found", "{}"),
+        }
+    }).expect("isolated HTTP endpoint");
+    for (command, expected, paths) in [
+        ("gh api graphql -f 'query=query Q { viewer { name login } }' --jq '.data.viewer.name,.data.viewer.login,.missing'", "\nfixture\n\n", &["/graphql"][..]),
+        ("gh issue view 17 -R acme/demo --json title --jq '.missing,.title,.missing'", "\nfixture\n\n", &["/repos/acme/demo/issues/17"][..]),
+        ("gh issue view 17 -R acme/demo --json closedAt --jq '.closedAt'", "\n", &["/repos/acme/demo/issues/17"][..]),
+        ("gh issue list -R acme/demo --limit 2 --json title --jq '.[] | .missing,.title'", "\nfixture\n", &["/repos/acme/demo/issues?state=open&per_page=100"][..]),
+        ("gh pr view 17 -R acme/demo --json mergedAt --jq '.mergedAt'", "\n", &["/repos/acme/demo/pulls/17"][..]),
+        ("gh pr list -R acme/demo --limit 2 --json title --jq '.[] | .missing,.title'", "\nfixture\n", &["/repos/acme/demo/pulls?state=open&per_page=2"][..]),
+        ("gh pr checks 17 -R acme/demo --json name --jq '.[] | .missing,.name'", "\nfixture\n", &["/repos/acme/demo/pulls/17", "/repos/acme/demo/commits/deadbeef/check-runs?per_page=100", "/repos/acme/demo/commits/deadbeef/status?per_page=100"][..]),
+    ] {
+        check_api_jq(&rig, command, 0, expected, paths);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_command_substitution_removes_trailing_blank_lines() {
+    let rig = jq_pages(&[("200 OK", r#"[null,"left",null,"right",null]"#)]);
+    let local = MockServer::start(|_| Reply::new("200 OK", "unexpected-client-read"))
+        .expect("isolated client endpoint");
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for (dir, base) in [
+        (rig.sub("no-daemon"), &rig.server.base_url),
+        (daemon.dir.display().to_string(), &local.base_url),
+    ] {
+        let out = rig.run(
+            &rig.rush_first(),
+            r#"v=$(gh api jq --jq '.[]'); s=$?; printf "<%s>\n" "$v"; exit "$s""#,
+            &[("RUSH_DAEMON_DIR", &dir), ("RUSH_GH_API_BASE", base)],
+        );
+        assert_eq!(
+            text(&out),
+            (Some(0), "<\nleft\n\nright>\n".into(), String::new())
+        );
+        assert_eq!(rig.sent().len(), 1);
+        assert!(local.take_recorded().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_versioned_daemon_contract_preserves_legacy_operations() {
+    let rig = jq_pages(&[("200 OK", "null")]);
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for op in ["gh_read", "gh_read_v2", "gh_read_v3", "gh_read_jq"] {
+        let req = format!(
+            r#"{{"op":"{op}","kind":"api","endpoint":"jq","host":"github.com","token":"fake-token-not-real","jq":".","jq_output_version":1,"proxy":{{"http":"","https":"","bypass":""}}}}"#
+        );
+        let reply = daemon.rpc(&req);
+        assert!(
+            reply.contains(r#""exit_code":0"#) && reply.contains(r#""stdout":"\n""#),
+            "{op}: {reply}"
+        );
+        assert_eq!(rig.sent().len(), 1);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_rejects_unknown_versions_and_unsupported_shapes_before_http() {
+    let rig = jq_pages(&[("200 OK", "null")]);
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for (kind, fields) in [
+        ("api", r#","jq":".""#),
+        ("api", r#","jq":".","jq_output_version":2"#),
+        ("api", r#","jq":".","jq_output_version":"1""#),
+        ("api", r#","jq":".","jq_output_version":1.5"#),
+        ("api", r#","jq_output_version":1"#),
+        ("api", r#","jq":"sort_by(.)","jq_output_version":1"#),
+        ("pr_diff", r#","jq":".","jq_output_version":1"#),
+    ] {
+        let req = format!(
+            r#"{{"op":"gh_read_jq","kind":"{kind}","endpoint":"jq","host":"github.com","token":"fake-token-not-real"{fields},"proxy":{{"http":"","https":"","bypass":""}}}}"#
+        );
+        let reply = daemon.rpc(&req);
+        assert!(
+            reply.contains(r#""fallback":true"#) && reply.contains(r#""read_started":false"#),
+            "{reply}"
+        );
+        assert!(rig.sent().is_empty());
     }
 }
 
@@ -1266,7 +1414,8 @@ fn api_jq_does_not_give_a_new_contract_to_an_old_daemon() {
                 .unwrap();
             let mut request = String::new();
             BufReader::new(&mut stream).read_line(&mut request).unwrap();
-            let new = request.contains(r#""op":"gh_read_v3""#);
+            let new = request.contains(r#""op":"gh_read_jq""#)
+                && request.contains(r#""jq_output_version":1"#);
             if !new {
                 // Old daemon understands v2 but might silently join scalar pages.
                 writeln!(
