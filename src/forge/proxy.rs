@@ -84,7 +84,11 @@ fn ordinary_proxy(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
-    let authority = value.strip_prefix("http://").unwrap_or(value);
+    let authority = match value.split_once("://") {
+        Some((scheme, authority)) if scheme.eq_ignore_ascii_case("http") => authority,
+        Some(_) => return false,
+        None => value,
+    };
     let authority = authority.strip_suffix('/').unwrap_or(authority);
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let Some((host, tail)) = v6.split_once(']') else {
