@@ -2471,4 +2471,156 @@ bar
         assert!(loaded_dir.is_none());
         assert_eq!(reason_dir, "config-file");
     }
+
+    #[test]
+    fn system_config_nosystem_still_checks_homebrew_installation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = UnitTempDir::new("brew-nosystem");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+        let prefix = tmp.path.join("brew");
+        let other = tmp.path.join("other");
+        let bin = prefix.join("bin");
+        let git = bin.join("git");
+        let target = prefix.join("Cellar/git/2.49/bin/git");
+        let wrong_target = other.join("Cellar/git/2.49/bin/git");
+        write_exec(&target);
+        write_exec(&wrong_target);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(prefix.join("etc")).unwrap();
+        // Malformed files must not be opened when skipping system config.
+        let system = prefix.join("etc/gitconfig");
+        std::fs::write(&system, "[malformed").unwrap();
+        let prefixes = [prefix.to_str().unwrap()];
+        let ctx = SystemConfigContext {
+            is_macos: true,
+            xcode_select_link: &tmp.path.join("missing"),
+            apple_dev_roots: &[],
+            homebrew_prefixes: &prefixes,
+            allow_synthetic_apple: true,
+            ignore_process_env: true,
+        };
+        let vars = [
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                system.to_str().unwrap().to_string(),
+            ),
+        ];
+        let load = |program: &Path, ctx| {
+            let env = EnvView {
+                exported: &[],
+                temp: &vars,
+                git_program: Some(program),
+            };
+            stage("command");
+            let loaded = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx));
+            (loaded.is_some(), crate::git::fallback::reason())
+        };
+
+        symlink("../Cellar/git/2.49/bin/git", &git).unwrap();
+        assert!(
+            load(&git, ctx).0,
+            "confirmed installation must remain native"
+        );
+        std::fs::remove_file(&git).unwrap();
+
+        write_exec(&git);
+        let copied = load(&git, ctx);
+        std::fs::remove_file(&git).unwrap();
+
+        symlink(&wrong_target, &git).unwrap();
+        let wrong_link = load(&git, ctx);
+        std::fs::remove_file(&git).unwrap();
+
+        symlink(&target, &git).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let nonexec = load(&git, ctx);
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(&git).unwrap();
+        std::fs::remove_dir(&bin).unwrap();
+
+        std::fs::create_dir_all(other.join("bin")).unwrap();
+        symlink("../Cellar/git/2.49/bin/git", other.join("bin/git")).unwrap();
+        symlink(other.join("bin"), &bin).unwrap();
+        let redirected = load(&git, ctx);
+
+        let stand_in = tmp.path.join("stand-in/bin/git");
+        write_exec(&stand_in);
+        assert!(
+            load(&stand_in, ctx).0,
+            "debug test program must remain usable"
+        );
+        let unknown = load(
+            &stand_in,
+            SystemConfigContext {
+                allow_synthetic_apple: false,
+                ..ctx
+            },
+        );
+
+        for result in [copied, wrong_link, nonexec, redirected, unknown] {
+            assert_eq!(
+                result,
+                (false, "config-file"),
+                "unknown installation cannot be used"
+            );
+        }
+    }
+
+    #[test]
+    fn system_config_nosystem_still_checks_selected_apple_tools() {
+        use std::os::unix::fs::symlink;
+        let tmp = UnitTempDir::new("apple-nosystem");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+        let link = tmp.path.join("xcode_select_link");
+        let dev = tmp.path.join("Test.app/Contents/Developer");
+        write_exec(&dev.join("usr/bin/git"));
+        std::fs::create_dir_all(dev.join("Platforms")).unwrap();
+        std::fs::create_dir_all(dev.join("Toolchains/XcodeDefault.xctoolchain")).unwrap();
+        std::fs::write(dev.join("../Info.plist"), "<?xml version=\"1.0\"?>").unwrap();
+        let system = dev.join("usr/share/git-core/gitconfig");
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, "[malformed").unwrap();
+        let ctx = SystemConfigContext {
+            is_macos: true,
+            xcode_select_link: &link,
+            apple_dev_roots: &[],
+            homebrew_prefixes: &[],
+            allow_synthetic_apple: true,
+            ignore_process_env: true,
+        };
+        let vars = [
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                system.to_str().unwrap().to_string(),
+            ),
+            ("DEVELOPER_DIR".to_string(), String::new()),
+            ("SDKROOT".to_string(), String::new()),
+        ];
+        let env = EnvView {
+            exported: &[],
+            temp: &vars,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        let load = || {
+            stage("command");
+            let loaded = GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx));
+            (loaded.is_some(), crate::git::fallback::reason())
+        };
+        let missing = load();
+        symlink(tmp.path.join("missing"), &link).unwrap();
+        let dangling = load();
+        std::fs::remove_file(&link).unwrap();
+        symlink(&dev, &link).unwrap();
+        assert!(
+            load().0,
+            "valid selected tools must remain native without reading config"
+        );
+        assert_eq!([missing, dangling], [(false, "config-file"); 2]);
+    }
 }
