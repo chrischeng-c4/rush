@@ -14,6 +14,7 @@ const CURL_GLOBAL_DEFAULT: c_long = 3;
 
 const CURLOPT_WRITEDATA: c_int = 10001;
 const CURLOPT_URL: c_int = 10002;
+const CURLOPT_PROXY: c_int = 10004;
 const CURLOPT_ERRORBUFFER: c_int = 10010;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_POSTFIELDS: c_int = 10015;
@@ -33,6 +34,7 @@ const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
 const CURLOPT_TIMEOUT_MS: c_int = 155;
 const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
 const CURLOPT_PIPEWAIT: c_int = 237;
+const CURLOPT_NOPROXY: c_int = 10177;
 const CURLOPT_CAINFO_BLOB: c_int = 40309;
 const CURL_BLOB_COPY: libc::c_uint = 1;
 
@@ -224,6 +226,7 @@ pub struct CurlClient {
     may_have_written: bool,
     /// An HTTP transfer may have started during the read command.
     read_started: bool,
+    forge_proxy: Option<crate::forge::proxy::ProxyPolicy>,
 }
 
 impl Drop for CurlClient {
@@ -324,8 +327,22 @@ impl CurlClient {
                 writing: false,
                 may_have_written: false,
                 read_started: false,
+                forge_proxy: None,
             })
         }
+    }
+
+    /// Scope the explicit proxy options to one forge command. Other callers
+    /// continue to use the process environment and libcurl's defaults.
+    pub(crate) fn with_forge_proxy<T>(
+        &mut self,
+        policy: crate::forge::proxy::ProxyPolicy,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.forge_proxy = Some(policy);
+        let result = f(self);
+        self.forge_proxy = None;
+        result
     }
 
     /// Start a read command, which can make more than one HTTP request.
@@ -495,6 +512,18 @@ impl CurlClient {
 
         unsafe {
             (self.lib.easy_reset)(self.easy);
+            if let Some(policy) = &self.forge_proxy {
+                let (proxy, bypass) = policy.for_url(url).ok_or("unsupported forge transport")?;
+                let proxy = CString::new(proxy).map_err(|_| "invalid forge proxy")?;
+                let bypass = CString::new(bypass).map_err(|_| "invalid forge proxy bypass")?;
+                // libcurl copies both strings. Setting even the empty values
+                // keeps it from reading the executing process's environment.
+                if (self.lib.easy_setopt)(self.easy, CURLOPT_PROXY, proxy.as_ptr()) != 0
+                    || (self.lib.easy_setopt)(self.easy, CURLOPT_NOPROXY, bypass.as_ptr()) != 0
+                {
+                    return Err("cannot apply forge proxy configuration".into());
+                }
+            }
             let timeout = api
                 .as_ref()
                 .map_or(30_000, |v| v.timeout_ms.clamp(1, 30000));

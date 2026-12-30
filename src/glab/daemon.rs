@@ -79,7 +79,11 @@ pub fn handle_glab_write(
         .iter()
         .find_map(|g| (g.write)(kind, req, &api_base, token.as_deref(), client))
         .unwrap_or_else(fallback_json);
-    warn_if_applied(res, client.end_write())
+    let may_have_written = client.end_write();
+    crate::forge::exec::mark_write_fallback(
+        warn_if_applied(res, may_have_written),
+        may_have_written,
+    )
 }
 
 pub(in crate::glab) fn resolve_cached_token(

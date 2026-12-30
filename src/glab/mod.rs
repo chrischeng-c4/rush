@@ -52,6 +52,7 @@ fn env_lookup(vars: &HashMap<String, Var>, temp: &[(String, String)], key: &str)
 }
 
 /// 請求在 daemon 的操作名稱。
+#[cfg(any(test, not(target_os = "macos")))]
 fn op_of(parsed: &Request) -> &'static str {
     if parsed.write {
         "glab_write"
@@ -145,7 +146,21 @@ pub fn try_run_glab(
         .or_else(|| env_lookup(vars, temp, "GLAB_TOKEN").filter(|s| !s.is_empty()))
         .unwrap_or_default();
 
+    #[cfg(not(target_os = "macos"))]
     let op = op_of(&parsed);
+    #[cfg(target_os = "macos")]
+    let op = {
+        let Some(policy) = crate::forge::proxy::ProxyPolicy::from_caller(&Ctx { cwd, vars, temp })
+        else {
+            return Some(crate::forge::proxy::config_error());
+        };
+        parsed.fields.push(("proxy".into(), policy.into_json()));
+        if parsed.write {
+            "glab_write_v2"
+        } else {
+            "glab_read_v2"
+        }
+    };
     parsed.fields.push(("op".into(), Json::Str(op.into())));
     parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
@@ -170,11 +185,13 @@ pub fn try_run_glab(
 fn local(req: &Json) -> Option<Json> {
     let mut client = crate::curl_ffi::CurlClient::new().ok()?;
     let cache = Default::default();
-    Some(if req.get_str("op") == Some("glab_write") {
-        daemon::handle_glab_write(req, &mut client, &cache)
-    } else {
-        daemon::handle_glab_read(req, &mut client, &cache)
-    })
+    Some(crate::forge::proxy::run(req, &mut client, |client| {
+        if exec::logical_op(req.get_str("op").unwrap_or("")) == "glab_write" {
+            daemon::handle_glab_write(req, client, &cache)
+        } else {
+            daemon::handle_glab_read(req, client, &cache)
+        }
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]

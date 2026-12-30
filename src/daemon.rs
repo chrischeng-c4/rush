@@ -226,7 +226,8 @@ mod imp {
                             if curl_client.is_none() {
                                 curl_client = CurlClient::new().ok();
                             }
-                            let op = req.get_str("op").unwrap_or("");
+                            let op =
+                                crate::forge::exec::logical_op(req.get_str("op").unwrap_or(""));
                             let resp = if matches!(op, "gws_read" | "kubectl_read" | "gcloud_read")
                                 && !crate::google::daemon_transport_supported()
                             {
@@ -241,16 +242,18 @@ mod imp {
                                 )
                             } else {
                                 match curl_client.as_mut() {
-                                    Some(c) if op == "gh_write" => {
-                                        gh::handle_gh_write(&req, c, &pool.token_cache)
-                                    }
-                                    Some(c) if op == "glab_read" => {
-                                        glab::handle_glab_read(&req, c, &pool.glab_token_cache)
-                                    }
-                                    Some(c) if op == "glab_write" => {
-                                        glab::handle_glab_write(&req, c, &pool.glab_token_cache)
-                                    }
-                                    Some(c) => gh::handle_gh_read(&req, c, &pool.token_cache),
+                                    Some(c) => crate::forge::proxy::run(&req, c, |c| match op {
+                                        "gh_write" => {
+                                            gh::handle_gh_write(&req, c, &pool.token_cache)
+                                        }
+                                        "glab_read" => {
+                                            glab::handle_glab_read(&req, c, &pool.glab_token_cache)
+                                        }
+                                        "glab_write" => {
+                                            glab::handle_glab_write(&req, c, &pool.glab_token_cache)
+                                        }
+                                        _ => gh::handle_gh_read(&req, c, &pool.token_cache),
+                                    }),
                                     None => {
                                         let reply = Json::Object(vec![
                                             ("ok".into(), Json::Bool(true)),
@@ -259,7 +262,7 @@ mod imp {
                                         if matches!(op, "gh_read" | "glab_read") {
                                             crate::forge::exec::mark_read_fallback(reply, false)
                                         } else {
-                                            reply
+                                            crate::forge::exec::mark_write_fallback(reply, false)
                                         }
                                     }
                                 }
@@ -1253,6 +1256,7 @@ mod imp {
                     false
                 }
                 "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
+                | "gh_read_v2" | "gh_write_v2" | "glab_read_v2" | "glab_write_v2"
                 | "kubectl_read" | "gws_read" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
@@ -1396,6 +1400,7 @@ mod imp {
                     }
                 }
                 "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
+                | "gh_read_v2" | "gh_write_v2" | "glab_read_v2" | "glab_write_v2"
                 | "kubectl_read" | "gws_read" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);

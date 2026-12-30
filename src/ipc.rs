@@ -881,23 +881,57 @@ pub(crate) fn rpc_attempt(
 /// `Some(Err)`: the request left and no usable reply came back, so it may have run.
 /// Forge reads without an original use the stricter policy below.
 pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result<Json, String>> {
-    rpc_once_with_read_policy(dir, req, timeout_ms, false)
+    rpc_once_with_policy(dir, req, timeout_ms, FallbackPolicy::Original)
 }
 
-/// Without an original, a forge read may run locally only if HTTP did not start.
-pub(crate) fn rpc_read_without_original(
+/// A changed forge wire operation may fall back on explicit evidence only.
+pub(crate) fn rpc_forge(
     dir: &Path,
     req: &Json,
     timeout_ms: i32,
+    write: bool,
+    has_original: bool,
 ) -> Option<Result<Json, String>> {
-    rpc_once_with_read_policy(dir, req, timeout_ms, true)
+    let policy = if write {
+        FallbackPolicy::Write
+    } else if has_original {
+        FallbackPolicy::KnownRead
+    } else {
+        FallbackPolicy::UnstartedRead
+    };
+    rpc_once_with_policy(dir, req, timeout_ms, policy)
 }
 
-fn rpc_once_with_read_policy(
+#[derive(Clone, Copy)]
+enum FallbackPolicy {
+    Original,
+    UnstartedRead,
+    KnownRead,
+    Write,
+}
+
+impl FallbackPolicy {
+    fn before_execution(self, resp: &Json) -> bool {
+        match self {
+            Self::Original => true,
+            Self::Write => write_not_applied(resp),
+            Self::UnstartedRead | Self::KnownRead => read_not_started(resp),
+        }
+    }
+
+    fn allows_fallback(self, resp: &Json) -> bool {
+        self.before_execution(resp)
+            || (matches!(self, Self::KnownRead)
+                && explicit_fallback(resp)
+                && resp.get_bool("read_started") == Some(true))
+    }
+}
+
+fn rpc_once_with_policy(
     dir: &Path,
     req: &Json,
     timeout_ms: i32,
-    require_unstarted_read: bool,
+    policy: FallbackPolicy,
 ) -> Option<Result<Json, String>> {
     // The marker of a folder that others can write to is not waited for.
     if !trusted_daemon_dir(dir) {
@@ -909,8 +943,7 @@ fn rpc_once_with_read_policy(
         let mut sent = false;
         match rpc_attempt(dir, req, timeout_ms, &mut sent) {
             Ok(resp)
-                if resp.get_str("error") == Some("upgrading")
-                    && (!require_unstarted_read || read_not_started(&resp)) =>
+                if resp.get_str("error") == Some("upgrading") && policy.before_execution(&resp) =>
             {
                 None
             }
@@ -926,8 +959,8 @@ fn rpc_once_with_read_policy(
         if resp.get_str("reason") == Some("login") {
             send_forge_no_login(dir, req);
         }
-        if require_unstarted_read && !read_not_started(&resp) {
-            return Some(Err("daemon read may have started".into()));
+        if !policy.allows_fallback(&resp) {
+            return Some(Err("daemon execution may have started".into()));
         }
         return None;
     }
@@ -941,26 +974,38 @@ fn rpc_once_with_read_policy(
 /// accept only the fixed replies known to precede execution of the read.
 fn read_not_started(resp: &Json) -> bool {
     match resp.get("read_started") {
-        Some(Json::Bool(false)) => true,
+        Some(Json::Bool(false)) => explicit_fallback(resp) || fixed_pre_execution_refusal(resp),
         Some(_) => false,
-        None => {
-            (resp.get_bool("ok") == Some(true)
-                && resp.get_bool("fallback") == Some(true)
-                && resp.get_str("reason") == Some("login"))
-                || (resp.get_bool("ok") == Some(false)
-                    && matches!(
-                        resp.get_str("error"),
-                        Some("unknown op" | "busy" | "invalid json" | "upgrading")
-                    ))
-        }
+        None => fixed_pre_execution_refusal(resp),
     }
+}
+
+fn write_not_applied(resp: &Json) -> bool {
+    match resp.get("write_may_have_happened") {
+        Some(Json::Bool(false)) => explicit_fallback(resp) || fixed_pre_execution_refusal(resp),
+        Some(_) => false,
+        None => fixed_pre_execution_refusal(resp),
+    }
+}
+
+fn explicit_fallback(resp: &Json) -> bool {
+    resp.get_bool("ok") == Some(true) && resp.get_bool("fallback") == Some(true)
+}
+
+fn fixed_pre_execution_refusal(resp: &Json) -> bool {
+    (explicit_fallback(resp) && resp.get_str("reason") == Some("login"))
+        || (resp.get_bool("ok") == Some(false)
+            && matches!(
+                resp.get_str("error"),
+                Some("unknown op" | "busy" | "invalid json" | "upgrading")
+            ))
 }
 
 /// The daemon had no login for a `gh` / `glab` request: count it (issue 341).
 fn send_forge_no_login(dir: &Path, req: &Json) {
-    let command = match req.get_str("op") {
-        Some("gh_read" | "gh_write") => "gh",
-        Some("glab_read" | "glab_write") => "glab",
+    let command = match crate::forge::exec::logical_op(req.get_str("op").unwrap_or("")) {
+        "gh_read" | "gh_write" => "gh",
+        "glab_read" | "glab_write" => "glab",
         _ => return,
     };
     let msg = format!(r#"{{"ev":"forge","command":"{command}","reason":"login"}}"#);

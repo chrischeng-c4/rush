@@ -102,7 +102,11 @@ pub fn handle_gh_write(
         .iter()
         .find_map(|g| (g.write)(kind, req, &api_base, token.as_deref(), client))
         .unwrap_or_else(fallback_json);
-    warn_if_applied(res, client.end_write())
+    let may_have_written = client.end_write();
+    crate::forge::exec::mark_write_fallback(
+        warn_if_applied(res, may_have_written),
+        may_have_written,
+    )
 }
 
 /// Entries kept by the stored-token cache, and how long one is used.

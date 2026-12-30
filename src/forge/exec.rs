@@ -102,6 +102,17 @@ pub fn build(groups: &[&Group], args: &[String], ctx: &Ctx) -> Option<Request> {
     }
 }
 
+/// A changed wire operation cannot be silently accepted by an older daemon.
+pub(crate) fn logical_op(op: &str) -> &str {
+    match op {
+        "gh_read_v2" => "gh_read",
+        "gh_write_v2" => "gh_write",
+        "glab_read_v2" => "glab_read",
+        "glab_write_v2" => "glab_write",
+        _ => op,
+    }
+}
+
 pub struct ExecResult {
     pub status: i32,
     pub stdout: Vec<u8>,
@@ -134,27 +145,23 @@ pub fn send(
     }
     let dir = ipc::daemon_dir(None);
     let timeout = ipc::forge_timeout_ms();
-    let reply = if !write && !has_original {
-        ipc::rpc_read_without_original(&dir, req, timeout)
-    } else {
-        ipc::rpc_once(&dir, req, timeout)
-    };
+    let reply = ipc::rpc_forge(&dir, req, timeout, write, has_original);
     match reply {
-        Some(Ok(reply)) => {
-            if !write
-                && (reply.get_i64("exit_code").is_none()
-                    || reply.get_str("stdout").is_none()
-                    || reply.get_str("stderr").is_none())
-            {
-                return None;
-            }
-            return Some(result(&reply));
+        Some(Ok(reply))
+            if reply.get_i64("exit_code").is_some()
+                && reply.get_str("stdout").is_some()
+                && reply.get_str("stderr").is_some() =>
+        {
+            return Some(result(&reply))
         }
-        Some(Err(e)) if write => {
-            let stderr = format!(
-                "rush: no complete reply from rush --daemon ({e})\n{}",
-                ipc::WRITE_MAY_HAVE_HAPPENED
-            );
+        // Without an original keep the established command-not-found result.
+        // With an original, an uncertain reply must not cause a second read.
+        Some(_) if !write && !has_original => return None,
+        Some(_) => {
+            let mut stderr = String::from("rush: no complete reply from rush --daemon\n");
+            if write {
+                stderr.push_str(ipc::WRITE_MAY_HAVE_HAPPENED);
+            }
             return Some(ExecResult {
                 status: 1,
                 stdout: Vec::new(),
@@ -162,9 +169,7 @@ pub fn send(
                 local: false,
             });
         }
-        // An uncertain native read cannot start again in the client.
-        Some(Err(_)) if !has_original => return None,
-        Some(Err(_)) | None => {}
+        None => {}
     }
     if has_original {
         return None;
@@ -184,6 +189,31 @@ pub(crate) fn mark_read_fallback(mut reply: Json, started: bool) -> Json {
     }
     if let Json::Object(fields) = &mut reply {
         fields.push(("read_started".into(), Json::Bool(started)));
+    }
+    reply
+}
+
+/// A write fallback may be run by another executor only when no write may
+/// have taken effect. An ambiguous outcome gets the normal warning instead.
+#[cfg(target_os = "macos")]
+pub(crate) fn mark_write_fallback(mut reply: Json, may_have_written: bool) -> Json {
+    if reply.get_bool("fallback") != Some(true) {
+        return reply;
+    }
+    if may_have_written {
+        return Json::Object(vec![
+            ("ok".into(), Json::Bool(true)),
+            ("fallback".into(), Json::Bool(false)),
+            ("exit_code".into(), Json::Int(1)),
+            ("stdout".into(), Json::Str(String::new())),
+            (
+                "stderr".into(),
+                Json::Str(ipc::WRITE_MAY_HAVE_HAPPENED.into()),
+            ),
+        ]);
+    }
+    if let Json::Object(fields) = &mut reply {
+        fields.push(("write_may_have_happened".into(), Json::Bool(false)));
     }
     reply
 }

@@ -61,6 +61,7 @@ fn env_lookup(vars: &HashMap<String, Var>, temp: &[(String, String)], key: &str)
 }
 
 /// 請求在 daemon 的操作名稱。
+#[cfg(any(test, not(target_os = "macos")))]
 fn op_of(parsed: &Request) -> &'static str {
     if parsed.write {
         "gh_write"
@@ -123,7 +124,21 @@ pub fn try_run_gh(
         pick(["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"])
     };
 
+    #[cfg(not(target_os = "macos"))]
     let op = op_of(&parsed);
+    #[cfg(target_os = "macos")]
+    let op = {
+        let Some(policy) = crate::forge::proxy::ProxyPolicy::from_caller(&Ctx { cwd, vars, temp })
+        else {
+            return Some(crate::forge::proxy::config_error());
+        };
+        parsed.fields.push(("proxy".into(), policy.into_json()));
+        if parsed.write {
+            "gh_write_v2"
+        } else {
+            "gh_read_v2"
+        }
+    };
     parsed.fields.push(("op".into(), Json::Str(op.into())));
     parsed.fields.push(("host".into(), Json::Str(host)));
     if !token.is_empty() {
@@ -152,11 +167,13 @@ pub fn try_run_gh(
 fn local(req: &Json) -> Option<Json> {
     let mut client = crate::curl_ffi::CurlClient::new().ok()?;
     let cache = Default::default();
-    Some(if req.get_str("op") == Some("gh_write") {
-        daemon::handle_gh_write(req, &mut client, &cache)
-    } else {
-        daemon::handle_gh_read(req, &mut client, &cache)
-    })
+    Some(crate::forge::proxy::run(req, &mut client, |client| {
+        if exec::logical_op(req.get_str("op").unwrap_or("")) == "gh_write" {
+            daemon::handle_gh_write(req, client, &cache)
+        } else {
+            daemon::handle_gh_read(req, client, &cache)
+        }
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]
