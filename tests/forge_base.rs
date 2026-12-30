@@ -894,6 +894,465 @@ fn check_api_jq(rig: &Rig, command: &str, status: i32, stdout: &str, paths: &[&s
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_uses_the_original_wire_escape_before_evaluation() {
+    for (body, expected) in [
+        (r#""A\u001bB""#, "A^[B\n"),
+        (r#""A\u001BB""#, "A^[B\n"),
+        (r#""A\\u001bB""#, "A\\^[B\n"),
+        (r#""A\\\\u001bB""#, "A\\\\^[B\n"),
+        (r#""A\\u001cB""#, "A\\^\\B\n"),
+        (r#""A\u005cu001bB""#, "A\\u001bB\n"),
+        (r#""A\\\u0075001bB""#, "A\\u001bB\n"),
+        (r#""A\u005c\u0075001bB""#, "A\\u001bB\n"),
+        (r#""A\\U001bB""#, "A\\U001bB\n"),
+        (r#""A\u001bFB""#, "A^[FB\n"),
+        (
+            r#""A\u0008\u000c\u0009\u000a\u000b\u000dB""#,
+            "A^H^L\t\n\x0b\rB\n",
+        ),
+        (r#""A\b\f\t\n\rB""#, "A\x08\x0c\t\n\rB\n"),
+        (r#""A\u0080\u009b\u009fB""#, "A^@^[^_B\n"),
+        ("\"A\u{80}\u{9b}\u{9f}B\"", "A^@^[^_B\n"),
+        (r#""A\u007f\ufeff\ud800B""#, "A\u{7f}\u{feff}\u{fffd}B\n"),
+    ] {
+        let rig = jq_pages(&[("200 OK", body)]);
+        check_api_jq(&rig, "gh api jq --jq '.'", 0, expected, &["/jq"]);
+    }
+    // Cover the complete escape ranges, including their boundaries and exceptions.
+    let mut wire = String::from("\"");
+    let mut expected = String::new();
+    for cp in (0u8..=31).chain(0x7f..=0x9f) {
+        use std::fmt::Write;
+        write!(wire, "\\u{cp:04x}").unwrap();
+        if matches!(cp, 0..=8 | 12 | 14..=31 | 0x80..=0x9f) {
+            expected.push('^');
+            expected.push(((cp & 0x1f) + b'@') as char);
+        } else {
+            expected.push(cp as char);
+        }
+    }
+    wire.push('"');
+    expected.push('\n');
+    let rig = jq_pages(&[("200 OK", &wire)]);
+    check_api_jq(&rig, "gh api jq --jq '.'", 0, &expected, &["/jq"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_transforms_keys_and_values_before_filter_but_not_filter_literals() {
+    for (body, filter, expected) in [
+        (r#""A\u001bB""#, "length", "4\n"),
+        (r#""A\u001bB""#, r#". == "A\u001bB""#, "false\n"),
+        (r#""A\u001bB""#, r#". == "A^[B""#, "true\n"),
+        (r#"{"A\u001bB":"yes"}"#, r#".["A^[B"]"#, "yes\n"),
+        (r#"{"A\u001bB":"yes"}"#, r#".["A\u001bB"]"#, "\n"),
+        (
+            r#"{"\u001b":"first","^[":"last"}"#,
+            ".",
+            "{\"^[\":\"last\"}\n",
+        ),
+        (
+            r#"{"^[":"first","\u001b":"last"}"#,
+            ".",
+            "{\"^[\":\"last\"}\n",
+        ),
+        (r#"{"\u0000":"first","\u0080":"last"}"#, "length", "1\n"),
+        (r#"{"\u0000":"first","\u0080":"last"}"#, ".[]", "last\n"),
+        ("null", r#""A\u001bB""#, "A\x1bB\n"),
+        ("null", r#"["A\u001bB"]"#, "[\"A\\u001bB\"]\n"),
+    ] {
+        let rig = jq_pages(&[("200 OK", body)]);
+        check_api_jq(
+            &rig,
+            &format!("gh api jq --jq '{filter}'"),
+            0,
+            expected,
+            &["/jq"],
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_rejects_invalid_original_bytes_before_another_page() {
+    for malformed in [
+        &b"\"A\x9bB\""[..],
+        b"\"A\xed\xa0\x80B\"",
+        b"\"A\x1bB\"",
+        b"\"A\0B\"",
+        b"\xef\xbb\xbf\"A\"",
+        br#""A\u001GB""#,
+        b"01",
+        b"1.",
+        br#""A" "B""#,
+    ] {
+        let malformed = malformed.to_vec();
+        let rig = Rig::with_reply(move |req| {
+            if req.path.ends_with("?page=2") {
+                return Reply::new("200 OK", r#""second""#);
+            }
+            let mut reply = Reply::bytes("200 OK", malformed.clone());
+            reply.headers = page_reply(req, 2).headers;
+            reply
+        })
+        .expect("isolated HTTP endpoint");
+        check_api_jq(&rig, "gh api jq --paginate --jq '.'", 1, "", &["/jq"]);
+    }
+    let rig = Rig::with_reply(|req| {
+        if req.path.ends_with("?page=2") {
+            let mut reply = Reply::bytes("200 OK", b"\"A\x9bB\"".to_vec());
+            reply.headers = page_reply(req, 3).headers;
+            reply
+        } else if req.path.ends_with("?page=3") {
+            Reply::new("200 OK", r#""third""#)
+        } else {
+            let mut reply = Reply::new("200 OK", r#""first""#);
+            reply.headers = page_reply(req, 2).headers;
+            reply
+        }
+    })
+    .expect("isolated HTTP endpoint");
+    check_api_jq(
+        &rig,
+        "gh api jq --paginate --jq '.'",
+        1,
+        "",
+        &["/jq", "/jq?page=2"],
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn check_gh_jq_typed_input(field: &'static str, expected: &str) {
+    let item = format!(r#"{{"title":"{field}","head":{{"sha":"deadbeef"}}}}"#);
+    let rig = Rig::with_reply(move |req| {
+        match req.path.split('?').next().unwrap() {
+            "/repos/acme/demo/issues/17" | "/repos/acme/demo/pulls/17" => Reply::new("200 OK", item.clone()),
+            "/repos/acme/demo/issues" | "/repos/acme/demo/pulls" => Reply::new("200 OK", format!("[{item}]")),
+            "/repos/acme/demo/commits/deadbeef/check-runs" => Reply::new(
+                "200 OK",
+                format!(r#"{{"check_runs":[{{"name":"{field}","status":"completed","conclusion":"success"}}]}}"#),
+            ),
+            "/repos/acme/demo/commits/deadbeef/status" => Reply::new("200 OK", r#"{"statuses":[]}"#),
+            "/graphql" => {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.body, r#"{"query":"query Q { viewer { name } }"}"#);
+                Reply::new("200 OK", format!(r#"{{"data":{{"viewer":{{"name":"{field}"}}}}}}"#))
+            }
+            _ => Reply::new("404 Not Found", "{}"),
+        }
+    }).expect("isolated HTTP endpoint");
+    for (command, paths) in [
+        (
+            "gh issue view 17 -R acme/demo --json title --jq '.title'",
+            &["/repos/acme/demo/issues/17"][..],
+        ),
+        (
+            "gh issue list -R acme/demo --limit 2 --json title --jq '.[].title'",
+            &["/repos/acme/demo/issues?state=open&per_page=100"][..],
+        ),
+        (
+            "gh pr view 17 -R acme/demo --json title --jq '.title'",
+            &["/repos/acme/demo/pulls/17"][..],
+        ),
+        (
+            "gh pr list -R acme/demo --limit 2 --json title --jq '.[].title'",
+            &["/repos/acme/demo/pulls?state=open&per_page=2"][..],
+        ),
+        (
+            "gh pr checks 17 -R acme/demo --json name --jq '.[].name'",
+            &[
+                "/repos/acme/demo/pulls/17",
+                "/repos/acme/demo/commits/deadbeef/check-runs?per_page=100",
+                "/repos/acme/demo/commits/deadbeef/status?per_page=100",
+            ][..],
+        ),
+    ] {
+        check_api_jq(&rig, command, 0, expected, paths);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_typed_reads_sanitize_the_original_wire_before_projection() {
+    check_gh_jq_typed_input(
+        r#"A\u001bB|A\\u001bB|A\u005cu001bB"#,
+        "A^[B|A\\^[B|A\\u001bB\n",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_valid_surrogate_escapes_are_decoded_as_in_gh() {
+    const FIELD: &str = r#"\ud800|\udc00|\ud800\u0041|\ud800\ud801|\udc00\ud800|\ud83d\ude00|\ud800\u001b|\ud800\ud83d\ude00|\ud83d\ude00\udc00|\ud800\u005cu001b"#;
+    const OUTPUT: &str = "�|�|�A|��|��|😀|�^[|�😀|😀�|�\\u001b\n";
+    let body = format!("\"{FIELD}\"");
+    let rig = jq_pages(&[("200 OK", &body)]);
+    check_api_jq(&rig, "gh api jq --jq '.'", 0, OUTPUT, &["/jq"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_typed_legal_surrogate_escapes_are_not_rejected() {
+    const FIELD: &str = r#"\ud800|\udc00|\ud800\u0041|\ud800\ud801|\udc00\ud800|\ud83d\ude00|\ud800\u001b|\ud800\ud83d\ude00|\ud83d\ude00\udc00|\ud800\u005cu001b"#;
+    check_gh_jq_typed_input(FIELD, "�|�|�A|��|��|😀|�^[|�😀|😀�|�\\u001b\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_rejects_a_leading_bom_on_any_page() {
+    for first in [true, false] {
+        let rig = Rig::with_reply(move |req| {
+            let is_first = !req.path.contains('?');
+            let mut reply = if is_first == first {
+                Reply::bytes("200 OK", b"\xef\xbb\xbf\"bom\"".to_vec())
+            } else {
+                Reply::new("200 OK", r#""ok""#)
+            };
+            if !req.path.ends_with("?page=3") {
+                reply.headers = page_reply(req, if is_first { 2 } else { 3 }).headers;
+            }
+            reply
+        })
+        .expect("isolated HTTP endpoint");
+        let paths = if first {
+            &["/jq"][..]
+        } else {
+            &["/jq", "/jq?page=2"][..]
+        };
+        check_api_jq(&rig, "gh api jq --paginate --jq '.'", 1, "", paths);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_typed_invalid_json_is_terminal_even_with_the_original() {
+    for value in [
+        &b"\"A\x9bB\""[..],
+        b"\"A\x1bB\"",
+        b"01",
+        b"1.",
+        br#""\u00GG""#,
+    ] {
+        let value = value.to_vec();
+        let rig = Rig::with_reply(move |req| {
+            let path = req.path.split('?').next().unwrap();
+            match path {
+                "/repos/acme/demo/issues/17" => {
+                    Reply::bytes("200 OK", [b"{\"title\":".as_slice(), &value, b"}"].concat())
+                }
+                "/repos/acme/demo/issues" | "/repos/acme/demo/pulls" => {
+                    let mut reply = Reply::bytes(
+                        "200 OK",
+                        [b"[{\"title\":".as_slice(), &value, b"}]"].concat(),
+                    );
+                    reply.headers = page_reply(req, 2).headers;
+                    reply
+                }
+                "/repos/acme/demo/pulls/17" => Reply::bytes(
+                    "200 OK",
+                    [
+                        b"{\"head\":{\"sha\":\"deadbeef\"},\"title\":".as_slice(),
+                        &value,
+                        b"}",
+                    ]
+                    .concat(),
+                ),
+                "/repos/acme/demo/commits/deadbeef/check-runs" => Reply::bytes(
+                    "200 OK",
+                    [b"{\"check_runs\":[{\"name\":".as_slice(), &value, b"}]}"].concat(),
+                ),
+                "/graphql" => {
+                    assert_eq!(req.method, "POST");
+                    Reply::bytes(
+                        "200 OK",
+                        [
+                            b"{\"data\":{\"viewer\":{\"name\":".as_slice(),
+                            &value,
+                            b"}}}",
+                        ]
+                        .concat(),
+                    )
+                }
+                _ => Reply::new("404 Not Found", "{}"),
+            }
+        })
+        .expect("isolated HTTP endpoint");
+        for (command, paths) in [
+            (
+                "gh issue view 17 -R acme/demo --json title --jq '.title'",
+                &["/repos/acme/demo/issues/17"][..],
+            ),
+            (
+                "gh issue list -R acme/demo --limit 2 --json title --jq '.[].title'",
+                &["/repos/acme/demo/issues?state=open&per_page=100"][..],
+            ),
+            (
+                "gh pr view 17 -R acme/demo --json title --jq '.title'",
+                &["/repos/acme/demo/pulls/17"][..],
+            ),
+            (
+                "gh pr list -R acme/demo --limit 2 --json title --jq '.[].title'",
+                &["/repos/acme/demo/pulls?state=open&per_page=2"][..],
+            ),
+            (
+                "gh pr checks 17 -R acme/demo --json name --jq '.[].name'",
+                &["/repos/acme/demo/pulls/17"][..],
+            ),
+        ] {
+            check_api_jq(&rig, command, 1, "", paths);
+        }
+    }
+    // An invalid second check response must stop before reading the statuses.
+    let rig = Rig::with_reply(|req| match req.path.split('?').next().unwrap() {
+        "/repos/acme/demo/pulls/17" => Reply::new("200 OK", r#"{"head":{"sha":"deadbeef"}}"#),
+        "/repos/acme/demo/commits/deadbeef/check-runs" => Reply::bytes(
+            "200 OK",
+            b"{\"check_runs\":[{\"name\":\"A\x9bB\"}]}".to_vec(),
+        ),
+        "/repos/acme/demo/commits/deadbeef/status" => Reply::new("200 OK", r#"{"statuses":[]}"#),
+        _ => Reply::new("404 Not Found", "{}"),
+    })
+    .expect("isolated HTTP endpoint");
+    check_api_jq(
+        &rig,
+        "gh pr checks 17 -R acme/demo --json name --jq '.[].name'",
+        1,
+        "",
+        &[
+            "/repos/acme/demo/pulls/17",
+            "/repos/acme/demo/commits/deadbeef/check-runs?per_page=100",
+        ],
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_graphql_reads_original_wire_before_evaluation() {
+    let rig = Rig::with_reply(|req| {
+        assert_eq!(req.path, "/graphql");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.body, r#"{"query":"query Q { viewer { name } }"}"#);
+        Reply::new(
+            "200 OK",
+            r#"{"data":{"viewer":{"name":"A\u001bB|A\\u001bB|A\u005cu001bB"}}}"#,
+        )
+    })
+    .expect("isolated HTTP endpoint");
+    let command = "gh api graphql -f 'query=query Q { viewer { name } }' --jq '.data.viewer.name'";
+    check_api_jq(&rig, command, 0, "A^[B|A\\^[B|A\\u001bB\n", &["/graphql"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_graphql_valid_surrogate_escapes_are_not_rejected() {
+    let rig = Rig::with_reply(|_| {
+        Reply::new(
+            "200 OK",
+            r#"{"data":{"viewer":{"name":"\ud800\u001b|\udc00|\ud83d\ude00"}}}"#,
+        )
+    })
+    .expect("isolated HTTP endpoint");
+    check_api_jq(
+        &rig,
+        "gh api graphql -f 'query=query Q { viewer { name } }' --jq '.data.viewer.name'",
+        0,
+        "�^[|�|😀\n",
+        &["/graphql"],
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_graphql_invalid_data_is_terminal_with_no_lossy_conversion() {
+    for bytes in [
+        &b"{\"data\":{\"viewer\":{\"name\":\"A\x9bB\"}}}"[..],
+        b"{\"data\":{\"viewer\":{\"name\":\"A\x1bB\"}}}",
+        b"{\"data\":{\"viewer\":{\"name\":01}}}",
+        b"\xef\xbb\xbf{\"data\":{\"viewer\":{\"name\":\"ok\"}}}",
+    ] {
+        let bytes = bytes.to_vec();
+        let rig = Rig::with_reply(move |req| {
+            assert_eq!(req.path, "/graphql");
+            assert_eq!(req.method, "POST");
+            Reply::bytes("200 OK", bytes.clone())
+        })
+        .expect("isolated HTTP endpoint");
+        check_api_jq(
+            &rig,
+            "gh api graphql -f 'query=query Q { viewer { name } }' --jq '.data.viewer.name'",
+            1,
+            "",
+            &["/graphql"],
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_keeps_raw_api_and_shell_jq_control_bytes_unchanged() {
+    let body = r#""A\u001bB""#;
+    let rig = jq_pages(&[("200 OK", body)]);
+    check_api_jq(&rig, "gh api jq", 0, body, &["/jq"]);
+    let out = rig.run(
+        &rig.rush_first(),
+        r#"printf '%s' '"A\u001bB"' | jq -r ."#,
+        &[("RUSH_TOOL_STRICT", "1")],
+    );
+    assert_eq!(text(&out), (Some(0), "A\x1bB\n".into(), String::new()));
+    assert!(rig.sent().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_limit_counts_raw_bytes_before_conversion() {
+    // Two pages shrink from more than the raw 16 MiB limit to six MiB of decoded text.
+    let body = format!("\"{}\"", r"\u001b".repeat(3 * 1024 * 1024 / 2));
+    let rig = jq_pages(&[("200 OK", &body), ("200 OK", &body)]);
+    let local = MockServer::start(|_| Reply::new("200 OK", "unexpected-client-read"))
+        .expect("isolated client endpoint");
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for (dir, base) in [
+        (rig.sub("no-daemon"), &rig.server.base_url),
+        (daemon.dir.display().to_string(), &local.base_url),
+    ] {
+        let out = rig.run(
+            &rig.rush_first(),
+            "gh api jq --paginate --jq 'length'",
+            &[("RUSH_DAEMON_DIR", &dir), ("RUSH_GH_API_BASE", base)],
+        );
+        assert_eq!((text(&out).0, out.stdout.len()), (Some(127), 0));
+        assert_eq!(rig.sent().len(), 2);
+        assert!(local.take_recorded().is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_jq_input_version_three_accepts_earlier_contracts() {
+    let rig = jq_pages(&[("200 OK", r#""A\u001bB""#)]);
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    for (op, version) in [
+        ("gh_read", 1),
+        ("gh_read_v2", 1),
+        ("gh_read_v3", 1),
+        ("gh_read_jq", 1),
+        ("gh_read_jq", 2),
+        ("gh_read_jq", 3),
+    ] {
+        let req = format!(
+            r#"{{"op":"{op}","kind":"api","endpoint":"jq","host":"github.com","token":"fake-token-not-real","jq":".","jq_output_version":{version},"proxy":{{"http":"","https":"","bypass":""}}}}"#
+        );
+        let reply = daemon.rpc(&req);
+        assert!(
+            reply.contains(r#""exit_code":0"#) && reply.contains(r#""stdout":"A^[B\n""#),
+            "{op} {version}: {reply}"
+        );
+        assert_eq!(rig.sent().len(), 1);
+    }
+}
+
+#[cfg(target_os = "macos")]
 const GH_STRING: &str = r#"A&<>\u2028\u2029\u007fB"#;
 #[cfg(target_os = "macos")]
 const GH_ENCODED_STRING: &str = "A\\u0026\\u003c\\u003e\\u2028\\u2029\u{7f}B";
@@ -933,8 +1392,7 @@ fn gh_jq_encodes_nested_strings_and_keys_as_gh_does() {
     let body =
         r#"{"value":"\\u2028 \\u0026 \" \\ 中文🙂","control":"\u0000\u0080","other":"\t\n\r"}"#;
     let rig = jq_pages(&[("200 OK", body)]);
-    // Existing JSON escape and C0/C1 input contracts are unchanged.
-    let expected = format!("{body}\n").replace(r"\u0080", "\u{80}");
+    let expected = format!("{body}\n").replace(r"\u0000\u0080", "^@^@");
     check_api_jq(&rig, "gh api jq --jq '.'", 0, &expected, &["/jq"]);
 }
 
@@ -1168,7 +1626,7 @@ fn gh_jq_rejects_unknown_versions_and_unsupported_shapes_before_http() {
     let daemon = read_daemon(&rig, &rig.server.base_url);
     for (kind, fields) in [
         ("api", r#","jq":".""#),
-        ("api", r#","jq":".","jq_output_version":3"#),
+        ("api", r#","jq":".","jq_output_version":4"#),
         ("api", r#","jq":".","jq_output_version":0"#),
         ("api", r#","jq":".","jq_output_version":2.0"#),
         ("api", r#","jq":".","jq_output_version":"1""#),
@@ -1572,7 +2030,7 @@ fn api_jq_does_not_give_a_new_contract_to_an_old_daemon() {
             let mut request = String::new();
             BufReader::new(&mut stream).read_line(&mut request).unwrap();
             let new = request.contains(r#""op":"gh_read_jq""#)
-                && request.contains(r#""jq_output_version":2"#);
+                && request.contains(r#""jq_output_version":3"#);
             if !new {
                 // Old daemon understands v2 but might silently join scalar pages.
                 writeln!(

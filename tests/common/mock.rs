@@ -33,6 +33,8 @@ pub struct Reply {
     pub status: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// Malformed UTF-8 fixtures need exact response bytes.
+    pub raw_body: Option<Vec<u8>>,
     /// 收到請求後不回應就關閉連線。
     pub hang_up: bool,
 }
@@ -43,7 +45,15 @@ impl Reply {
             status: status.to_string(),
             headers: Vec::new(),
             body: body.into(),
+            raw_body: None,
             hang_up: false,
+        }
+    }
+
+    pub fn bytes(status: &str, body: Vec<u8>) -> Reply {
+        Reply {
+            raw_body: Some(body),
+            ..Self::new(status, "")
         }
     }
 }
@@ -134,13 +144,15 @@ fn answer(stream: &mut (impl Read + Write), handler: &Handler, seen: &Mutex<Vec<
     } else {
         "Content-Type: application/json\r\n"
     };
-    let text = format!(
-        "HTTP/1.1 {}\r\n{kind}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+    let body = reply.raw_body.as_deref().unwrap_or(reply.body.as_bytes());
+    let head = format!(
+        "HTTP/1.1 {}\r\n{kind}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
         reply.status,
-        reply.body.len(),
-        reply.body
+        body.len(),
     );
-    let _ = stream.write_all(text.as_bytes());
+    if stream.write_all(head.as_bytes()).is_ok() {
+        let _ = stream.write_all(body);
+    }
 }
 
 impl MockServer {
