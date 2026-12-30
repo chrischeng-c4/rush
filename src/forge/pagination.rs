@@ -1,5 +1,74 @@
 //! Link headers shared by the two forge API readers.
 
+use crate::curl_ffi::same_origin;
+
+/// The original `api` commands append ordinary relative links to their API
+/// base, including its path prefix. Absolute links keep the existing policy.
+/// A relative continuation is safe only before any foreign redirect hop.
+pub(crate) fn api_next_url(next: &str, api_base: &str, relative_allowed: bool) -> Option<String> {
+    if same_origin(next, api_base) {
+        return Some(next.to_owned());
+    }
+    if !relative_allowed
+        || !ordinary_relative(next)
+        || api_base.contains(['?', '#', '\\'])
+        || api_base
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let url = format!(
+        "{}/{}",
+        api_base.trim_end_matches('/'),
+        next.strip_prefix('/').unwrap_or(next)
+    );
+    same_origin(&url, api_base).then_some(url)
+}
+
+fn ordinary_relative(uri: &str) -> bool {
+    let path = uri.split_once('?').map_or(uri, |(p, _)| p);
+    let first_segment = path.split('/').next().unwrap_or("");
+    !uri.is_empty()
+        && !path.starts_with("//")
+        && !first_segment.contains(':')
+        && !escaped(first_segment, b"3a")
+        && !escaped(path, b"2f")
+        && !escaped(path, b"5c")
+        && !path.split('/').any(dot_segment)
+        && valid_uri_bytes(uri)
+}
+
+fn escaped(s: &str, hex: &[u8; 2]) -> bool {
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1..].eq_ignore_ascii_case(hex))
+}
+
+fn dot_segment(s: &str) -> bool {
+    [".", "..", "%2e", "%2e%2e", ".%2e", "%2e."]
+        .iter()
+        .any(|dot| s.eq_ignore_ascii_case(dot))
+}
+
+/// Preserve encoded bytes and query punctuation. Reject malformed escapes,
+/// fragments, whitespace and characters outside path/query URI syntax.
+fn valid_uri_bytes(uri: &str) -> bool {
+    let mut bytes = uri.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+            {
+                return false;
+            }
+        } else if !b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/?".contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Keep the next URI exactly as received. An invalid or ambiguous Link header
 /// means that the reader cannot be sure it has the final page.
 pub(crate) fn next_link(headers: &[(String, String)]) -> Result<Option<&str>, ()> {

@@ -435,7 +435,7 @@ pub fn is_confirmed_graphql_mutation(q: &str) -> bool {
 mod exec {
     use super::super::daemon::*;
     use super::{is_confirmed_graphql_mutation, is_confirmed_graphql_query};
-    use crate::curl_ffi::{same_origin, CurlClient, HttpResponse};
+    use crate::curl_ffi::{CurlClient, HttpResponse};
     use crate::ipc::{self, Json};
 
     pub(super) fn read(
@@ -479,12 +479,15 @@ mod exec {
 
         let hdrs = base_headers(token, "application/vnd.github+json", &extra);
         let mut combined_out = String::new();
+        let mut relative_links_allowed = true;
 
         for _page in 0..MAX_API_PAGES {
-            let resp = match client.request("GET", &url, &hdrs, None) {
-                Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
-            };
+            let (resp, stayed_on_origin) =
+                match client.request_tracking_origin("GET", &url, &hdrs, None) {
+                    Ok(r) => r,
+                    Err(e) => return ok_result(1, String::new(), format!("gh: {e}\n")),
+                };
+            relative_links_allowed &= stayed_on_origin;
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
@@ -503,7 +506,16 @@ mod exec {
                 return ok_result(0, combined_out, String::new());
             }
             match crate::forge::pagination::next_link(&resp.headers) {
-                Ok(Some(next)) if same_origin(next, api_base) => url = next.to_owned(),
+                Ok(Some(next)) => {
+                    let Some(next_url) = crate::forge::pagination::api_next_url(
+                        next,
+                        api_base,
+                        relative_links_allowed,
+                    ) else {
+                        return fallback_json();
+                    };
+                    url = next_url;
+                }
                 Ok(None) => return ok_result(0, combined_out, String::new()),
                 _ => return fallback_json(),
             }

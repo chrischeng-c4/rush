@@ -359,6 +359,19 @@ impl CurlClient {
         req_headers: &[String],
         req_body: Option<&[u8]>,
     ) -> Result<HttpResponse, String> {
+        self.request_tracking_origin(method, url, req_headers, req_body)
+            .map(|(response, _)| response)
+    }
+
+    /// Return the response and whether every followed redirect stayed on the
+    /// initial origin. A return to it after a foreign hop does not reset this.
+    pub fn request_tracking_origin(
+        &mut self,
+        method: &str,
+        url: &str,
+        req_headers: &[String],
+        req_body: Option<&[u8]>,
+    ) -> Result<(HttpResponse, bool), String> {
         // Redirects are followed here, not by libcurl: libcurl keeps sending
         // custom headers (such as `PRIVATE-TOKEN`) to the next host. A 303
         // turns a write into a GET; 301/302/307/308 keep the method and body,
@@ -369,6 +382,7 @@ impl CurlClient {
         let mut url = url.to_string();
         let mut headers = req_headers.to_vec();
         let mut body = req_body;
+        let mut stayed_on_origin = true;
         for _ in 0..=MAX_REDIRECTS {
             let write = self.writing && method != "GET" && method != "HEAD";
             let result = self.transfer_raw(&method, &url, &headers, body, None);
@@ -382,7 +396,7 @@ impl CurlClient {
             let (resp, next) = result?;
             let Some(next) = next.filter(|_| matches!(resp.status, 301 | 302 | 303 | 307 | 308))
             else {
-                return Ok(resp);
+                return Ok((resp, stayed_on_origin));
             };
             if url_origin(&next).is_none() {
                 return Err("redirect to an unsupported location".into());
@@ -393,6 +407,7 @@ impl CurlClient {
                 headers.retain(|h| !header_named(h, "content-type"));
             }
             if !same_origin(&url, &next) {
+                stayed_on_origin = false;
                 if method != "GET" && method != "HEAD" {
                     return Err(WRITE_NOT_SENT.into());
                 }

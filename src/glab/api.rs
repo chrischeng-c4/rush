@@ -201,7 +201,7 @@ fn parse_typed_api_field(val: &str, cwd: &str) -> Option<Json> {
 #[cfg(target_os = "macos")]
 mod exec {
     use super::super::daemon::*;
-    use crate::curl_ffi::{same_origin, CurlClient};
+    use crate::curl_ffi::CurlClient;
     use crate::ipc::{self, Json};
 
     pub(super) fn read(
@@ -242,12 +242,15 @@ mod exec {
         };
         let hdrs = base_headers(token, &extra);
         let mut combined_out = String::new();
+        let mut relative_links_allowed = true;
 
         for _page in 0..MAX_API_PAGES {
-            let resp = match client.request("GET", &url, &hdrs, None) {
-                Ok(r) => r,
-                Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
-            };
+            let (resp, stayed_on_origin) =
+                match client.request_tracking_origin("GET", &url, &hdrs, None) {
+                    Ok(r) => r,
+                    Err(e) => return ok_result(1, String::new(), format!("glab: {e}\n")),
+                };
+            relative_links_allowed &= stayed_on_origin;
             if resp.status >= 400 {
                 return http_error_result(resp.status, &resp.body, &resp.headers);
             }
@@ -266,7 +269,16 @@ mod exec {
                 return ok_result(0, combined_out, String::new());
             }
             match crate::forge::pagination::next_link(&resp.headers) {
-                Ok(Some(next)) if same_origin(next, api_base) => url = next.to_owned(),
+                Ok(Some(next)) => {
+                    let Some(next_url) = crate::forge::pagination::api_next_url(
+                        next,
+                        api_base,
+                        relative_links_allowed,
+                    ) else {
+                        return fallback_json();
+                    };
+                    url = next_url;
+                }
                 Ok(None) => match extract_x_next_page(&resp.headers) {
                     Some(next_page) => url = set_query_param(&url, "page", &next_page),
                     None => return ok_result(0, combined_out, String::new()),
