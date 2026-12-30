@@ -41,6 +41,23 @@ fn write_exec(path: &Path, body: &str) {
 impl Rig {
     /// `hang_up`：伺服器收到請求後不回應就關閉連線。
     fn new(hang_up: bool) -> Option<Rig> {
+        Self::with_reply(move |req: &RecordedReq| {
+            if req.path.starts_with("/repos/acme/demo/pulls?") {
+                return Reply::new(
+                    "200 OK",
+                    r#"[{"number":1,"head":{"ref":"other"}},{"number":2,"head":{"ref":"feat/x"}}]"#,
+                );
+            }
+            let mut reply = Reply::new(
+                "201 Created",
+                r#"{"id":1,"iid":1,"number":1,"title":"from-the-server","html_url":"https://example.invalid/from-the-server","web_url":"https://example.invalid/from-the-server","body":"from-the-server"}"#,
+            );
+            reply.hang_up = hang_up;
+            reply
+        })
+    }
+
+    fn with_reply(handler: impl Fn(&RecordedReq) -> Reply + Send + Sync + 'static) -> Option<Rig> {
         let mut template = b"/tmp/rfb-XXXXXX\0".to_vec();
         assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
         template.pop();
@@ -68,20 +85,7 @@ impl Rig {
                 ),
             );
         }
-        let server = MockServer::start(move |req: &RecordedReq| {
-            if req.path.starts_with("/repos/acme/demo/pulls?") {
-                return Reply::new(
-                    "200 OK",
-                    r#"[{"number":1,"head":{"ref":"other"}},{"number":2,"head":{"ref":"feat/x"}}]"#,
-                );
-            }
-            let mut reply = Reply::new(
-                "201 Created",
-                r#"{"id":1,"iid":1,"number":1,"title":"from-the-server","html_url":"https://example.invalid/from-the-server","web_url":"https://example.invalid/from-the-server","body":"from-the-server"}"#,
-            );
-            reply.hang_up = hang_up;
-            reply
-        })?;
+        let server = MockServer::start(handler)?;
         Some(Rig { dir, server })
     }
 
@@ -586,5 +590,355 @@ fn a_substitution_uses_the_path_of_its_command() {
         assert_eq!(status, Some(0), "{script}: {stderr}");
         assert!(stdout.contains("from-the-server"), "{script}: {stdout}");
         assert_eq!(rig.sent().len(), 1, "{script}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+const PAGINATE: &[(&str, &str)] = &[
+    ("gh api --paginate repos/acme/demo", "authorization"),
+    ("glab api --paginate projects/1", "private-token"),
+];
+
+#[cfg(target_os = "macos")]
+fn read_daemon(rig: &Rig, base: &str) -> DaemonGuard {
+    let glab_base = format!("{base}/api/v4");
+    DaemonGuard::start(
+        &rig.dir.join("d"),
+        &[
+            ("PATH", SYSTEM),
+            ("HOME", &rig.sub("home")),
+            ("TMPDIR", &rig.sub("tmp")),
+            ("XDG_CONFIG_HOME", &rig.sub("xdg")),
+            ("RUSH_GH_API_BASE", base),
+            ("RUSH_GLAB_API_BASE", &glab_base),
+            ("RUSH_TEST_NATIVE_STUB_DIR", &rig.sub("stub")),
+        ],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn page_reply(req: &RecordedReq, page: usize) -> Reply {
+    let path = req.path.split('?').next().unwrap();
+    let url = format!("http://{}{path}?page={page}", req.header("host").unwrap());
+    let mut reply = Reply::new("200 OK", "first-page");
+    reply
+        .headers
+        .push(("Link".into(), format!("<{url}>; rel=\"next\"")));
+    reply
+}
+
+/// A partial read never starts over in the client when there is no original.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cross_origin_next_page_is_not_read_twice() {
+    let Some(other) = MockServer::start(|_| Reply::new("200 OK", "foreign")) else {
+        return common::skipped("no loopback");
+    };
+    let next = format!("{}/next", other.base_url);
+    let Some(rig) = Rig::with_reply(move |_| {
+        let mut reply = Reply::new("200 OK", "first-page");
+        reply
+            .headers
+            .push(("Link".into(), format!("<{next}>; rel=\"next\"")));
+        reply
+    }) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    let dir = daemon.dir.display().to_string();
+    for (command, header) in PAGINATE {
+        for daemon_present in [false, true] {
+            let daemon_dir = if daemon_present {
+                dir.clone()
+            } else {
+                rig.sub("no-daemon")
+            };
+            for original_present in [false, true] {
+                let stub = rig.sub("stub");
+                let path = if original_present {
+                    format!("{stub}:{SYSTEM}")
+                } else {
+                    rig.rush_first()
+                };
+                let out = rig.run(
+                    &path,
+                    command,
+                    &[
+                        ("RUSH_DAEMON_DIR", &daemon_dir),
+                        ("RUSH_TEST_NATIVE_STUB_DIR", &stub),
+                    ],
+                );
+                let (status, stdout, stderr) = text(&out);
+                if original_present {
+                    assert_eq!(status, Some(0), "{command}: {stderr}");
+                    assert_eq!(stdout, format!("original-{command}\n"));
+                } else {
+                    assert_eq!(
+                        (status, stdout.as_str()),
+                        (Some(127), ""),
+                        "{command}: {stderr}"
+                    );
+                    assert!(stderr.contains("command not found"), "{command}: {stderr}");
+                }
+                let sent = rig.sent();
+                assert_eq!(
+                    sent.len(),
+                    usize::from(daemon_present || !original_present),
+                    "{command}, daemon={daemon_present}, original={original_present}: {sent:?}"
+                );
+                for req in sent {
+                    assert_eq!(req.method, "GET");
+                    assert!(req.header(header).unwrap().contains("fake-token-not-real"));
+                }
+                assert!(
+                    other.take_recorded().is_empty(),
+                    "{command}: crossed API origin"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_page_limit_does_not_start_a_second_native_read() {
+    let Some(rig) = Rig::with_reply(|req| {
+        let page = req
+            .path
+            .split_once("?page=")
+            .map_or(1, |(_, n)| n.parse::<usize>().unwrap());
+        page_reply(req, page + 1)
+    }) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    let dir = daemon.dir.display().to_string();
+    for (command, _) in PAGINATE {
+        for daemon_present in [false, true] {
+            let daemon_dir = if daemon_present {
+                dir.clone()
+            } else {
+                rig.sub("no-daemon")
+            };
+            let out = rig.run(
+                &rig.rush_first(),
+                command,
+                &[("RUSH_DAEMON_DIR", &daemon_dir)],
+            );
+            let (status, stdout, stderr) = text(&out);
+            assert_eq!(
+                (status, stdout.as_str()),
+                (Some(127), ""),
+                "{command}: {stderr}"
+            );
+            let sent = rig.sent();
+            assert_eq!(
+                sent.len(),
+                50,
+                "{command}, daemon={daemon_present}: read more than once"
+            );
+            for (index, req) in sent.iter().enumerate() {
+                if index > 0 {
+                    assert!(
+                        req.path.ends_with(&format!("?page={}", index + 1)),
+                        "{req:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn completed_pages_and_second_page_failures_keep_their_result() {
+    for failure in [None, Some("429"), Some("disconnect")] {
+        let Some(rig) = Rig::with_reply(move |req| {
+            if !req.path.ends_with("?page=2") {
+                return page_reply(req, 2);
+            }
+            match failure {
+                None => Reply::new("200 OK", "second-page"),
+                Some("429") => Reply::new("429 Too Many Requests", r#"{"message":"rate limited"}"#),
+                Some(_) => {
+                    let mut reply = Reply::new("200 OK", "second-page");
+                    reply.hang_up = true;
+                    reply
+                }
+            }
+        }) else {
+            return common::skipped("no loopback");
+        };
+        let daemon = read_daemon(&rig, &rig.server.base_url);
+        let dir = daemon.dir.display().to_string();
+        for (command, _) in PAGINATE {
+            for daemon_present in [false, true] {
+                let daemon_dir = if daemon_present {
+                    dir.clone()
+                } else {
+                    rig.sub("no-daemon")
+                };
+                let out = rig.run(
+                    &rig.rush_first(),
+                    command,
+                    &[("RUSH_DAEMON_DIR", &daemon_dir)],
+                );
+                let (status, stdout, stderr) = text(&out);
+                if failure.is_none() {
+                    assert_eq!(status, Some(0), "{command}: {stderr}");
+                    assert!(stdout.contains("first-page") && stdout.contains("second-page"));
+                    assert!(stderr.is_empty());
+                } else {
+                    assert_eq!(
+                        (status, stdout.as_str()),
+                        (Some(1), ""),
+                        "{command}: {stderr}"
+                    );
+                    assert!(!stderr.is_empty());
+                    if failure == Some("429") {
+                        assert!(stderr.contains("HTTP 429"), "{stderr}");
+                    }
+                }
+                assert_eq!(
+                    rig.sent().len(),
+                    2,
+                    "{command}, daemon={daemon_present}, failure={failure:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_response_that_grows_when_serialized_is_not_read_again() {
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "\\".repeat(9 * 1024 * 1024))) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = read_daemon(&rig, &rig.server.base_url);
+    let dir = daemon.dir.display().to_string();
+    for (command, _) in PAGINATE {
+        let out = rig.run(&rig.rush_first(), command, &[("RUSH_DAEMON_DIR", &dir)]);
+        let (status, stdout, stderr) = text(&out);
+        assert_eq!(
+            (status, stdout.len()),
+            (Some(127), 0),
+            "{command}: {stderr}"
+        );
+        assert_eq!(
+            rig.sent().len(),
+            1,
+            "{command}: repeated a response too large for RPC"
+        );
+    }
+}
+
+/// The actual daemon rejects an absolute URL on a different API origin before reading;
+/// the client's local configuration can still handle that URL.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_daemon_fallback_before_http_can_run_in_the_client() {
+    let Some(other) = MockServer::start(|_| Reply::new("200 OK", "foreign")) else {
+        return common::skipped("no loopback");
+    };
+    let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "local-page")) else {
+        return common::skipped("no loopback");
+    };
+    let daemon = read_daemon(&rig, &other.base_url);
+    let dir = daemon.dir.display().to_string();
+    for name in ["gh", "glab"] {
+        let command = format!("{name} api {}/endpoint", rig.server.base_url);
+        let out = rig.run(&rig.rush_first(), &command, &[("RUSH_DAEMON_DIR", &dir)]);
+        let (status, stdout, stderr) = text(&out);
+        assert_eq!(status, Some(0), "{command}: {stderr}");
+        assert!(stdout.contains("local-page"));
+        assert_eq!(rig.sent().len(), 1);
+        assert!(other.take_recorded().is_empty());
+    }
+}
+
+/// A fake old or new daemon: the RPC protocol cannot silently turn an unknown
+/// or already-started read into a second native read.
+#[cfg(target_os = "macos")]
+#[test]
+fn read_fallback_replies_require_proof_before_local_execution() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+    let replies: &[(&str, bool)] = &[
+        (r#"{"ok":true,"fallback":true,"read_started":false}"#, true),
+        (r#"{"ok":true,"fallback":true,"read_started":true}"#, false),
+        (r#"{"ok":true,"fallback":true}"#, false),
+        (r#"{"ok":true,"fallback":true,"reason":"login"}"#, true),
+        (
+            r#"{"ok":true,"fallback":true,"reason":"login","read_started":true}"#,
+            false,
+        ),
+        (
+            r#"{"ok":true,"fallback":true,"read_started":"false"}"#,
+            false,
+        ),
+        (r#"{"ok":false,"error":"unknown op"}"#, true),
+        (r#"{"ok":false,"error":"busy"}"#, true),
+        (r#"{"ok":false,"error":"upgrading"}"#, true),
+        (r#"{"ok":false,"error":"unknown reply"}"#, false),
+        (r#"{"ok":true"#, false),
+        ("", false),
+    ];
+    for (reply, may_read_locally) in replies {
+        for name in ["gh", "glab"] {
+            let Some(rig) = Rig::with_reply(|_| Reply::new("200 OK", "local-page")) else {
+                return common::skipped("no loopback");
+            };
+            let dir = rig.dir.join("rpc");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let line = reply.to_string();
+            let op = format!("\"op\":\"{name}_read\"");
+            let thread = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no isolated RPC");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => panic!("accept: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = String::new();
+                BufReader::new(&mut stream).read_line(&mut request).unwrap();
+                assert!(request.contains(&op));
+                if !line.is_empty() {
+                    writeln!(stream, "{line}").unwrap();
+                }
+            });
+            let command = format!("{name} api endpoint");
+            let dir = dir.display().to_string();
+            let out = rig.run(&rig.rush_first(), &command, &[("RUSH_DAEMON_DIR", &dir)]);
+            thread.join().unwrap();
+            let (status, stdout, stderr) = text(&out);
+            if *may_read_locally {
+                assert_eq!(status, Some(0), "{name} {reply}: {stderr}");
+                assert!(stdout.contains("local-page"));
+            } else {
+                assert_eq!(
+                    (status, stdout.as_str()),
+                    (Some(127), ""),
+                    "{name} {reply}: {stderr}"
+                );
+            }
+            assert_eq!(
+                rig.sent().len(),
+                usize::from(*may_read_locally),
+                "{name} {reply}"
+            );
+        }
     }
 }
