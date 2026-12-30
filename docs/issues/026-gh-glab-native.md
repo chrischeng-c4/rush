@@ -199,6 +199,8 @@ src/glab/           mod.rs、daemon.rs、api.rs、mr.rs、issue.rs；auth、ci�
 
 REST 分頁共用 Link 解析。逗號只在 URI 的 `<...>` 外及帶引號的參數值外分隔 Link 項目。保留 URI 原字串，只承認目前支援的獨立參數 `rel="next"`，不可把 URI 或其他參數值中的文字誤認為關係。無效的 Link 結構或互相矛盾的下一頁不能當成已讀完，也不能要求不明確的下一頁。交給既有的安全回退處理；尚未找到 next 且 Link 結構有效時，`glab` 繼續使用既有的 `X-Next-Page` 規則。解析後仍依既有同源檢查、頁數與回覆上限決定是否執行。已送出部分分頁時遵守上段的回退規則，不重新由用戶端讀第一頁。固定版原版在一些含引號的參數先於 next 關係或第二個 Link 標頭出現 next 的測試會停在第一頁。原生解析維持既有關係語法並讀完可辨識的 next，不將這些情形標示為已和原版完全相容。
 
+只有 `gh api --paginate` 與 `glab api --paginate` 支援已確認的相對 next URI。依固定原版 gh 2.72.0、glab 1.106.0 的假伺服器測試，普通路徑、單斜線根路徑與僅有 query 的 URI 都接在所選 API base 後（以一個斜線分隔），不依目前回覆的 URL 解析。GitLab 已帶 `/api/v4` 的根路徑會和原版一樣接成兩個 `/api/v4`，GitHub Enterprise 的 `/api/v3` 亦同。保留 query 與 URI 的百分比編碼。此規則不適用 issue、pr 或 mr list 等其他指令。絕對 Link 仍用既有的同源檢查。不能確定為普通同源相對路徑（包括 scheme-relative、歧義 scheme 或 authority、點路徑、fragment）就安全回退，不調整 libcurl 的傳輸或 TLS 規則。不跟隨任何在該次分頁讀取的重導鏈曾離開原來源後出現的相對 Link，即使又重導回原來源。保留既有移除憑證及絕對 Link 的行為。資料大小、頁數上限、`X-Next-Page` 與已送出不得在本機重讀的規則不變。
+
 未送出 RPC、明確的 daemon 接收前拒絕（例如 `upgrading`、未知操作），以及尚無登入的固定回覆可安全改由用戶端執行。舊 daemon 未回覆 `read_started` 且無明確的未執行原因時，新的用戶端不能假定沒有送出，所以沒有原版時也不重讀。舊用戶端忽略新增欄位，保留原有交換協定。寫入請求交給 daemon 後沒有收到完整回覆時，仍回報可能已完成，不在用戶端重送。
 
 ### 3A.7 成本
