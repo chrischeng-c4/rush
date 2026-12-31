@@ -2672,7 +2672,10 @@ bar
         let brew_loaded = GitConfig::load_at_with_ctx(&common, &brew_env, None, Some(brew_ctx))
             .expect("missing Homebrew system config must stay native");
         assert_eq!(brew_loaded.get("user.name"), Some("Repo User"));
-        assert_eq!(brew_loaded.get("user.email"), Some("global@example.invalid"));
+        assert_eq!(
+            brew_loaded.get("user.email"),
+            Some("global@example.invalid")
+        );
 
         // 2. Apple synthetic developer dir with missing built-in gitconfig and missing main system file.
         let dev = tmp.path.join("EmptyXcode.app/Contents/Developer");
@@ -2724,7 +2727,10 @@ bar
         let apple_loaded = GitConfig::load_at_with_ctx(&common, &apple_env, None, Some(apple_ctx))
             .expect("missing Apple built-in and main system config must stay native");
         assert_eq!(apple_loaded.get("user.name"), Some("Repo User"));
-        assert_eq!(apple_loaded.get("user.email"), Some("global@example.invalid"));
+        assert_eq!(
+            apple_loaded.get("user.email"),
+            Some("global@example.invalid")
+        );
 
         // 3. Linux /usr/bin/git with missing main system config file.
         let linux_ctx = SystemConfigContext {
@@ -2734,6 +2740,9 @@ bar
         let linux_loaded = GitConfig::load_at_with_ctx(&common, &apple_env, None, Some(linux_ctx))
             .expect("missing Linux system config must stay native");
         assert_eq!(linux_loaded.get("user.name"), Some("Repo User"));
-        assert_eq!(linux_loaded.get("user.email"), Some("global@example.invalid"));
+        assert_eq!(
+            linux_loaded.get("user.email"),
+            Some("global@example.invalid")
+        );
     }
 }

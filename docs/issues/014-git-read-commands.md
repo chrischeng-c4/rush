@@ -248,7 +248,9 @@ Homebrew 負載 5.10–8.22，Apple 複測 7.92–8.27。Apple 首輪在負載 8
 
 **限制與待驗證項目。**
 
-- 獨立審查量測 `96ff84d8bc9e5b0e759a4beba2ab5599a26e75a0`（#331）至 `0bffb8e` 時，四種同原生路徑（Homebrew /dev/null、Homebrew NOSYSTEM、Apple 內附、Apple NOSYSTEM）每個新程序的 CPU 分別增加 59.66、71.15、97.27、77.57µs。同一程序 50 次 Git 的每次 CPU 分別增加 37.77、39.34、63.47、42.27µs。上述共用路徑捷徑改善多呼叫的 CPU 成本，但目前尚無證據證明已抵銷 #328 全部增加的成本。最終提交仍須獨立量測；未量測所有預設系統設定檔真實不存在的情況。
+- 已補上 `git::config::tests::system_config_no_system_files_exist_stays_native`，以暫存路徑驗證 Homebrew（缺少 `<prefix>/etc/gitconfig`）、Apple（缺少內附與主要系統設定檔）及 Linux `/usr/bin/git`（缺少主要系統設定檔）在沒有任何系統設定檔時皆維持原生並正確載入全域／repo 設定。
+- **與 `main`（`6ccdee5`）的 release 基準比較（2026-12-31，macOS ARM64，沙盒內）：** 在隔離的暫存 repo、`HOME`、`XDG_CONFIG_HOME`、`TMPDIR`、`GIT_CONFIG_GLOBAL=/dev/null`、`RUSH_TOOL_STRICT=1` 下，交錯執行 30 個 AB/BA 配對區塊（負載 1 分鐘 9.35 → 8.46）。多呼叫（同程序 50 次 `git rev-parse HEAD`，每版每組 7,500 次呼叫）中，Homebrew `GIT_CONFIG_NOSYSTEM=1` 每次 CPU 中位數 `255.48 → 262.40 µs`（配對差中位數 `+6.35 µs`，平均 `+8.73 µs`）、elapsed `285.63 → 293.87 µs`（`+8.33 µs`）；Homebrew `GIT_CONFIG_SYSTEM=/dev/null` 每次 CPU 中位數 `238.04 → 242.14 µs`（配對差中位數 `+7.26 µs`，平均 `+6.76 µs`）、elapsed `266.32 → 271.08 µs`（`+6.69 µs`）；非 git 對照組（`:` ×50）每次 CPU 中位數 `60.04 → 61.08 µs`（配對差中位數 `+1.10 µs`）。單呼叫（每程序 1 次，每版 300 次）中，Homebrew `GIT_CONFIG_NOSYSTEM=1` CPU 中位數 `3359.05 → 3401.05 µs`（`+39.00 µs`），非 git 對照組（`:`）為 `2969.45 → 3065.25 µs`（`+75.15 µs`），啟動雜訊大於 git 路徑差異。上述 ~6–7 µs/次 的多呼叫成本來自每次呼叫仍執行安裝來源驗證（`symlink_metadata`、可執行一般檔案檢查與兩次 `canonicalize`），未引入跨呼叫快取。沙盒內無法讀取 `/var/db/xcode_select_link`，Apple `/usr/bin/git` 的 release 基準尚未在本機沙盒重測。因此「沒有這些檔案時，每次呼叫的成本沒有可量測的增加」在 Homebrew 多呼叫路徑上**尚未達成**，需於後續決定是否放寬或設計安全快取。
+- 先前獨立審查量測 `96ff84d8bc9e5b0e759a4beba2ab5599a26e75a0`（#331）至 `0bffb8e` 時，四種同原生路徑（Homebrew /dev/null、Homebrew NOSYSTEM、Apple 內附、Apple NOSYSTEM）每個新程序的 CPU 分別增加 59.66、71.15、97.27、77.57µs，同一程序 50 次 Git 的每次 CPU 分別增加 37.77、39.34、63.47、42.27µs；上述 `7139141`／`a3eef63` 的等位元組捷徑已將多呼叫增量縮至個位數微秒。
 - `/usr/bin/git` 與已確認的 Homebrew Cellar 安裝以外的 `git` 執行檔一律回退官方 git。
 - 非空 `SDKROOT`、非 `.app`/CLT 形態的 `DEVELOPER_DIR`、不存在或無效的 `xcode_select_link` 不呼叫 `xcrun`，一律回退官方 git。
 - 標準路徑與安裝來源辨識仰賴路徑、symlink 結構與 bundle 形態啟發式檢查，不會執行也不會以簽章驗證每個二進位檔，因此不保證能分辨所有放在標準路徑上的包裝程式或替換執行檔。
