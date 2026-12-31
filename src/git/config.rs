@@ -2928,4 +2928,386 @@ bar
             Some("global@example.invalid")
         );
     }
+
+    #[test]
+    fn system_config_rejects_unclean_raw_paths() {
+        use std::os::unix::fs::symlink;
+        let tmp = UnitTempDir::new("raw-spelling");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+
+        let app = tmp.path.join("FakeXcode.app");
+        let dev = app.join("Contents/Developer");
+        write_exec(&dev.join("usr/bin/git"));
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dev.join("Toolchains/XcodeDefault.xctoolchain")).unwrap();
+        std::fs::create_dir_all(dev.join("Platforms")).unwrap();
+        let builtin = dev.join("usr/share/git-core/gitconfig");
+        std::fs::create_dir_all(builtin.parent().unwrap()).unwrap();
+        std::fs::write(&builtin, "[user]\n\tname = Apple Builtin\n").unwrap();
+        let tmp_root_s = tmp.path.to_string_lossy().into_owned();
+        let roots = [tmp_root_s.as_str()];
+        let missing_link = tmp.path.join("missing-link");
+
+        fn ctx_for<'a>(link: &'a Path, roots: &'a [&'a str]) -> SystemConfigContext<'a> {
+            SystemConfigContext {
+                is_macos: true,
+                xcode_select_link: link,
+                apple_dev_roots: roots,
+                homebrew_prefixes: &[],
+                allow_synthetic_apple: false,
+                ignore_process_env: true,
+            }
+        }
+
+        // Normal DEVELOPER_DIR forms (no trailing slash or single trailing `/`) pass.
+        for ok_dev in [
+            dev.to_string_lossy().into_owned(),
+            format!("{}/", dev.display()),
+            app.to_string_lossy().into_owned(),
+            format!("{}/", app.display()),
+        ] {
+            let vars = [
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+                ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+                ("DEVELOPER_DIR".to_string(), ok_dev.clone()),
+                ("SDKROOT".to_string(), String::new()),
+            ];
+            let env = EnvView {
+                exported: &[],
+                temp: &vars,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            assert!(
+                resolve_system_config_plan(
+                    Path::new("/usr/bin/git"),
+                    &env,
+                    &ctx_for(&missing_link, &roots),
+                    false
+                )
+                .is_ok(),
+                "expected ok for DEVELOPER_DIR={ok_dev:?}"
+            );
+        }
+
+        // Unclean DEVELOPER_DIR raw spellings are rejected before any effect.
+        let bad_dev_variants = [
+            format!("{}/.", dev.display()),
+            format!("{}/./", dev.display()),
+            format!("{}//", dev.display()),
+            format!("{}/./FakeXcode.app/Contents/Developer", tmp.path.display()),
+            format!("{}//FakeXcode.app/Contents/Developer", tmp.path.display()),
+            format!("{}/.", app.display()),
+            format!("{}//", app.display()),
+            format!("{}/./", app.display()),
+        ];
+        for bad_dev in &bad_dev_variants {
+            for no_system in [false, true] {
+                let vars = [
+                    ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                    (
+                        "GIT_CONFIG_NOSYSTEM".to_string(),
+                        if no_system { "1" } else { "" }.to_string(),
+                    ),
+                    ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+                    ("DEVELOPER_DIR".to_string(), bad_dev.clone()),
+                    ("SDKROOT".to_string(), String::new()),
+                ];
+                let env = EnvView {
+                    exported: &[],
+                    temp: &vars,
+                    git_program: Some(Path::new("/usr/bin/git")),
+                };
+                assert_eq!(
+                    resolve_system_config_plan(
+                        Path::new("/usr/bin/git"),
+                        &env,
+                        &ctx_for(&missing_link, &roots),
+                        no_system
+                    ),
+                    Err("git-env"),
+                    "bad DEVELOPER_DIR={bad_dev:?} (no_system={no_system})"
+                );
+            }
+        }
+
+        // xcode_select_link targets: clean absolute (optional single trailing `/`) passes;
+        // unclean absolute or relative targets with `..`, `.`, `//`, `/.` fail.
+        let link = tmp.path.join("xcode_select_link");
+        let vars_link = [
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+            ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+            ("DEVELOPER_DIR".to_string(), String::new()),
+            ("SDKROOT".to_string(), String::new()),
+        ];
+        let env_link = EnvView {
+            exported: &[],
+            temp: &vars_link,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        for ok_target in [
+            dev.to_string_lossy().into_owned(),
+            format!("{}/", dev.display()),
+        ] {
+            let _ = std::fs::remove_file(&link);
+            symlink(&ok_target, &link).unwrap();
+            assert!(
+                resolve_system_config_plan(
+                    Path::new("/usr/bin/git"),
+                    &env_link,
+                    &ctx_for(&link, &roots),
+                    false
+                )
+                .is_ok(),
+                "expected ok for xcode_select_link -> {ok_target:?}"
+            );
+        }
+        for bad_target in [
+            format!("{}/.", dev.display()),
+            format!("{}/./", dev.display()),
+            format!("{}//", dev.display()),
+            format!("{}/./FakeXcode.app/Contents/Developer", tmp.path.display()),
+            format!("{}//FakeXcode.app/Contents/Developer", tmp.path.display()),
+            "../FakeXcode.app/Contents/Developer".to_string(),
+            "./FakeXcode.app/Contents/Developer".to_string(),
+            "FakeXcode.app/Contents/Developer/.".to_string(),
+            "FakeXcode.app/Contents/Developer//".to_string(),
+        ] {
+            let _ = std::fs::remove_file(&link);
+            symlink(&bad_target, &link).unwrap();
+            for no_system in [false, true] {
+                let vars = [
+                    ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                    (
+                        "GIT_CONFIG_NOSYSTEM".to_string(),
+                        if no_system { "1" } else { "" }.to_string(),
+                    ),
+                    ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
+                    ("DEVELOPER_DIR".to_string(), String::new()),
+                    ("SDKROOT".to_string(), String::new()),
+                ];
+                let env = EnvView {
+                    exported: &[],
+                    temp: &vars,
+                    git_program: Some(Path::new("/usr/bin/git")),
+                };
+                assert_eq!(
+                    resolve_system_config_plan(
+                        Path::new("/usr/bin/git"),
+                        &env,
+                        &ctx_for(&link, &roots),
+                        no_system
+                    ),
+                    Err("config-file"),
+                    "bad xcode_select_link -> {bad_target:?} (no_system={no_system})"
+                );
+            }
+        }
+
+        // Unclean GIT_CONFIG_SYSTEM raw spellings fall back with config-file.
+        let sys_cfg = tmp.path.join("sys.cfg");
+        std::fs::write(&sys_cfg, "[user]\n\tname = Sys\n").unwrap();
+        let _ = std::fs::remove_file(&link);
+        symlink(&dev, &link).unwrap();
+        for bad_sys in [
+            format!("{}/.", sys_cfg.display()),
+            format!("{}/", sys_cfg.display()),
+            format!("{}/./sys.cfg", tmp.path.display()),
+            format!("{}//sys.cfg", tmp.path.display()),
+            format!("{}/missing/../sys.cfg", tmp.path.display()),
+        ] {
+            let vars = [
+                ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+                ("GIT_CONFIG_SYSTEM".to_string(), bad_sys.clone()),
+                ("DEVELOPER_DIR".to_string(), String::new()),
+                ("SDKROOT".to_string(), String::new()),
+            ];
+            let env = EnvView {
+                exported: &[],
+                temp: &vars,
+                git_program: Some(Path::new("/usr/bin/git")),
+            };
+            stage("command");
+            assert!(
+                GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx_for(&link, &roots))).is_none(),
+                "bad GIT_CONFIG_SYSTEM={bad_sys:?} must fall back"
+            );
+            assert_eq!(crate::git::fallback::reason(), "config-file");
+        }
+
+        // Unclean `program` raw spellings are rejected before Path::eq / strip_prefix.
+        let prefix = tmp.path.join("brew");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        write_exec(&prefix.join("Cellar/git/2.49/bin/git"));
+        symlink("../Cellar/git/2.49/bin/git", prefix.join("bin/git")).unwrap();
+        let prefix_s = prefix.to_string_lossy().into_owned();
+        let prefixes = [prefix_s.as_str()];
+        let brew_ctx = SystemConfigContext {
+            homebrew_prefixes: &prefixes,
+            ..ctx_for(&link, &roots)
+        };
+        for bad_prog in [
+            "/usr/bin/git/",
+            "/usr/bin/git/.",
+            "/usr/bin//git",
+            "/usr/bin/./git",
+            "/usr/bin/../bin/git",
+        ] {
+            let p = Path::new(bad_prog);
+            let env = EnvView {
+                exported: &[],
+                temp: &vars_link,
+                git_program: Some(p),
+            };
+            assert_eq!(
+                resolve_system_config_plan(p, &env, &ctx_for(&link, &roots), false),
+                Err("config-file"),
+                "bad program={bad_prog:?}"
+            );
+        }
+        for bad_brew_prog in [
+            format!("{}/bin/git/", prefix.display()),
+            format!("{}/bin/git/.", prefix.display()),
+            format!("{}/bin//git", prefix.display()),
+            format!("{}/./bin/git", prefix.display()),
+            format!("{}/bin/../bin/git", prefix.display()),
+        ] {
+            let p = PathBuf::from(&bad_brew_prog);
+            let env = EnvView {
+                exported: &[],
+                temp: &vars_link,
+                git_program: Some(&p),
+            };
+            assert_eq!(
+                resolve_system_config_plan(&p, &env, &brew_ctx, false),
+                Err("config-file"),
+                "bad brew program={bad_brew_prog:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_config_homebrew_rejects_unclean_symlink_targets_even_when_hashed() {
+        use std::os::unix::fs::symlink;
+        let tmp = UnitTempDir::new("brew-link-raw");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+
+        let prefix = tmp.path.join("brew");
+        let cellar_git = prefix.join("Cellar/git");
+        write_exec(&cellar_git.join("2.49/bin/git"));
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("etc")).unwrap();
+        std::fs::write(prefix.join("etc/gitconfig"), "[user]\n\tname = Brew\n").unwrap();
+
+        let link = prefix.join("bin/git");
+        let prefix_s = prefix.to_string_lossy().into_owned();
+        let prefixes = [prefix_s.as_str()];
+        let ctx = SystemConfigContext {
+            is_macos: true,
+            xcode_select_link: Path::new("/no/such/xcode_select_link"),
+            apple_dev_roots: &[],
+            homebrew_prefixes: &prefixes,
+            allow_synthetic_apple: false,
+            ignore_process_env: true,
+        };
+
+        // Normal relative and absolute symlink targets remain native.
+        let abs_ok = format!("{}/2.49/bin/git", cellar_git.display());
+        for ok_target in ["../Cellar/git/2.49/bin/git", abs_ok.as_str()] {
+            let _ = std::fs::remove_file(&link);
+            symlink(ok_target, &link).unwrap();
+            for no_system in [false, true] {
+                let vars = [
+                    ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                    (
+                        "GIT_CONFIG_NOSYSTEM".to_string(),
+                        if no_system { "1" } else { "" }.to_string(),
+                    ),
+                ];
+                let env = EnvView {
+                    exported: &[],
+                    temp: &vars,
+                    git_program: Some(&link),
+                };
+                assert_eq!(
+                    resolve_system_config_plan(&link, &env, &ctx, no_system),
+                    Ok(SystemConfigPlan {
+                        builtin_layer: None,
+                        default_system: prefix.join("etc/gitconfig"),
+                    }),
+                    "ok_target={ok_target:?} (no_system={no_system})"
+                );
+            }
+        }
+
+        // Simulate `hash git` populating `Shell::path_cache` while the link is valid.
+        let _ = std::fs::remove_file(&link);
+        symlink("../Cellar/git/2.49/bin/git", &link).unwrap();
+        let mut sh = crate::shell::Shell::new();
+        sh.set_var("PATH", format!("{}/bin:/usr/bin:/bin", prefix.display()))
+            .unwrap();
+        let cached = sh.resolve("git").expect("hash git resolves link");
+        assert_eq!(PathBuf::from(&cached), link);
+
+        // Replace the symlink target with unclean spellings; the stale cached path is still
+        // handed to `resolve_system_config_plan`, which must reject every one of them.
+        let bad_targets = [
+            "../Cellar/git/2.49/bin/git/".to_string(),
+            "../Cellar/git/2.49/bin/git/.".to_string(),
+            "../Cellar/git/2.49/bin/git/./".to_string(),
+            "../Cellar/git/2.49/bin/git//".to_string(),
+            "../Cellar//git/2.49/bin/git".to_string(),
+            "../Cellar/git//2.49/bin/git".to_string(),
+            "../Cellar/git/./2.49/bin/git".to_string(),
+            "../Cellar/git/../git/2.49/bin/git".to_string(),
+            "../Cellar/git/2.49//bin/git".to_string(),
+            "../Cellar/git/2.49/./bin/git".to_string(),
+            "../Cellar/git/2.49/bin//git".to_string(),
+            format!("{}/2.49/bin/git/", cellar_git.display()),
+            format!("{}/2.49/bin/git/.", cellar_git.display()),
+            format!("{}/Cellar//git/2.49/bin/git", prefix.display()),
+            format!("{}/./2.49/bin/git", cellar_git.display()),
+            format!("{}/2.49/bin//git", cellar_git.display()),
+        ];
+        for bad_target in &bad_targets {
+            std::fs::remove_file(&link).unwrap();
+            symlink(bad_target, &link).unwrap();
+            let still_cached = sh.resolve("git").expect("cached path remains in hash");
+            assert_eq!(still_cached, cached);
+            let cached_path = Path::new(&still_cached);
+            for no_system in [false, true] {
+                let vars = [
+                    ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                    (
+                        "GIT_CONFIG_NOSYSTEM".to_string(),
+                        if no_system { "1" } else { "" }.to_string(),
+                    ),
+                ];
+                let env = EnvView {
+                    exported: &[],
+                    temp: &vars,
+                    git_program: Some(cached_path),
+                };
+                assert_eq!(
+                    resolve_system_config_plan(cached_path, &env, &ctx, no_system),
+                    Err("config-file"),
+                    "bad_target={bad_target:?} (no_system={no_system})"
+                );
+                stage("command");
+                assert!(
+                    GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).is_none(),
+                    "bad_target={bad_target:?} (no_system={no_system}) must fall back"
+                );
+                assert_eq!(crate::git::fallback::reason(), "config-file");
+            }
+        }
+    }
 }

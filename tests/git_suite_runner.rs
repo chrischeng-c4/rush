@@ -369,6 +369,8 @@ fn a_test_directory_can_stand_in_for_the_standard_one() {
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
         if no_system {
             c.env("GIT_CONFIG_NOSYSTEM", "1");
+        } else {
+            c.env_remove("GIT_CONFIG_NOSYSTEM");
         }
         if let Some(d) = dir {
             c.env("RUSH_TEST_STANDARD_DIR", d);

@@ -1730,3 +1730,272 @@ fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip
         }
     }
 }
+
+#[test]
+fn apple_developer_dir_raw_spelling_and_normal_paths() {
+    let clt = Path::new("/Library/Developer/CommandLineTools");
+    if !Path::new("/usr/bin/git").is_file() || !clt.is_dir() {
+        skipped("Apple /usr/bin/git or CommandLineTools is not installed");
+        return;
+    }
+
+    let root = TempRoot::new("apple-dev-raw-spelling");
+    let absent = root.path.join("absent-system-gitconfig");
+    let absent_s = absent.to_string_lossy().into_owned();
+    let clt_alias = root.path.join("clt-alias");
+    symlink(clt, &clt_alias).unwrap();
+    let clt_s = clt.to_string_lossy().into_owned();
+    let alias_s = clt_alias.to_string_lossy().into_owned();
+
+    let run_clean = |cwd: &Path, program: &Path, args: &[&str], extra: &[(&str, &str)]| -> Out {
+        let mut cmd = command(program);
+        isolated(&mut cmd);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", root.path.join("home"))
+            .env("XDG_CONFIG_HOME", root.path.join("xdg"))
+            .env("TMPDIR", root.path.join("tmp"))
+            .env("RUSH_TRASH_DIR", root.path.join("trash"))
+            .env("RUSH_DAEMON_DIR", root.path.join("daemon"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("PWD", cwd)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", &absent_s)
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .env_remove("SDKROOT")
+            .env_remove("DEVELOPER_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for &(k, v) in extra {
+            cmd.env(k, v);
+        }
+        let o = cmd.output().expect("spawn child");
+        Out {
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+            code: code_or_signal(o.status),
+        }
+    };
+
+    let init_with_untracked = |slot: &str| -> PathBuf {
+        let dir = root.path.join(slot);
+        fs::create_dir_all(&dir).unwrap();
+        let init = run_clean(
+            &dir,
+            Path::new("/usr/bin/git"),
+            &["init", "--template=", "-q", "-b", "main"],
+            &[("DEVELOPER_DIR", clt_s.as_str())],
+        );
+        assert_eq!(init.code, 0, "init failed: {:?}", init.stderr);
+        fs::write(dir.join("a.txt"), "base\n").unwrap();
+        assert_eq!(
+            run_clean(
+                &dir,
+                Path::new("/usr/bin/git"),
+                &["add", "a.txt"],
+                &[("DEVELOPER_DIR", clt_s.as_str())],
+            )
+            .code,
+            0
+        );
+        assert_eq!(
+            run_clean(
+                &dir,
+                Path::new("/usr/bin/git"),
+                &[
+                    "-c",
+                    "user.name=Rush Test",
+                    "-c",
+                    "user.email=test@rush.local",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "base",
+                ],
+                &[("DEVELOPER_DIR", clt_s.as_str())],
+            )
+            .code,
+            0
+        );
+        fs::write(dir.join("newfile"), "untracked\n").unwrap();
+        dir
+    };
+
+    // Normal spellings stay native under strict mode (read + write).
+    let mut normal_dirs = vec![clt_s.clone(), format!("{clt_s}/")];
+    let xcode_app = Path::new("/Applications/Xcode.app");
+    let xcode_dev = xcode_app.join("Contents/Developer");
+    if xcode_dev.is_dir() {
+        normal_dirs.push(xcode_app.to_string_lossy().into_owned());
+        normal_dirs.push(format!("{}/", xcode_app.display()));
+        normal_dirs.push(xcode_dev.to_string_lossy().into_owned());
+        normal_dirs.push(format!("{}/", xcode_dev.display()));
+    }
+    for (i, dev) in normal_dirs.iter().enumerate() {
+        let repo = init_with_untracked(&format!("norm-{i}"));
+        let env = [("DEVELOPER_DIR", dev.as_str()), ("RUSH_TOOL_STRICT", "1")];
+        let rev = run_clean(
+            &repo,
+            Path::new(RUSH),
+            &["-c", "git rev-parse HEAD"],
+            &env,
+        );
+        assert_eq!(
+            rev.code, 0,
+            "normal DEVELOPER_DIR={dev:?} rev-parse failed: stderr={:?}",
+            rev.stderr
+        );
+        assert!(!rev.stderr.contains("not an in-process form"));
+
+        let add = run_clean(
+            &repo,
+            Path::new(RUSH),
+            &["-c", "git add newfile"],
+            &env,
+        );
+        assert_eq!(
+            add.code, 0,
+            "normal DEVELOPER_DIR={dev:?} git add failed: stderr={:?}",
+            add.stderr
+        );
+        assert!(!add.stderr.contains("not an in-process form"));
+        let cached = run_clean(
+            &repo,
+            Path::new("/usr/bin/git"),
+            &["ls-files", "--cached"],
+            &[("DEVELOPER_DIR", clt_s.as_str())],
+        );
+        assert!(
+            cached.stdout.lines().any(|l| l == "newfile"),
+            "normal DEVELOPER_DIR={dev:?}: expected newfile staged, got {:?}",
+            cached.stdout
+        );
+    }
+
+    // Unclean raw spellings must fall back before any write (strict -> 125, index unchanged).
+    let mut bad_dirs = vec![
+        (format!("{clt_s}/."), true),
+        (format!("{clt_s}/./"), false),
+        (format!("{clt_s}//"), false),
+        ("/Library/Developer/./CommandLineTools".to_string(), false),
+        ("/Library//Developer/CommandLineTools".to_string(), false),
+        (format!("{alias_s}/."), true),
+    ];
+    if xcode_dev.is_dir() {
+        bad_dirs.push((format!("{}/.", xcode_app.display()), false));
+        bad_dirs.push((format!("{}//", xcode_app.display()), false));
+        bad_dirs.push((format!("{}/.", xcode_dev.display()), false));
+        bad_dirs.push((format!("{}/./", xcode_dev.display()), false));
+        bad_dirs.push((format!("{}//", xcode_dev.display()), false));
+    }
+
+    for (i, (dev, apple_rejects)) in bad_dirs.iter().enumerate() {
+        // Strict mode check: exit 125, index byte-for-byte unchanged, newfile not staged.
+        let repo_s = init_with_untracked(&format!("bad-strict-{i}"));
+        let idx_path = repo_s.join(".git/index");
+        let idx_before = fs::read(&idx_path).unwrap();
+        let out_s = run_clean(
+            &repo_s,
+            Path::new(RUSH),
+            &["-c", "git add newfile"],
+            &[("DEVELOPER_DIR", dev.as_str()), ("RUSH_TOOL_STRICT", "1")],
+        );
+        assert_eq!(
+            out_s.code, 125,
+            "bad DEVELOPER_DIR={dev:?}: expected strict 125, got {} stdout={:?} stderr={:?}",
+            out_s.code, out_s.stdout, out_s.stderr
+        );
+        assert!(
+            out_s.stderr.contains("rush: git: not an in-process form"),
+            "bad DEVELOPER_DIR={dev:?}: unexpected strict stderr {:?}",
+            out_s.stderr
+        );
+        assert_eq!(
+            fs::read(&idx_path).unwrap(),
+            idx_before,
+            "bad DEVELOPER_DIR={dev:?}: strict fallback mutated index"
+        );
+        let cached_s = run_clean(
+            &repo_s,
+            Path::new("/usr/bin/git"),
+            &["ls-files", "--cached"],
+            &[("DEVELOPER_DIR", clt_s.as_str())],
+        );
+        assert!(
+            !cached_s.stdout.lines().any(|l| l == "newfile"),
+            "bad DEVELOPER_DIR={dev:?}: strict fallback staged newfile"
+        );
+
+        // Normal mode parity for cases where Apple's launcher itself refuses `/.`.
+        if *apple_rejects {
+            let repo_n = init_with_untracked(&format!("bad-norm-{i}"));
+            let idx_n_path = repo_n.join(".git/index");
+            let idx_n_before = fs::read(&idx_n_path).unwrap();
+            let repo_o = init_with_untracked(&format!("bad-orig-{i}"));
+            let orig = run_clean(
+                &repo_o,
+                Path::new("/usr/bin/git"),
+                &["add", "newfile"],
+                &[("DEVELOPER_DIR", dev.as_str())],
+            );
+            let norm = run_clean(
+                &repo_n,
+                Path::new(RUSH),
+                &["-c", "git add newfile"],
+                &[("DEVELOPER_DIR", dev.as_str())],
+            );
+            assert_eq!(orig.code, 1, "expected Apple git to reject {dev:?}");
+            assert_eq!(
+                (norm.code, norm.stdout.as_str(), norm.stderr.as_str()),
+                (orig.code, orig.stdout.as_str(), orig.stderr.as_str()),
+                "normal mode parity mismatch for {dev:?}"
+            );
+            assert_eq!(
+                fs::read(&idx_n_path).unwrap(),
+                idx_n_before,
+                "bad DEVELOPER_DIR={dev:?}: normal mode mutated index"
+            );
+        }
+    }
+
+    // Also verify unclean GIT_CONFIG_SYSTEM raw spellings fall back under strict mode.
+    let real_sys = root.path.join("real-sys.cfg");
+    fs::write(&real_sys, "[core]\n\tabbrev = 12\n").unwrap();
+    for (i, sys_val) in [
+        format!("{}/.", real_sys.display()),
+        format!("{}/", real_sys.display()),
+        format!("{}/./real-sys.cfg", root.path.display()),
+        format!("{}//real-sys.cfg", root.path.display()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let repo_sys = init_with_untracked(&format!("bad-sys-{i}"));
+        let idx_path = repo_sys.join(".git/index");
+        let idx_before = fs::read(&idx_path).unwrap();
+        let out = run_clean(
+            &repo_sys,
+            Path::new(RUSH),
+            &["-c", "git add newfile"],
+            &[
+                ("DEVELOPER_DIR", clt_s.as_str()),
+                ("GIT_CONFIG_SYSTEM", sys_val.as_str()),
+                ("RUSH_TOOL_STRICT", "1"),
+            ],
+        );
+        assert_eq!(
+            out.code, 125,
+            "bad GIT_CONFIG_SYSTEM={sys_val:?}: expected strict 125, got {} stderr={:?}",
+            out.code, out.stderr
+        );
+        assert!(out.stderr.contains("rush: git: not an in-process form"));
+        assert_eq!(
+            fs::read(&idx_path).unwrap(),
+            idx_before,
+            "bad GIT_CONFIG_SYSTEM={sys_val:?}: strict fallback mutated index"
+        );
+    }
+}
