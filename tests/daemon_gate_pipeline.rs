@@ -1,0 +1,900 @@
+//! Integration tests for issue #59: multiple gated commands in a pipeline
+//! must not deadlock when `gate_limit` is smaller than the number of gated stages.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn rush_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rush")
+}
+
+fn unique_dir(tag: &str) -> PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = PathBuf::from(format!("/tmp/rgp-{}-{tag}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        Self(unique_dir(tag))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct DaemonGuard {
+    child: Child,
+    dir: PathBuf,
+    stopped: bool,
+}
+
+impl DaemonGuard {
+    fn start(dir: &Path, gate_limit: usize) -> Self {
+        let mut cmd = common::command(rush_bin());
+        cmd.args(["--daemon", "--dir"])
+            .arg(dir)
+            .args(["--gate-limit", &gate_limit.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .env("PATH", "/usr/bin:/bin");
+        let mut child = cmd.spawn().expect("spawn rush --daemon");
+        let sock = dir.join("rpc.sock");
+        let fifo = dir.join("rpc.fifo");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if (sock.exists() && UnixStream::connect(&sock).is_ok()) || fifo.exists() {
+                let guard = DaemonGuard {
+                    child,
+                    dir: dir.to_path_buf(),
+                    stopped: false,
+                };
+                let resp = guard.rpc("{\"op\":\"status\"}");
+                if resp.contains("\"ok\":true") {
+                    return guard;
+                }
+                std::mem::forget(guard);
+                panic!("daemon status failed: {resp}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("rush --daemon did not create rpc.sock or rpc.fifo in time");
+    }
+
+    fn rpc(&self, req_line: &str) -> String {
+        if let Ok(mut stream) = UnixStream::connect(self.dir.join("rpc.sock")) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(req_line.as_bytes()).unwrap();
+            stream.write_all(b"\n").unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            return line;
+        }
+        self.rpc_fifo(req_line)
+    }
+
+    fn rpc_fifo(&self, req_line: &str) -> String {
+        static TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let reply_name = format!("reply-gp-{}-{seq}.fifo", std::process::id());
+        let reply_path = self.dir.join(&reply_name);
+        let _ = std::fs::remove_file(&reply_path);
+        let c_reply = std::ffi::CString::new(reply_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { libc::mkfifo(c_reply.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed"
+        );
+        let rfd = unsafe {
+            libc::open(
+                c_reply.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(rfd >= 0, "open reply fifo failed");
+
+        let trimmed = req_line.trim();
+        let injected = format!(
+            "{},\"reply\":\"{}\"}}\n",
+            trimmed.trim_end_matches('}'),
+            reply_name
+        );
+        let c_rpc = std::ffi::CString::new(self.dir.join("rpc.fifo").to_str().unwrap()).unwrap();
+        let wfd = unsafe {
+            libc::open(
+                c_rpc.as_ptr(),
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(wfd >= 0, "open rpc.fifo failed");
+        let wrote = unsafe {
+            libc::write(
+                wfd,
+                injected.as_ptr() as *const libc::c_void,
+                injected.len(),
+            )
+        };
+        unsafe { libc::close(wfd) };
+        assert_eq!(wrote as usize, injected.len(), "write rpc.fifo failed");
+
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let n = unsafe { libc::read(rfd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                let chunk = &buf[..n as usize];
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    out.extend_from_slice(&chunk[..pos]);
+                    break;
+                }
+                out.extend_from_slice(chunk);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        unsafe { libc::close(rfd) };
+        let _ = std::fs::remove_file(&reply_path);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn status(&self) -> String {
+        self.rpc_fifo("{\"op\":\"status\"}")
+    }
+
+    fn gate_counts(&self) -> (u64, u64) {
+        let s = self.status();
+        let active = extract_u64(&s, "\"gate_active\":").unwrap_or(999);
+        let queued = extract_u64(&s, "\"gate_queued\":").unwrap_or(999);
+        (active, queued)
+    }
+
+    fn total_gate_wait_us(&self) -> u64 {
+        let s = self.status();
+        extract_u64(&s, "\"total_gate_wait_us\":").unwrap_or(0)
+    }
+
+    fn wait_gate_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.gate_counts() == (0, 0) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (a, q) = self.gate_counts();
+        panic!("gate did not return to idle (0, 0) within {timeout:?}: active={a} queued={q}");
+    }
+
+    fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn extract_u64(json: &str, key: &str) -> Option<u64> {
+    let rest = json.split_once(key)?.1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Write an executable fake `cargo` script into `bin_dir`.
+/// Modes:
+/// - `emit`: prints 256 KiB (> macOS 64 KiB pipe buffer) of lines to stdout
+/// - `emit_err`: prints 256 KiB of lines to stderr
+/// - `mid`: reads all stdin, verifies non-empty, passes through to stdout
+/// - `consume`: reads all stdin, prints byte count and HELD state
+/// - `short_exit`: reads 1 line then exits 0 (triggers SIGPIPE upstream)
+/// - `slow`: sleeps 0.30s then consumes stdin (or emits if arg 2 == emit)
+/// - `hold`: writes its pid to `$2` (if given) and sleeps 30s
+fn write_fake_cargo(bin_dir: &Path) -> String {
+    std::fs::create_dir_all(bin_dir).unwrap();
+    let script = bin_dir.join("cargo");
+    let body = r#"#!/bin/sh
+mode="${1:-}"
+case "$mode" in
+  emit)
+    i=0
+    while [ "$i" -lt 4096 ]; do
+      printf "LINE-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" "$i"
+      i=$((i + 1))
+    done
+    ;;
+  emit_err)
+    i=0
+    while [ "$i" -lt 4096 ]; do
+      printf "ERR-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" "$i" >&2
+      i=$((i + 1))
+    done
+    ;;
+  mid)
+    cat
+    ;;
+  consume)
+    bytes=$(wc -c | tr -d ' ')
+    printf "HELD=%s BYTES=%s\n" "${RUSH_GATE_HELD:-0}" "$bytes"
+    ;;
+  short_exit)
+    IFS= read -r _ || true
+    printf "SHORT HELD=%s\n" "${RUSH_GATE_HELD:-0}"
+    ;;
+  slow_emit)
+    /bin/sleep 0.30
+    printf "SLOW_EMIT HELD=%s\n" "${RUSH_GATE_HELD:-0}"
+    ;;
+  slow_consume)
+    cat >/dev/null
+    /bin/sleep 0.30
+    printf "SLOW_CONSUME HELD=%s\n" "${RUSH_GATE_HELD:-0}"
+    ;;
+  fast_emit)
+    printf "FAST_EMIT\n"
+    ;;
+  hold)
+    if [ -n "${2:-}" ]; then
+      printf "%s\n" "$$" > "$2"
+    fi
+    /bin/sleep 30
+    ;;
+  version|--version)
+    printf "fake-cargo 1.0 HELD=%s\n" "${RUSH_GATE_HELD:-0}"
+    ;;
+  *)
+    printf "DEFAULT HELD=%s\n" "${RUSH_GATE_HELD:-0}"
+    ;;
+esac
+"#;
+    std::fs::write(&script, body).unwrap();
+    unsafe {
+        let c = std::ffi::CString::new(script.to_str().unwrap()).unwrap();
+        libc::chmod(c.as_ptr(), 0o755);
+    }
+    format!("{}:/usr/bin:/bin", bin_dir.display())
+}
+
+struct CmdOutput {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn spawn_rush_pgrp(cmd: &mut Command) -> Child {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    cmd.spawn().expect("spawn rush")
+}
+
+fn kill_pgrp(pid: u32, sig: i32) {
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), sig);
+        libc::kill(pid as libc::pid_t, sig);
+    }
+}
+
+fn run_rush_timeout(
+    daemon_dir: &Path,
+    path_env: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<CmdOutput, String> {
+    let mut cmd = common::command(rush_bin());
+    cmd.args(args)
+        .env("PATH", path_env)
+        .env("RUSH_DAEMON_DIR", daemon_dir)
+        .env("HANGAR_SESSION_ID", "gp59");
+    let mut child = spawn_rush_pgrp(&mut cmd);
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().expect("try_wait") {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                kill_pgrp(pid, libc::SIGKILL);
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(format!("command timed out after {timeout:?}: {args:?}"));
+            }
+            None => thread::sleep(Duration::from_millis(15)),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(CmdOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn assert_pipeline_ok(
+    daemon: &DaemonGuard,
+    path_env: &str,
+    script: &str,
+    expected_substr: &str,
+    label: &str,
+) {
+    let res = run_rush_timeout(
+        &daemon.dir,
+        path_env,
+        &["-c", script],
+        Duration::from_secs(5),
+    );
+    let out = match res {
+        Ok(o) => o,
+        Err(msg) => {
+            let (a, q) = daemon.gate_counts();
+            panic!("[{label}] {msg} (gate_active={a}, gate_queued={q})");
+        }
+    };
+    assert!(
+        out.status.success(),
+        "[{label}] failed: status={:?}\nstdout={}\nstderr={}",
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains(expected_substr),
+        "[{label}] expected {expected_substr:?} in stdout, got:\n{}",
+        out.stdout
+    );
+    daemon.wait_gate_idle(Duration::from_secs(2));
+}
+
+fn expected_emit_bytes() -> &'static str {
+    // 4096 lines * 66 bytes ("LINE-0000-" (10) + 55 'x' + "\n" (1)) = 270336
+    "BYTES=270336"
+}
+
+fn rush_in_path(bin_dir: &Path) -> String {
+    let link = bin_dir.join("rush");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(rush_bin(), &link).unwrap();
+    format!("{}:/usr/bin:/bin", bin_dir.display())
+}
+
+#[test]
+fn two_stage_pipeline_large_output_uds() {
+    let tmp = TempDir::new("2stage-uds");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | cargo consume",
+        expected_emit_bytes(),
+        "2-stage UDS",
+    );
+}
+
+#[test]
+fn two_stage_pipeline_large_output_fifo() {
+    let tmp = TempDir::new("2stage-fifo");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+    // Force FIFO fallback by removing rpc.sock
+    std::fs::remove_file(tmp.path().join("rpc.sock")).unwrap();
+
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | cargo consume",
+        expected_emit_bytes(),
+        "2-stage FIFO",
+    );
+}
+
+#[test]
+fn three_stage_and_position_pipelines() {
+    let tmp = TempDir::new("3stage");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | cargo mid | cargo consume",
+        expected_emit_bytes(),
+        "3-stage all gated",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | cat | wc -c",
+        "270336",
+        "gated front",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "printf 'abcdef\\n' | cargo mid | cat",
+        "abcdef",
+        "gated middle",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "printf 'abcdef\\n' | cargo consume",
+        "BYTES=7",
+        "gated back",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | cat | cargo consume",
+        expected_emit_bytes(),
+        "gated front and back",
+    );
+}
+
+#[test]
+fn pipe_stderr_pipelines() {
+    let tmp = TempDir::new("pipe-err");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    // 4096 lines * 66 bytes = 270336
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit_err 2>&1 | cargo consume",
+        "BYTES=270336",
+        "2>&1 |",
+    );
+    // `|&` falls back to zsh; verify it still completes and releases gate.
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit_err |& cargo consume",
+        "BYTES=270336",
+        "|& fallback",
+    );
+}
+
+#[test]
+fn brace_group_and_subshell_pipelines() {
+    let tmp = TempDir::new("group-subshell");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    for (label, script) in [
+        ("brace left", "{ cargo emit; } | cargo consume"),
+        ("brace right", "cargo emit | { cargo consume; }"),
+        ("subshell left", "(cargo emit) | cargo consume"),
+        ("subshell right", "cargo emit | (cargo consume)"),
+        ("subshell wrap", "(cargo emit | cargo consume)"),
+        ("both subshells", "(cargo emit) | (cargo consume)"),
+    ] {
+        assert_pipeline_ok(&daemon, &path_env, script, expected_emit_bytes(), label);
+    }
+}
+
+#[test]
+fn brace_group_and_subshell_pipelines_fifo() {
+    let tmp = TempDir::new("group-fifo");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+    std::fs::remove_file(tmp.path().join("rpc.sock")).unwrap();
+
+    for (label, script) in [
+        ("subshell left FIFO", "(cargo emit) | cargo consume"),
+        ("subshell right FIFO", "cargo emit | (cargo consume)"),
+        ("both subshells FIFO", "(cargo emit) | (cargo consume)"),
+    ] {
+        assert_pipeline_ok(&daemon, &path_env, script, expected_emit_bytes(), label);
+    }
+}
+
+#[test]
+fn function_and_cmdsub_pipelines() {
+    let tmp = TempDir::new("fn-cmdsub");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "f() { cargo \"$@\"; }; f emit | f consume",
+        expected_emit_bytes(),
+        "function both stages",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "f() { cargo emit; }; g() { cargo consume; }; f | g",
+        expected_emit_bytes(),
+        "two functions",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "echo \"$(cargo emit | cargo consume)\"",
+        expected_emit_bytes(),
+        "pipeline inside cmdsub",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | { out=$(cargo consume); printf '%s\\n' \"$out\"; }",
+        expected_emit_bytes(),
+        "cmdsub inside pipeline",
+    );
+}
+
+#[test]
+fn nested_rush_pipeline() {
+    let tmp = TempDir::new("nested-rush");
+    let bin_dir = tmp.path().join("bin");
+    let _ = write_fake_cargo(&bin_dir);
+    let path_env = rush_in_path(&bin_dir);
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | rush -c 'cargo consume'",
+        expected_emit_bytes(),
+        "cargo | nested rush",
+    );
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "rush -c 'cargo emit' | rush -c 'cargo consume'",
+        expected_emit_bytes(),
+        "nested rush | nested rush",
+    );
+}
+
+#[test]
+fn background_pipeline_and_concurrent_pipelines() {
+    let tmp = TempDir::new("bg-conc");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    assert_pipeline_ok(
+        &daemon,
+        &path_env,
+        "cargo emit | cargo consume & wait",
+        expected_emit_bytes(),
+        "background pipeline",
+    );
+
+    // Two separate pipelines competing for gate_limit=1 must both complete
+    // and be serialized (>= 500ms for two 300ms pipelines).
+    let d1 = tmp.path().to_path_buf();
+    let d2 = tmp.path().to_path_buf();
+    let p1 = path_env.clone();
+    let p2 = path_env.clone();
+    let t0 = Instant::now();
+    let h1 = thread::spawn(move || {
+        run_rush_timeout(
+            &d1,
+            &p1,
+            &["-c", "cargo emit | cargo slow_consume"],
+            Duration::from_secs(6),
+        )
+    });
+    let h2 = thread::spawn(move || {
+        run_rush_timeout(
+            &d2,
+            &p2,
+            &["-c", "cargo emit | cargo slow_consume"],
+            Duration::from_secs(6),
+        )
+    });
+    let r1 = h1.join().unwrap().expect("pipeline 1 timed out");
+    let r2 = h2.join().unwrap().expect("pipeline 2 timed out");
+    let elapsed = t0.elapsed();
+    assert!(r1.status.success(), "p1 failed: {}", r1.stderr);
+    assert!(r2.status.success(), "p2 failed: {}", r2.stderr);
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "expected serialized pipelines >= 500ms, got {elapsed:?}"
+    );
+    daemon.wait_gate_idle(Duration::from_secs(2));
+}
+
+#[test]
+fn early_exit_keeps_gate_until_all_stages_finish() {
+    let tmp = TempDir::new("early-exit");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    // Stage 0 finishes quickly while Stage 1 sleeps 300ms.
+    // Gate must remain held (1) until Stage 1 finishes, then drop to 0.
+    let mut cmd = common::command(rush_bin());
+    cmd.args(["-c", "cargo fast_emit | cargo slow_consume"])
+        .env("PATH", &path_env)
+        .env("RUSH_DAEMON_DIR", tmp.path());
+    let mut child = spawn_rush_pgrp(&mut cmd);
+    thread::sleep(Duration::from_millis(120));
+    let (active_mid, _) = daemon.gate_counts();
+    assert_eq!(
+        active_mid, 1,
+        "gate released too early while stage 1 still running"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let st = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            kill_pgrp(child.id(), libc::SIGKILL);
+            let _ = child.wait();
+            panic!("early_exit pipeline timed out");
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+    assert!(st.success());
+    daemon.wait_gate_idle(Duration::from_secs(2));
+
+    // Stage 1 exits early (SIGPIPE on upstream emit)
+    let short = run_rush_timeout(
+        tmp.path(),
+        &path_env,
+        &["-c", "cargo emit | cargo short_exit"],
+        Duration::from_secs(5),
+    )
+    .expect("short_exit pipeline timed out");
+    assert!(short.stdout.contains("SHORT"), "stdout: {}", short.stdout);
+    daemon.wait_gate_idle(Duration::from_secs(2));
+}
+
+#[test]
+fn sigint_and_sigkill_release_gate_uds_and_fifo() {
+    for use_fifo in [false, true] {
+        let tag = if use_fifo { "sig-fifo" } else { "sig-uds" };
+        let tmp = TempDir::new(tag);
+        let path_env = write_fake_cargo(&tmp.path().join("bin"));
+        let daemon = DaemonGuard::start(tmp.path(), 1);
+        if use_fifo {
+            std::fs::remove_file(tmp.path().join("rpc.sock")).unwrap();
+        }
+
+        // 1. SIGINT (Ctrl-C)
+        let mut cmd = common::command(rush_bin());
+        cmd.args(["-c", "cargo hold | cargo hold"])
+            .env("PATH", &path_env)
+            .env("RUSH_DAEMON_DIR", tmp.path());
+        let mut child = spawn_rush_pgrp(&mut cmd);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw = false;
+        while Instant::now() < deadline {
+            if daemon.gate_counts().0 == 1 {
+                saw = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw, "[{tag}] SIGINT victim did not acquire gate");
+        kill_pgrp(child.id(), libc::SIGINT);
+        let wait_dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_dl {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        kill_pgrp(child.id(), libc::SIGKILL);
+        let _ = child.wait();
+        daemon.wait_gate_idle(Duration::from_secs(3));
+
+        // 2. SIGKILL
+        let mut cmd2 = common::command(rush_bin());
+        cmd2.args(["-c", "cargo hold | cargo hold"])
+            .env("PATH", &path_env)
+            .env("RUSH_DAEMON_DIR", tmp.path());
+        let mut child2 = spawn_rush_pgrp(&mut cmd2);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut saw2 = false;
+        while Instant::now() < deadline2 {
+            if daemon.gate_counts().0 == 1 {
+                saw2 = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw2, "[{tag}] SIGKILL victim did not acquire gate");
+        let victim_pid = child2.id();
+        unsafe {
+            libc::kill(victim_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = child2.wait();
+        daemon.wait_gate_idle(Duration::from_secs(3));
+        // Clean up any orphaned fake cargo children from the killed shell
+        kill_pgrp(victim_pid, libc::SIGKILL);
+
+        // Next pipeline must succeed immediately
+        assert_pipeline_ok(
+            &daemon,
+            &path_env,
+            "cargo emit | cargo consume",
+            expected_emit_bytes(),
+            &format!("{tag} after signals"),
+        );
+    }
+}
+
+#[test]
+fn daemon_stop_and_upgrade_mid_pipeline() {
+    let tmp = TempDir::new("daemon-stop");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let mut daemon = DaemonGuard::start(tmp.path(), 1);
+
+    let d_dir = tmp.path().to_path_buf();
+    let p_env = path_env.clone();
+    let handle = thread::spawn(move || {
+        run_rush_timeout(
+            &d_dir,
+            &p_env,
+            &["-c", "cargo emit | cargo slow_consume"],
+            Duration::from_secs(6),
+        )
+    });
+
+    // Wait until gate is acquired, then stop the daemon mid-pipeline
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if daemon.gate_counts().0 == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    daemon.stop();
+
+    let out = handle.join().unwrap().expect("pipeline hung after daemon stop");
+    assert!(out.status.success(), "pipeline failed: {}", out.stderr);
+    assert!(out.stdout.contains("SLOW_CONSUME"), "stdout: {}", out.stdout);
+
+    // Upgrade busy check: while pipeline holds gate, prepare_upgrade must report busy
+    // and pipeline still completes cleanly.
+    let tmp2 = TempDir::new("daemon-upgrade");
+    let path_env2 = write_fake_cargo(&tmp2.path().join("bin"));
+    let daemon2 = DaemonGuard::start(tmp2.path(), 1);
+    let d_dir2 = tmp2.path().to_path_buf();
+    let p_env2 = path_env2.clone();
+    let handle2 = thread::spawn(move || {
+        run_rush_timeout(
+            &d_dir2,
+            &p_env2,
+            &["-c", "cargo emit | cargo slow_consume"],
+            Duration::from_secs(6),
+        )
+    });
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl2 {
+        if daemon2.gate_counts().0 == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let prep = daemon2.rpc(&format!(
+        "{{\"op\":\"prepare_upgrade\",\"pid\":{}}}",
+        daemon2.pid()
+    ));
+    assert!(
+        prep.contains("busy") || prep.contains("\"ok\":true"),
+        "unexpected prepare_upgrade response: {prep}"
+    );
+    let out2 = handle2
+        .join()
+        .unwrap()
+        .expect("pipeline hung during upgrade");
+    assert!(out2.status.success(), "pipeline2 failed: {}", out2.stderr);
+    daemon2.wait_gate_idle(Duration::from_secs(2));
+}
+
+#[test]
+fn single_ungated_and_no_daemon_unchanged() {
+    let tmp = TempDir::new("unchanged");
+    let path_env = write_fake_cargo(&tmp.path().join("bin"));
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    // Single gated command still gets HELD=1
+    let single = run_rush_timeout(
+        tmp.path(),
+        &path_env,
+        &["-c", "cargo version"],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(single.status.success());
+    assert!(single.stdout.contains("HELD=1"), "stdout: {}", single.stdout);
+
+    // Non-gated pipeline does not touch gate wait
+    let wait_before = daemon.total_gate_wait_us();
+    let ungated = run_rush_timeout(
+        tmp.path(),
+        &path_env,
+        &["-c", "echo hello | wc -c"],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(ungated.status.success());
+    assert_eq!(daemon.total_gate_wait_us(), wait_before);
+    daemon.wait_gate_idle(Duration::from_secs(2));
+
+    // No daemon directory: runs directly without hanging
+    let empty_dir = TempDir::new("no-daemon");
+    let nod = run_rush_timeout(
+        empty_dir.path(),
+        &path_env,
+        &["-c", "cargo emit | cargo consume"],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(nod.status.success());
+    assert!(nod.stdout.contains(expected_emit_bytes()));
+    assert!(nod.stdout.contains("HELD=0"));
+}
