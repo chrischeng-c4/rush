@@ -1020,8 +1020,40 @@ fn matches_selected_dev_dir(canon_dev: &Path, xcode_select_link: &Path) -> bool 
         .is_some_and(|b| canon_dev == b)
 }
 
+fn is_real_abs_dir_chain(path: &Path) -> bool {
+    if !path.is_absolute() || has_parent_dir(path) {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur.push(part);
+                if !is_real_dir(&cur) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn resolve_explicit_apple_dev_dir(raw: &Path, ctx: &SystemConfigContext<'_>) -> Option<PathBuf> {
     let dev = normalize_apple_dev_dir(raw)?;
+    // Avoid `canonicalize` walks when the entire path under an approved root consists of real
+    // directories with no `..` components; aliases and traversal paths still go through the
+    // canonical checks below.
+    if ctx
+        .apple_dev_roots
+        .iter()
+        .any(|root| dev.starts_with(Path::new(root)))
+        && is_real_abs_dir_chain(&dev)
+    {
+        return Some(dev);
+    }
     let canon_dev = std::fs::canonicalize(&dev).ok()?;
     if is_under_apple_dev_roots(&canon_dev, ctx.apple_dev_roots)
         || matches_selected_dev_dir(&canon_dev, ctx.xcode_select_link)
