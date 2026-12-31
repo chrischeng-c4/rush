@@ -191,6 +191,7 @@ pub struct Shell {
     pub telem_route: &'static str,
     pub telem_gate_wait_us: u64,
     active_gates: Vec<(i32, crate::ipc::GateGuard)>,
+    pipe_gate_depth: usize,
     pub dir_stack: Vec<String>,
     pub history_entries: Vec<String>,
 }
@@ -291,6 +292,7 @@ impl Shell {
             telem_route: "rush_inproc",
             telem_gate_wait_us: 0,
             active_gates: Vec::new(),
+            pipe_gate_depth: 0,
             dir_stack: Vec::new(),
             history_entries: Vec::new(),
         };
@@ -1830,6 +1832,25 @@ impl Shell {
     }
 
     fn run_pipe(&mut self, cmds: &[Command]) -> R {
+        let pipe_gate = if !self.interactive && self.pipe_gate_depth == 0 {
+            self.pipeline_heavy_tool(cmds)
+                .and_then(crate::ipc::acquire_gate)
+        } else {
+            None
+        };
+        if let Some(ref g) = pipe_gate {
+            self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
+            self.pipe_gate_depth += 1;
+        }
+        let res = self.run_pipe_inner(cmds);
+        if pipe_gate.is_some() {
+            self.pipe_gate_depth -= 1;
+        }
+        drop(pipe_gate);
+        res
+    }
+
+    fn run_pipe_inner(&mut self, cmds: &[Command]) -> R {
         let first = self.plan_group(cmds, 1);
         if let Some(group) = first {
             if group.len() == cmds.len() {
@@ -1838,6 +1859,226 @@ impl Shell {
             return self.run_pipe_groups(cmds, Some(group), None);
         }
         self.run_pipe_groups(cmds, None, None)
+    }
+
+    fn pipeline_heavy_tool(&self, cmds: &[Command]) -> Option<&'static str> {
+        let mut visited = Vec::new();
+        for cmd in cmds {
+            if let Some(tool) = self.cmd_heavy_tool(cmd, &mut visited) {
+                return Some(tool);
+            }
+        }
+        None
+    }
+
+    fn prog_heavy_tool(&self, prog: &Program, visited: &mut Vec<String>) -> Option<&'static str> {
+        for item in &prog.items {
+            if let Some(tool) = self.pipe_heavy_tool(&item.andor.first, visited) {
+                return Some(tool);
+            }
+            for (_, p) in &item.andor.rest {
+                if let Some(tool) = self.pipe_heavy_tool(p, visited) {
+                    return Some(tool);
+                }
+            }
+        }
+        None
+    }
+
+    fn pipe_heavy_tool(&self, pipe: &Pipeline, visited: &mut Vec<String>) -> Option<&'static str> {
+        for cmd in &pipe.cmds {
+            if let Some(tool) = self.cmd_heavy_tool(cmd, visited) {
+                return Some(tool);
+            }
+        }
+        None
+    }
+
+    fn parts_heavy_tool(&self, parts: &[Part], visited: &mut Vec<String>) -> Option<&'static str> {
+        for part in parts {
+            match part {
+                Part::CmdSub(p) => {
+                    if let Some(tool) = self.prog_heavy_tool(p, visited) {
+                        return Some(tool);
+                    }
+                }
+                Part::DQ(inner) | Part::Arith(inner) => {
+                    if let Some(tool) = self.parts_heavy_tool(inner, visited) {
+                        return Some(tool);
+                    }
+                }
+                Part::Param(pe) => {
+                    let sub = match &pe.op {
+                        ParamOp::Default { word, .. }
+                        | ParamOp::Assign { word, .. }
+                        | ParamOp::Error { word, .. }
+                        | ParamOp::Alt { word, .. }
+                        | ParamOp::TrimPrefix { word, .. }
+                        | ParamOp::TrimSuffix { word, .. } => self.parts_heavy_tool(word, visited),
+                        ParamOp::Replace { pat, rep, .. } => self
+                            .parts_heavy_tool(pat, visited)
+                            .or_else(|| self.parts_heavy_tool(rep, visited)),
+                        ParamOp::Substr { off, len } => {
+                            self.parts_heavy_tool(off, visited).or_else(|| {
+                                len.as_deref()
+                                    .and_then(|l| self.parts_heavy_tool(l, visited))
+                            })
+                        }
+                        ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => None,
+                    };
+                    if sub.is_some() {
+                        return sub;
+                    }
+                }
+                Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => {}
+            }
+        }
+        None
+    }
+
+    fn redirs_heavy_tool(
+        &self,
+        redirs: &[Redirect],
+        visited: &mut Vec<String>,
+    ) -> Option<&'static str> {
+        for r in redirs {
+            if let Some(tool) = self.parts_heavy_tool(&r.word, visited) {
+                return Some(tool);
+            }
+            if let Some(here) = &r.here {
+                if let Some(tool) = self.parts_heavy_tool(&here.borrow(), visited) {
+                    return Some(tool);
+                }
+            }
+        }
+        None
+    }
+
+    fn cond_heavy_tool(&self, expr: &CondExpr, visited: &mut Vec<String>) -> Option<&'static str> {
+        match expr {
+            CondExpr::Word(w) | CondExpr::Unary(_, w) => self.parts_heavy_tool(w, visited),
+            CondExpr::Binary(a, _, b) => self
+                .parts_heavy_tool(a, visited)
+                .or_else(|| self.parts_heavy_tool(b, visited)),
+            CondExpr::Not(e) => self.cond_heavy_tool(e, visited),
+            CondExpr::And(a, b) | CondExpr::Or(a, b) => self
+                .cond_heavy_tool(a, visited)
+                .or_else(|| self.cond_heavy_tool(b, visited)),
+        }
+    }
+
+    fn cmd_heavy_tool(&self, cmd: &Command, visited: &mut Vec<String>) -> Option<&'static str> {
+        match cmd {
+            Command::Simple(sc) => {
+                for (_, w) in &sc.assigns {
+                    if let Some(tool) = self.parts_heavy_tool(w, visited) {
+                        return Some(tool);
+                    }
+                }
+                for w in &sc.words {
+                    if let Some(tool) = self.parts_heavy_tool(w, visited) {
+                        return Some(tool);
+                    }
+                }
+                if let Some(tool) = self.redirs_heavy_tool(&sc.redirs, visited) {
+                    return Some(tool);
+                }
+                let name = sc.words.first().and_then(crate::guard::literal)?;
+                let mut argv = vec![name.clone()];
+                for w in sc.words.iter().skip(1).take(3) {
+                    if let Some(s) = crate::guard::literal(w) {
+                        argv.push(s);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(tool) = crate::ipc::classify_heavy_tool(&argv) {
+                    return Some(tool);
+                }
+                let base = name.rsplit('/').next().unwrap_or(&name);
+                if let Some(body) = self.funcs.get(&name) {
+                    if !visited.iter().any(|v| v == &name) {
+                        visited.push(name.clone());
+                        let found = self.cmd_heavy_tool(body, visited);
+                        visited.pop();
+                        if found.is_some() {
+                            return found;
+                        }
+                    }
+                }
+                if matches!(base, "rush" | "sh" | "bash" | "zsh") {
+                    if let Some(idx) = sc
+                        .words
+                        .iter()
+                        .skip(1)
+                        .position(|w| crate::guard::literal(w).is_some_and(|s| s == "-c"))
+                    {
+                        if let Some(script) = sc.words.get(idx + 2).and_then(crate::guard::literal)
+                        {
+                            let parsed = if self.opts.zsh {
+                                parser::parse_zsh(&script)
+                            } else {
+                                parser::parse(&script)
+                            };
+                            if let Ok(prog) = parsed {
+                                return self.prog_heavy_tool(&prog, visited);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Command::Compound(c, redirs) => {
+                if let Some(tool) = self.redirs_heavy_tool(redirs, visited) {
+                    return Some(tool);
+                }
+                match c {
+                    Compound::Brace(p) | Compound::Subshell(p) => self.prog_heavy_tool(p, visited),
+                    Compound::If { conds, els } => {
+                        for (cond, body) in conds {
+                            if let Some(tool) = self
+                                .prog_heavy_tool(cond, visited)
+                                .or_else(|| self.prog_heavy_tool(body, visited))
+                            {
+                                return Some(tool);
+                            }
+                        }
+                        els.as_ref().and_then(|p| self.prog_heavy_tool(p, visited))
+                    }
+                    Compound::While { cond, body, .. } => self
+                        .prog_heavy_tool(cond, visited)
+                        .or_else(|| self.prog_heavy_tool(body, visited)),
+                    Compound::For { words, body, .. } => {
+                        if let Some(ws) = words {
+                            for w in ws {
+                                if let Some(tool) = self.parts_heavy_tool(w, visited) {
+                                    return Some(tool);
+                                }
+                            }
+                        }
+                        self.prog_heavy_tool(body, visited)
+                    }
+                    Compound::Case { word, arms, .. } => {
+                        if let Some(tool) = self.parts_heavy_tool(word, visited) {
+                            return Some(tool);
+                        }
+                        for (pats, body) in arms {
+                            for p in pats {
+                                if let Some(tool) = self.parts_heavy_tool(p, visited) {
+                                    return Some(tool);
+                                }
+                            }
+                            if let Some(tool) = self.prog_heavy_tool(body, visited) {
+                                return Some(tool);
+                            }
+                        }
+                        None
+                    }
+                    Compound::Cond { expr, .. } => self.cond_heavy_tool(expr, visited),
+                }
+            }
+            Command::FuncDef(_, _, _) => None,
+        }
     }
 
     fn run_pipe_groups(
@@ -3203,7 +3444,7 @@ impl Shell {
             }
         }
         self.telem_route = "rush_ext";
-        let gate_guard = if !self.interactive {
+        let gate_guard = if !self.interactive && self.pipe_gate_depth == 0 {
             crate::ipc::classify_heavy_tool(argv).and_then(crate::ipc::acquire_gate)
         } else {
             None
@@ -3212,7 +3453,7 @@ impl Shell {
             self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
         }
         let mut gate_temp: Vec<(String, String)>;
-        let eff_temp: &[(String, String)] = if gate_guard.is_some() {
+        let eff_temp: &[(String, String)] = if gate_guard.is_some() || self.pipe_gate_depth > 0 {
             gate_temp = temp.to_vec();
             gate_temp.push(("RUSH_GATE_HELD".to_string(), "1".to_string()));
             &gate_temp

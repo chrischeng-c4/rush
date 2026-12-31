@@ -284,7 +284,7 @@ case "$mode" in
     if [ -n "${2:-}" ]; then
       printf "%s\n" "$$" > "$2"
     fi
-    /bin/sleep 30
+    exec /bin/sleep 30
     ;;
   version|--version)
     printf "fake-cargo 1.0 HELD=%s\n" "${RUSH_GATE_HELD:-0}"
@@ -512,14 +512,26 @@ fn pipe_stderr_pipelines() {
         "BYTES=270336",
         "2>&1 |",
     );
-    // `|&` falls back to zsh; verify it still completes and releases gate.
-    assert_pipeline_ok(
-        &daemon,
+    // In plain `rush -c`, `|&` is rejected with exit 2 (never hangs or leaks gate).
+    let pipe_amp = run_rush_timeout(
+        &daemon.dir,
         &path_env,
-        "cargo emit_err |& cargo consume",
-        "BYTES=270336",
-        "|& fallback",
+        &["-c", "cargo emit_err |& cargo consume"],
+        Duration::from_secs(5),
+    )
+    .expect("|& timed out");
+    assert_eq!(
+        pipe_amp.status.code(),
+        Some(2),
+        "stderr: {}",
+        pipe_amp.stderr
     );
+    assert!(
+        pipe_amp.stderr.contains("2>&1 |"),
+        "unexpected stderr: {}",
+        pipe_amp.stderr
+    );
+    daemon.wait_gate_idle(Duration::from_secs(2));
 }
 
 #[test]
@@ -699,6 +711,50 @@ fn early_exit_keeps_gate_until_all_stages_finish() {
     assert!(st.success());
     daemon.wait_gate_idle(Duration::from_secs(2));
 
+    // Stage 0 is SIGKILLed while Stage 1 sleeps 300ms: gate stays held until Stage 1 exits.
+    let pid_file = tmp.path().join("stage0.pid");
+    let script = format!("cargo hold {} | cargo slow_consume", pid_file.display());
+    let mut cmd_k = common::command(rush_bin());
+    cmd_k
+        .args(["-c", &script])
+        .env("PATH", &path_env)
+        .env("RUSH_DAEMON_DIR", tmp.path());
+    let mut child_k = spawn_rush_pgrp(&mut cmd_k);
+    let pid_dl = Instant::now() + Duration::from_secs(3);
+    let mut stage0_pid: Option<i32> = None;
+    while Instant::now() < pid_dl {
+        if let Ok(s) = std::fs::read_to_string(&pid_file) {
+            if let Ok(p) = s.trim().parse::<i32>() {
+                stage0_pid = Some(p);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let stage0_pid = stage0_pid.expect("stage 0 did not write pid file");
+    unsafe {
+        libc::kill(stage0_pid, libc::SIGKILL);
+    }
+    thread::sleep(Duration::from_millis(100));
+    let (active_after_k, _) = daemon.gate_counts();
+    assert_eq!(
+        active_after_k, 1,
+        "gate released before stage 1 finished after stage 0 SIGKILL"
+    );
+    let wait_dl_k = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child_k.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= wait_dl_k {
+            kill_pgrp(child_k.id(), libc::SIGKILL);
+            let _ = child_k.wait();
+            panic!("stage0-SIGKILL pipeline timed out");
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    daemon.wait_gate_idle(Duration::from_secs(2));
+
     // Stage 1 exits early (SIGPIPE on upstream emit)
     let short = run_rush_timeout(
         tmp.path(),
@@ -813,9 +869,16 @@ fn daemon_stop_and_upgrade_mid_pipeline() {
     }
     daemon.stop();
 
-    let out = handle.join().unwrap().expect("pipeline hung after daemon stop");
+    let out = handle
+        .join()
+        .unwrap()
+        .expect("pipeline hung after daemon stop");
     assert!(out.status.success(), "pipeline failed: {}", out.stderr);
-    assert!(out.stdout.contains("SLOW_CONSUME"), "stdout: {}", out.stdout);
+    assert!(
+        out.stdout.contains("SLOW_CONSUME"),
+        "stdout: {}",
+        out.stdout
+    );
 
     // Upgrade busy check: while pipeline holds gate, prepare_upgrade must report busy
     // and pipeline still completes cleanly.
@@ -870,7 +933,11 @@ fn single_ungated_and_no_daemon_unchanged() {
     )
     .unwrap();
     assert!(single.status.success());
-    assert!(single.stdout.contains("HELD=1"), "stdout: {}", single.stdout);
+    assert!(
+        single.stdout.contains("HELD=1"),
+        "stdout: {}",
+        single.stdout
+    );
 
     // Non-gated pipeline does not touch gate wait
     let wait_before = daemon.total_gate_wait_us();
