@@ -487,3 +487,38 @@ fn non_utf8_filename_matches_zsh() {
     );
     assert_eq!(norm(&ro.stderr, &r), norm(&zo.stderr, &z));
 }
+
+#[test]
+fn extended_glob_and_pattern_chars_deny_on_handover_but_allow_in_rush() {
+    let sp = Space::new("extglob");
+    let lit_hash = sp.work.join("a#1");
+    let lit_caret = sp.work.join("x^y");
+    std::fs::write(&lit_hash, "h").unwrap();
+    std::fs::write(&lit_caret, "c").unwrap();
+
+    // Handed over to zsh (`true && true & wait;`): pattern characters must stay denied (126).
+    for cmd in [
+        "rm -r ../^zz",
+        "rm -rf dir/^keep",
+        "rm a#",
+        "rm '(a|b)'",
+        "rm '!(x)'",
+        "rm '@(x)'",
+        "rm '<1-9>'",
+    ] {
+        let out = sp.run_agent_in(&sp.work, &format!("true && true & wait; {cmd}"), &[]);
+        assert_eq!(out.code, 126, "{cmd}: stderr={}", out.stderr);
+        assert!(
+            !out.stderr.to_lowercase().contains("trash"),
+            "{cmd}: stderr={}",
+            out.stderr
+        );
+    }
+
+    // Executed by rush directly: literal quoted names with `#` and `^` are checked after
+    // expansion and deleted normally.
+    let out = sp.run_agent_in(&sp.work, "rm 'a#1' 'x^y'", &[]);
+    assert_eq!(out.code, 0, "stderr={}", out.stderr);
+    assert_eq!(out.stderr, "");
+    assert!(!lit_hash.exists() && !lit_caret.exists());
+}

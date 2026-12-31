@@ -96,14 +96,14 @@ impl Place {
         }
     }
 
-    /// Issue #330: non-protected deletion runs directly via `rm` stand-in, no trash.
+    /// Issue #330: non-protected deletion runs directly via `rm` stand-in exactly once, no trash.
     fn trashed(&self, entry: &str, script: &str) {
         let seen = self.run(entry, script);
         let at = format!("{entry}: {script}: {} {}", seen.stderr, seen.route);
         assert_eq!(seen.code, Some(0), "{at}");
         assert!(!seen.stderr.contains("trash"), "{at}");
         assert!(!self.root.join("trash").exists(), "{at}");
-        assert!(!seen.ran.is_empty(), "{at}");
+        assert_eq!(seen.ran.lines().count(), 1, "{at}: ran={:?}", seen.ran);
         assert!(seen.route.starts_with("rush"), "{at}");
     }
 
@@ -118,20 +118,23 @@ impl Place {
         assert!(!self.root.join("trash").exists(), "{at}");
     }
 
-    /// No `rm` ran (or if rush executed it directly, no trash redirect occurred).
+    /// Strictly check both outcomes: denied (nothing ran, victim kept) or allowed direct
+    /// (ran exactly once, no trash). Never skips assertions based on route.
     fn safe(&self, entry: &str, script: &str) {
         let seen = self.run(entry, script);
         let at = format!("{entry}: {script}: {} {}", seen.stderr, seen.route);
-        if seen.route.starts_with("rush") {
-            assert!(!seen.stderr.contains("trash"), "{at}");
-            assert!(!self.root.join("trash").exists(), "{at}");
-        } else {
+        assert!(!seen.stderr.contains("trash"), "{at}");
+        assert!(!self.root.join("trash").exists(), "{at}");
+        if seen.code == Some(126) {
             assert_eq!(seen.ran, "", "{at}");
             assert_eq!(
                 std::fs::read_to_string(&self.victim).unwrap(),
                 "keep",
                 "{at}"
             );
+        } else {
+            assert_eq!(seen.code, Some(0), "{at}");
+            assert_eq!(seen.ran.lines().count(), 1, "{at}: ran={:?}", seen.ran);
         }
     }
 }
@@ -178,7 +181,7 @@ fn another_shell_does_not_get_a_sourced_deletion() {
     p.write("sub/only.sh", "d=../link/f; rm \"$d\"\n");
     p.write("named.sh", "c=rm; \"$c\" link/f; rm link/f\n");
     for text in [
-        "rm ..\n",
+        "rm ../home/.Trash/f\n",
         "d=link/f; rm \"$d\"\n",
         "echo out; rm -f \"$HOME/.Trash/f\"\n",
     ] {

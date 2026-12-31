@@ -123,9 +123,9 @@ fn removal_after_a_reserved_word() {
     env.denied(&[
         "repeat 1 rm -f \"$TARGET\"",
         "repeat 1 { rm -f \"$TARGET\" }",
-        "coproc rm -f ..",
-        "time { rm -f .. }",
-        "{ true } always { rm -f ..; }",
+        "coproc rm -f ../../.Trash/saved",
+        "time { rm -f ../../.Trash/saved }",
+        "{ true } always { rm -f ../../.Trash/saved; }",
         "repeat 1 cd ../outside; rm -f victim; autoload x",
         "{ true } always { cd ../outside; }; rm -f victim; autoload x",
     ]);

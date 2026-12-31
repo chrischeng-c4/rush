@@ -70,7 +70,7 @@ pub fn trash_dir() -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(home).join(".Trash");
-    Some(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_normalize(&p)))
+    Some(canonical_existing_prefix(&p))
 }
 
 impl Verdict {
@@ -2850,8 +2850,16 @@ impl<'a> Guard<'a> {
             // what about an operand is known only when the command runs
             asks_for_the_directory();
             let unknown = |op: &Option<String>| match op {
-                // a word that the shell can still change: a pattern, a brace, `~`, `=name`
-                Some(t) if t.contains(['*', '?', '[', ']', '{', '}', '~']) => Some("targets"),
+                // a word that the shell can still change: a pattern (including zsh
+                // extendedglob `^`, `#`, `(`, `)`, `|`, `<`, `>` and bash extglob),
+                // a brace, `~`, `=name`
+                Some(t)
+                    if t.contains([
+                        '*', '?', '[', ']', '{', '}', '~', '^', '#', '(', ')', '|', '<', '>',
+                    ]) =>
+                {
+                    Some("targets")
+                }
                 Some(t) if t.starts_with('=') => Some("targets"),
                 None => Some("targets"),
                 Some(t) if self.moves.get() && !t.starts_with('/') => Some("directory"),
@@ -3343,6 +3351,27 @@ fn workspace_root(cwd: &Path) -> Option<PathBuf> {
 
 /// The path that a delete command acts on. The last component is not followed when it
 /// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
+fn canonical_existing_prefix(path: &Path) -> PathBuf {
+    let normalized = lexical_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = normalized.as_path();
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        missing.push(name);
+        if let Ok(canon) = std::fs::canonicalize(parent) {
+            let mut out = canon;
+            for part in missing.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
 fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
     let operand_os = crate::raw::os(operand);
     let path = Path::new(&*operand_os);
@@ -3351,13 +3380,14 @@ fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
     } else {
         cwd.join(path)
     };
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical_normalize(p));
     if operand.ends_with('/') {
-        return canonical(&candidate);
+        return canonical_existing_prefix(&candidate);
     }
     match (candidate.parent(), candidate.components().next_back()) {
-        (Some(parent), Some(Component::Normal(name))) => canonical(parent).join(name),
-        _ => canonical(&candidate),
+        (Some(parent), Some(Component::Normal(name))) => {
+            canonical_existing_prefix(parent).join(name)
+        }
+        _ => canonical_existing_prefix(&candidate),
     }
 }
 
@@ -4334,8 +4364,7 @@ fn is_catastrophic_target(
     if let Ok(home) = std::env::var("HOME") {
         if !home.trim().is_empty() {
             let home_p = PathBuf::from(&home);
-            let home_canon =
-                std::fs::canonicalize(&home_p).unwrap_or_else(|_| lexical_normalize(&home_p));
+            let home_canon = canonical_existing_prefix(&home_p);
             if target == home_canon {
                 return Some(format!(
                     "`{program}' target `{raw_op}' is the home directory"
@@ -4874,6 +4903,59 @@ mod tests {
         ));
         assert!(matches!(
             remove_verdict(&repo, &["rm", "file", "-x"]),
+            Verdict::Allow
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relative_protected_path_depends_on_cwd_and_extglob_is_runtime() {
+        let tmp = remove_layout("rel-cwd");
+        let repo = tmp.join("repo");
+        let sub = repo.join("sub");
+        let home_trash = tmp.join("home/.Trash");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&home_trash).unwrap();
+        // Point HOME at our temporary fake home only inside this unit test's target check
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", tmp.join("home"));
+
+        // Correct cwd (`repo/sub`): `../../home/.Trash/saved` resolves to fake HOME/.Trash -> Deny
+        assert!(matches!(
+            remove_verdict(&sub, &["rm", "../../home/.Trash/saved"]),
+            Verdict::Deny(_)
+        ));
+        // Wrong cwd (`repo`): same relative path does NOT resolve to fake HOME/.Trash -> Allow
+        assert!(matches!(
+            remove_verdict(&repo, &["rm", "../../home/.Trash/saved"]),
+            Verdict::Allow
+        ));
+
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        // Before runtime: extglob / pattern chars produce Runtime (denied on handover)
+        for pat in [
+            "../^zz",
+            "dir/^keep",
+            "a#",
+            "(a|b)",
+            "!(x)",
+            "@(x)",
+            "<1-9>",
+        ] {
+            let p = parser::parse(&format!("rm '{pat}'")).unwrap();
+            let v = Guard::first(List::Program(&p), false).whole(&p);
+            assert!(
+                matches!(v, Verdict::Runtime(_)),
+                "expected Runtime for {pat}, got {v:?}"
+            );
+        }
+        // At runtime: literal names with `#` or `^` are allowed
+        assert!(matches!(
+            remove_verdict(&repo, &["rm", "a#1", "x^y"]),
             Verdict::Allow
         ));
         let _ = std::fs::remove_dir_all(&tmp);

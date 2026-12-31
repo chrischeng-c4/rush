@@ -146,8 +146,9 @@ fn command_string_after_other_options() {
 /// stand-ins, so what these would run is a removal in the temporary directory.
 #[test]
 fn letters_that_look_like_a_long_option() {
-    // Issue #330: use a protected target (`..`) so the guard must still deny it (126).
-    let command = "rm -f ..";
+    // Issue #330: target the fake HOME/.Trash/saved via relative path `../../.Trash/saved`
+    // (HOME is `dir`, cwd is `dir/sandbox/work`; off by one level would NOT match HOME/.Trash).
+    let command = "rm -f ../../.Trash/saved";
     let scripts: Vec<String> = [
         "bash +e -rcfile 'CMD'",
         "sh +x -rcfile 'CMD'",
@@ -317,7 +318,7 @@ fn action_of_a_trap() {
         "trap 'trap \"sudo true\" EXIT' INT; typeset -i q=1",
         "trap '{sudo,true}' EXIT; typeset -i q=1",
         "trap '{git,reset,--hard}' EXIT; typeset -i q=1",
-        "trap '{rm,-rf,..}' EXIT; typeset -i q=1",
+        "trap '{rm,-rf,../../.Trash/saved}' EXIT; typeset -i q=1",
         "trap $\"sudo true\" EXIT; typeset -i q=1",
         "trap '. ./s.sh' EXIT; typeset -i q=1",
         "f() { trap 'sudo true' EXIT; }; f; typeset -i q=1",
@@ -325,9 +326,9 @@ fn action_of_a_trap() {
         "echo $(trap 'sudo true' EXIT); typeset -i q=1",
         "sh -c \"trap 'sudo true' EXIT\"",
         // a protected target that is written out, and one that is not beside it
-        "trap 'rm -rf ..' EXIT; typeset -i q=1",
-        "trap 'rm -rf \"$TARGET\" ..' EXIT; typeset -i q=1",
-        "trap 'rm -rf .. \"$TARGET\"' EXIT; typeset -i q=1",
+        "trap 'rm -rf ../../.Trash/saved' EXIT; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" ../../.Trash/saved' EXIT; typeset -i q=1",
+        "trap 'rm -rf ../../.Trash/saved \"$TARGET\"' EXIT; typeset -i q=1",
         // rush runs it: before the commands in front of it, not after them
         "echo first > first; trap 'sudo true' EXIT",
     ]);
@@ -492,8 +493,10 @@ fn trap_with_a_target_outside_the_workspace() {
     // Protected target in `trap` handed over to another shell is still denied (126).
     for entry in ["zsh", "bash", "sh"] {
         let mut c = env.sb.command(RUSH);
-        c.arg0(entry)
-            .args(["-c", "trap 'rm -f ..' EXIT; typeset -i q=1"]);
+        c.arg0(entry).args([
+            "-c",
+            "trap 'rm -f ../../.Trash/saved' EXIT; typeset -i q=1",
+        ]);
         let seen = Env::output(c);
         assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
     }
