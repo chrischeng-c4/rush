@@ -63,16 +63,6 @@ pub enum ArgvAction {
     Deny(String),
 }
 
-/// Resolve the default Trash directory (`$HOME/.Trash`) so targets inside it remain protected.
-pub fn trash_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    if home.trim().is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(home).join(".Trash");
-    Some(canonical_existing_prefix(&p))
-}
-
 impl Verdict {
     fn rank(&self) -> u8 {
         match self {
@@ -2829,6 +2819,11 @@ impl<'a> Guard<'a> {
     }
 
     fn remove(&self, program: &str, args: Words) -> Verdict {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.remove_with_home(program, args, home.as_deref())
+    }
+
+    fn remove_with_home(&self, program: &str, args: Words, home: Option<&Path>) -> Verdict {
         // BSD `rm', `rmdir' and `unlink' stop reading options at the first operand:
         // a later word that starts with `-' is a path.
         let mut operands: Vec<&Option<String>> = Vec::new();
@@ -2895,12 +2890,16 @@ impl<'a> Guard<'a> {
                 return Verdict::Deny(format!("`{program} ~' targets the home directory"));
             }
             let target = if let Some(rest) = op.strip_prefix("~/") {
-                match std::env::var("HOME") {
-                    Ok(home) if !home.trim().is_empty() => {
-                        let base = PathBuf::from(home);
-                        resolve_target(&base, rest)
+                match home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
+                    Some(base) => {
+                        let rest = rest.trim_start_matches('/');
+                        if rest.is_empty() {
+                            resolve_path(base, true)
+                        } else {
+                            resolve_target(base, rest)
+                        }
                     }
-                    _ => {
+                    None => {
                         return Verdict::Deny(format!(
                             "`{program} {op}': the home directory is not known"
                         ));
@@ -2909,7 +2908,15 @@ impl<'a> Guard<'a> {
             } else {
                 resolve_target(&cwd, op)
             };
-            if let Some(reason) = is_catastrophic_target(program, op, &target, root.as_deref()) {
+            let target = match target {
+                Ok(t) => t,
+                Err(reason) => {
+                    return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
+                }
+            };
+            if let Some(reason) =
+                is_catastrophic_target(program, op, &target, root.as_deref(), home)
+            {
                 return Verdict::Deny(reason);
             }
         }
@@ -3349,30 +3356,127 @@ fn workspace_root(cwd: &Path) -> Option<PathBuf> {
         .and_then(|d| std::fs::canonicalize(d).ok())
 }
 
-/// The path that a delete command acts on. The last component is not followed when it
-/// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
-fn canonical_existing_prefix(path: &Path) -> PathBuf {
-    let normalized = lexical_normalize(path);
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
-        return canon;
-    }
-    let mut missing = Vec::new();
-    let mut cur = normalized.as_path();
-    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-        missing.push(name);
-        if let Ok(canon) = std::fs::canonicalize(parent) {
-            let mut out = canon;
-            for part in missing.into_iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        cur = parent;
-    }
-    normalized
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+#[derive(Debug)]
+enum PathStep {
+    Parent,
+    Normal(std::ffi::OsString),
 }
 
-fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
+fn push_steps(queue: &mut std::collections::VecDeque<PathStep>, path: &Path, front: bool) {
+    let steps = path.components().filter_map(|c| match c {
+        Component::ParentDir => Some(PathStep::Parent),
+        Component::Normal(part) => Some(PathStep::Normal(part.to_os_string())),
+        Component::Prefix(_) | Component::RootDir | Component::CurDir => None,
+    });
+    if front {
+        let items: Vec<PathStep> = steps.collect();
+        for step in items.into_iter().rev() {
+            queue.push_front(step);
+        }
+    } else {
+        queue.extend(steps);
+    }
+}
+
+/// Resolve `path` left-to-right like the kernel: expand symbolic links before applying
+/// `..`, and apply lexical normalization only to a nonexistent tail. Unreadable
+/// directories, symlink loops, or other I/O errors return `Err` so callers fail closed.
+fn resolve_path(path: &Path, follow_last: bool) -> Result<PathBuf, String> {
+    let start: std::borrow::Cow<Path> = if path.is_absolute() {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("cannot determine current directory: {e}"))?;
+        std::borrow::Cow::Owned(cwd.join(path))
+    };
+    let mut cur = PathBuf::from("/");
+    let mut queue = std::collections::VecDeque::new();
+    push_steps(&mut queue, &start, false);
+    let mut missing: usize = 0;
+    let mut symlinks: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Parent => {
+                if missing > 0 {
+                    cur.pop();
+                    missing -= 1;
+                } else {
+                    let dotdot = cur.join("..");
+                    std::fs::symlink_metadata(&dotdot).map_err(|e| {
+                        format!("cannot traverse `{}`: {e}", crate::raw::os_string(&cur))
+                    })?;
+                    if cur != Path::new("/") {
+                        cur.pop();
+                    }
+                }
+            }
+            PathStep::Normal(name) => {
+                if missing > 0 {
+                    cur.push(name);
+                    missing += 1;
+                    continue;
+                }
+                let next = cur.join(&name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if !queue.is_empty() || follow_last {
+                            symlinks += 1;
+                            if symlinks > MAX_SYMLINK_DEPTH {
+                                return Err(format!(
+                                    "too many levels of symbolic links at `{}`",
+                                    crate::raw::os_string(&next)
+                                ));
+                            }
+                            let target = std::fs::read_link(&next).map_err(|e| {
+                                format!("cannot read link `{}`: {e}", crate::raw::os_string(&next))
+                            })?;
+                            if target.as_os_str().is_empty() {
+                                return Err(format!(
+                                    "empty symbolic link target at `{}`",
+                                    crate::raw::os_string(&next)
+                                ));
+                            }
+                            if target.is_absolute() {
+                                cur = PathBuf::from("/");
+                                missing = 0;
+                            }
+                            push_steps(&mut queue, &target, true);
+                        } else {
+                            cur = next;
+                        }
+                    }
+                    Ok(meta) => {
+                        if !queue.is_empty() && !meta.file_type().is_dir() {
+                            return Err(format!(
+                                "`{}` is not a directory",
+                                crate::raw::os_string(&next)
+                            ));
+                        }
+                        cur = next;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        cur = next;
+                        missing = 1;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot inspect `{}`: {e}",
+                            crate::raw::os_string(&next)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// The path that a delete command acts on. The last component is not followed when it
+/// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
+fn resolve_target(cwd: &Path, operand: &str) -> Result<PathBuf, String> {
     let operand_os = crate::raw::os(operand);
     let path = Path::new(&*operand_os);
     let candidate = if path.is_absolute() {
@@ -3380,15 +3484,8 @@ fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
     } else {
         cwd.join(path)
     };
-    if operand.ends_with('/') {
-        return canonical_existing_prefix(&candidate);
-    }
-    match (candidate.parent(), candidate.components().next_back()) {
-        (Some(parent), Some(Component::Normal(name))) => {
-            canonical_existing_prefix(parent).join(name)
-        }
-        _ => canonical_existing_prefix(&candidate),
-    }
+    let follow_last = operand.ends_with('/') || operand == "." || operand.ends_with("/.");
+    resolve_path(&candidate, follow_last)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -4334,6 +4431,7 @@ fn is_catastrophic_target(
     raw_op: &str,
     target: &Path,
     git_root: Option<&Path>,
+    home: Option<&Path>,
 ) -> Option<String> {
     let trimmed = raw_op.trim_end_matches('/');
     if raw_op.is_empty()
@@ -4361,22 +4459,45 @@ fn is_catastrophic_target(
             ));
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            let home_p = PathBuf::from(&home);
-            let home_canon = canonical_existing_prefix(&home_p);
-            if target == home_canon {
+    if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
+        let home_canon = match resolve_path(home_p, true) {
+            Ok(p) => p,
+            Err(e) => {
                 return Some(format!(
-                    "`{program}' target `{raw_op}' is the home directory"
+                    "`{program}' target `{raw_op}': cannot verify home directory ({e})"
                 ));
             }
+        };
+        if target == home_canon {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is the home directory"
+            ));
         }
-    }
-    if let Some(trash) = trash_dir() {
-        if target == trash || target.starts_with(&trash) {
+        let trash_p = home_p.join(".Trash");
+        let trash_canon = match resolve_path(&trash_p, true) {
+            Ok(p) => p,
+            Err(e) => {
+                return Some(format!(
+                    "`{program}' target `{raw_op}': cannot verify Trash directory ({e})"
+                ));
+            }
+        };
+        let trash_link = match resolve_path(&trash_p, false) {
+            Ok(p) => p,
+            Err(e) => {
+                return Some(format!(
+                    "`{program}' target `{raw_op}': cannot verify Trash directory ({e})"
+                ));
+            }
+        };
+        if target == trash_canon
+            || target.starts_with(&trash_canon)
+            || target == trash_link
+            || target.starts_with(&trash_link)
+        {
             return Some(format!(
                 "`{program}' target `{raw_op}' is inside Trash `{}'",
-                crate::raw::os_string(&trash)
+                crate::raw::os_string(&trash_canon)
             ));
         }
     }
@@ -4836,6 +4957,26 @@ mod tests {
         g.words(&words, false)
     }
 
+    fn remove_verdict_with_home(cwd: &Path, home: &Path, argv: &[&str]) -> Verdict {
+        let g = Guard {
+            cwd: Some(cwd.to_path_buf()),
+            runtime: true,
+            moves: Cell::new(false),
+            leaves: false,
+            input: RefCell::default(),
+            depth: 0,
+            trap: false,
+            unrun: true,
+            unverified: Cell::new(None),
+            files: RefCell::new(None),
+            files_stay: false,
+            sources: None,
+            values: Values::default(),
+        };
+        let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
+        g.remove_with_home(argv[0], &words[1..], Some(home))
+    }
+
     #[test]
     fn remove_checks_the_link_itself_not_its_target() {
         let tmp = remove_layout("link");
@@ -4962,25 +5103,17 @@ mod tests {
         let home_trash = tmp.join("home/.Trash");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(&home_trash).unwrap();
-        // Point HOME at our temporary fake home only inside this unit test's target check
-        let prev_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", tmp.join("home"));
-
+        let home = tmp.join("home");
         // Correct cwd (`repo/sub`): `../../home/.Trash/saved` resolves to fake HOME/.Trash -> Deny
         assert!(matches!(
-            remove_verdict(&sub, &["rm", "../../home/.Trash/saved"]),
+            remove_verdict_with_home(&sub, &home, &["rm", "../../home/.Trash/saved"]),
             Verdict::Deny(_)
         ));
         // Wrong cwd (`repo`): same relative path does NOT resolve to fake HOME/.Trash -> Allow
         assert!(matches!(
-            remove_verdict(&repo, &["rm", "../../home/.Trash/saved"]),
+            remove_verdict_with_home(&repo, &home, &["rm", "../../home/.Trash/saved"]),
             Verdict::Allow
         ));
-
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
 
         // Before runtime: extglob / pattern chars produce Runtime (denied on handover)
         for pat in [

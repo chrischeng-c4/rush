@@ -493,10 +493,8 @@ fn trap_with_a_target_outside_the_workspace() {
     // Protected target in `trap` handed over to another shell is still denied (126).
     for entry in ["zsh", "bash", "sh"] {
         let mut c = env.sb.command(RUSH);
-        c.arg0(entry).args([
-            "-c",
-            "trap 'rm -f ../../.Trash/saved' EXIT; typeset -i q=1",
-        ]);
+        c.arg0(entry)
+            .args(["-c", "trap 'rm -f ../../.Trash/saved' EXIT; typeset -i q=1"]);
         let seen = Env::output(c);
         assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
     }
