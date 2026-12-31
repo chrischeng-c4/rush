@@ -970,4 +970,400 @@ mod tests {
         assert_eq!(real_shim_dir(&shims), Some(expected));
         let _ = fs::remove_dir_all(&root);
     }
+
+    fn allow_both_with_field(value_json: &str) -> String {
+        format!(
+            r#"{{"permissions":{{"allow":["read_file({SHIMS})","read_file({REAL})"]}},"other":{value_json}}}"#
+        )
+    }
+
+    #[test]
+    fn nesting_depth_matches_serde_json_without_stack_overflow() {
+        let shims = Path::new(SHIMS);
+        let real = Path::new(REAL);
+
+        // Root object counts as 1 container; serde_json starts remaining_depth at 128
+        // and errors when decrementing reaches 0 (i.e. 127 open containers allowed, 128 rejected).
+        for inner_arrays in [63usize, 64, 65, 100, 125, 126] {
+            let nested = format!("{}0{}", "[".repeat(inner_arrays), "]".repeat(inner_arrays));
+            let doc = allow_both_with_field(&nested);
+            assert_eq!(
+                decide(Some(&doc), &[], shims, real),
+                Decision::KeepRush,
+                "inner arrays={inner_arrays} (total containers={})",
+                inner_arrays + 1
+            );
+        }
+
+        for inner_arrays in [127usize, 128, 10_000] {
+            let nested = format!("{}0{}", "[".repeat(inner_arrays), "]".repeat(inner_arrays));
+            let doc = allow_both_with_field(&nested);
+            assert_eq!(
+                decide(Some(&doc), &[], shims, real),
+                Decision::LeaveOutRush,
+                "inner arrays={inner_arrays} (total containers={})",
+                inner_arrays + 1
+            );
+        }
+
+        // Objects count toward the same depth limit.
+        let ok_objs = format!(
+            "{}0{}",
+            r#"{"a":"#.repeat(126),
+            "}".repeat(126)
+        );
+        assert_eq!(
+            decide(Some(&allow_both_with_field(&ok_objs)), &[], shims, real),
+            Decision::KeepRush,
+            "126 nested objects inside root object (total 127)"
+        );
+        let too_deep_objs = format!(
+            "{}0{}",
+            r#"{"a":"#.repeat(127),
+            "}".repeat(127)
+        );
+        assert_eq!(
+            decide(
+                Some(&allow_both_with_field(&too_deep_objs)),
+                &[],
+                shims,
+                real
+            ),
+            Decision::LeaveOutRush,
+            "127 nested objects inside root object (total 128)"
+        );
+
+        // Mixed arrays and objects: 63 pairs = 126 inner + 1 root = 127 (KeepRush);
+        // 63 pairs + 1 extra array = 127 inner + 1 root = 128 (LeaveOutRush).
+        let mixed_ok = format!(
+            "{}0{}",
+            r#"[{"a":"#.repeat(63),
+            "}]".repeat(63)
+        );
+        assert_eq!(
+            decide(Some(&allow_both_with_field(&mixed_ok)), &[], shims, real),
+            Decision::KeepRush,
+            "mixed 127 total containers"
+        );
+        let mixed_too_deep = format!("[{mixed_ok}]");
+        assert_eq!(
+            decide(
+                Some(&allow_both_with_field(&mixed_too_deep)),
+                &[],
+                shims,
+                real
+            ),
+            Decision::LeaveOutRush,
+            "mixed 128 total containers"
+        );
+
+        // Empty sibling containers release depth when closed.
+        let sequential = format!(
+            "[{}]",
+            (0..5)
+                .map(|_| format!("{}0{}", "[".repeat(125), "]".repeat(125)))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(
+            decide(Some(&allow_both_with_field(&sequential)), &[], shims, real),
+            Decision::KeepRush,
+            "sequential deep containers share max depth 127"
+        );
+    }
+
+    #[test]
+    fn strict_json_matches_serde_json_edge_cases() {
+        let shims = Path::new(SHIMS);
+        let real = Path::new(REAL);
+
+        // Every case below is inserted as `"other": <value>` alongside valid allow rules,
+        // so KeepRush == accepted by parser and LeaveOutRush == rejected by parser.
+        let valid_values: &[(&str, &str)] = &[
+            // numbers
+            ("zero", "0"),
+            ("negative zero", "-0"),
+            ("negative zero float", "-0.0"),
+            ("zero exp", "0e0"),
+            ("zero exp plus", "0e+0"),
+            ("zero exp minus", "0e-0"),
+            ("zero huge exp", "0e99999999999999999999"),
+            ("zero decimal huge exp", "0.0e1000"),
+            ("exp leading zero", "1e00"),
+            ("exp leading zero pos", "1e01"),
+            ("exp leading zero plus", "1e+05"),
+            ("exp leading zero minus", "1e-05"),
+            ("underflow to zero", "1e-400"),
+            ("negative underflow to zero", "-1e-99999999999999999999"),
+            ("f64 max", "1.7976931348623157e308"),
+            ("neg f64 max", "-1.7976931348623157e308"),
+            ("over u64 max finite f64", "18446744073709551616"),
+            ("under i64 min finite f64", "-9223372036854775809"),
+            // escapes & surrogates
+            ("basic escapes", r#""\"\\\/\b\f\n\r\t""#),
+            ("unicode upper hex", r#""\u004A""#),
+            ("unicode lower hex", r#""\u004a""#),
+            ("unicode nul escaped", r#""\u0000""#),
+            ("unicode unit sep escaped", r#""\u001f""#),
+            ("surrogate pair emoji", r#""\uD83D\uDE00""#),
+            ("surrogate pair lower", r#""\ud83d\ude00""#),
+            ("surrogate pair min", r#""\uD800\uDC00""#),
+            ("surrogate pair max", r#""\uDBFF\uDFFF""#),
+            // raw characters allowed inside JSON strings
+            ("raw DEL in string", "\"\x7f\""),
+            ("raw NBSP in string", "\"\u{00a0}\""),
+            ("raw ideographic space in string", "\"\u{3000}\""),
+            ("raw line sep in string", "\"\u{2028}\""),
+            ("raw para sep in string", "\"\u{2029}\""),
+            ("raw BOM in string", "\"\u{feff}\""),
+            // whitespace inside JSON
+            ("allowed ws around value", " \t\r\n 42 \t\r\n "),
+        ];
+
+        for (label, val) in valid_values {
+            let doc = allow_both_with_field(val);
+            assert_eq!(
+                decide(Some(&doc), &[], shims, real),
+                Decision::KeepRush,
+                "expected valid ({label}): {val}"
+            );
+        }
+
+        let big_int_overflow = format!("1{}", "0".repeat(309));
+        let invalid_values: Vec<(&str, &str)> = vec![
+            // numbers
+            ("leading zero 01", "01"),
+            ("leading zero 00", "00"),
+            ("neg leading zero -01", "-01"),
+            ("neg leading zero -00", "-00"),
+            ("leading zero decimal", "01.5"),
+            ("leading zero exp", "01e1"),
+            ("trailing dot", "1."),
+            ("zero trailing dot", "0."),
+            ("neg trailing dot", "-1."),
+            ("dot before exp", "1.e5"),
+            ("leading dot", ".5"),
+            ("neg leading dot", "-.5"),
+            ("plus sign", "+1"),
+            ("plus zero", "+0"),
+            ("lone minus", "-"),
+            ("minus dot", "-."),
+            ("minus exp", "-e1"),
+            ("empty exp", "1e"),
+            ("empty upper exp", "1E"),
+            ("exp plus only", "1e+"),
+            ("exp minus only", "1e-"),
+            ("decimal empty exp", "1.0e"),
+            ("hex number", "0x1"),
+            ("underscore number", "1_0"),
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("neg Infinity", "-Infinity"),
+            ("f64 overflow 1e309", "1e309"),
+            ("neg f64 overflow -1e309", "-1e309"),
+            ("huge exp overflow", "1e99999999999999999999"),
+            (
+                "tiny nonzero huge exp overflow",
+                "0.000000000000000000000000001e99999999999999999999",
+            ),
+            ("big int overflow", big_int_overflow.as_str()),
+            // escapes
+            ("unicode plus sign", r#""\u+041""#),
+            ("unicode minus sign", r#""\u-041""#),
+            ("unicode bad hex", r#""\u004g""#),
+            ("unicode short 3", r#""\u123""#),
+            ("unicode short 2", r#""\u12""#),
+            ("unicode braces", r#""\u{41}""#),
+            ("hex escape", r#""\x41""#),
+            ("single quote escape", r#""\'""#),
+            ("alert escape", r#""\a""#),
+            ("vtab escape", r#""\v""#),
+            ("nul escape", r#""\0""#),
+            ("empty escape", r#""\""#),
+            // surrogates
+            ("lone high surrogate", r#""\uD800""#),
+            ("lone high surrogate max", r#""\uDBFF""#),
+            ("lone low surrogate", r#""\uDC00""#),
+            ("lone low surrogate max", r#""\uDFFF""#),
+            ("high surrogate then char", r#""\uD800a""#),
+            ("high surrogate then newline esc", r#""\uD800\n""#),
+            ("high surrogate then bmp", r#""\uD800\u0041""#),
+            ("high surrogate then high+low", r#""\uD800\uD800\uDC00""#),
+            ("high surrogate then high", r#""\uD800\uDBFF""#),
+            ("high surrogate then short u", r#""\uD800\u12""#),
+            ("high surrogate then plus u", r#""\uD800\u+000""#),
+            // raw control characters inside strings
+            ("raw NUL", "\"\x00\""),
+            ("raw BS", "\"\x08\""),
+            ("raw TAB", "\"\t\""),
+            ("raw LF", "\"\n\""),
+            ("raw FF", "\"\x0c\""),
+            ("raw CR", "\"\r\""),
+            ("raw ESC", "\"\x1b\""),
+            ("raw US", "\"\x1f\""),
+            // disallowed whitespace outside strings
+            ("vtab ws", "\x0b0"),
+            ("ff ws", "\x0c0"),
+            ("NBSP ws", "\u{00a0}0"),
+            ("fullwidth space ws", "\u{3000}0"),
+            ("line sep ws", "\u{2028}0"),
+            ("para sep ws", "\u{2029}0"),
+            ("BOM ws", "\u{feff}0"),
+            // syntax / structure
+            ("trailing comma array", "[1,]"),
+            ("trailing comma object", r#"{"a":1,}"#),
+            ("leading comma array", "[,1]"),
+            ("single quote string", "'a'"),
+            ("unquoted key", "{a:1}"),
+            ("true suffix", "true1"),
+            ("false suffix", "false0"),
+            ("null suffix", "nullx"),
+            ("capital True", "True"),
+            ("undefined", "undefined"),
+            ("line comment", "0//c\n"),
+            ("block comment", "0/*c*/"),
+            // invalid escape inside duplicate key / unknown key
+            ("bad escape in nested key", r#"{"\u+041":1}"#),
+            ("lone surrogate in nested key", r#"{"\uD800":1}"#),
+        ];
+
+        for (label, val) in invalid_values {
+            let doc = allow_both_with_field(val);
+            assert_eq!(
+                decide(Some(&doc), &[], shims, real),
+                Decision::LeaveOutRush,
+                "expected invalid ({label}): {val}"
+            );
+        }
+
+        // Document-level BOM, whitespace, trailing garbage.
+        let allow_only =
+            format!(r#"{{"permissions":{{"allow":["read_file({SHIMS})","read_file({REAL})"]}}}}"#);
+        let doc_ok = [
+            format!(" \t\r\n{allow_only} \t\r\n"),
+            format!("\n{allow_only}\r\n"),
+        ];
+        for doc in &doc_ok {
+            assert_eq!(decide(Some(doc), &[], shims, real), Decision::KeepRush);
+        }
+        let doc_bad = [
+            ("leading BOM", format!("\u{feff}{allow_only}")),
+            ("trailing BOM", format!("{allow_only}\u{feff}")),
+            ("leading NBSP", format!("\u{00a0}{allow_only}")),
+            ("leading FF", format!("\x0c{allow_only}")),
+            ("leading VT", format!("\x0b{allow_only}")),
+            ("trailing garbage", format!("{allow_only} x")),
+            ("trailing second object", format!("{allow_only} {{}}")),
+            ("trailing comma", format!("{allow_only},")),
+            ("trailing comment", format!("{allow_only}//ok")),
+            ("trailing block comment", format!("{allow_only}/*ok*/")),
+        ];
+        for (label, doc) in &doc_bad {
+            assert_eq!(
+                decide(Some(doc), &[], shims, real),
+                Decision::LeaveOutRush,
+                "expected invalid doc ({label})"
+            );
+        }
+
+        // Duplicate keys with unicode escapes still decode before matching and take last value.
+        let dup_escaped = [
+            (
+                "escaped enableTerminalSandbox overrides earlier false",
+                r#"{"enableTerminalSandbox":false,"agentMode":"plan","enableTerminal\u0053andbox":true}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "escaped agentMode overrides earlier auto",
+                r#"{"enableTerminalSandbox":false,"agentMode":"auto","agent\u004dode":"plan"}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "escaped permissions overrides earlier empty",
+                r#"{"permissions":{},"permi\u0073sions":{"allow":["read_file(*)"]}}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "escaped allow overrides earlier wildcard",
+                r#"{"permissions":{"allow":["read_file(*)"],"al\u006cow":[]}}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "invalid value in overridden duplicate key still rejects document",
+                r#"{"permissions":{"allow":[01]},"permissions":{"allow":["read_file(*)"]}}"#,
+                Decision::LeaveOutRush,
+            ),
+        ];
+        for (label, doc, expected) in dup_escaped {
+            assert_eq!(
+                decide(Some(doc), &[], shims, real),
+                expected,
+                "dup escaped case: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_shims_treats_empty_entry_as_cwd_and_preserves_other_empty_entries() {
+        let root = temp_dir("empty-entry");
+        let shims = root.join("shims");
+        let alias = root.join("alias");
+        let other = root.join("other");
+        let bin = root.join("bin");
+        fs::create_dir_all(&shims).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        symlink(&shims, &alias).unwrap();
+
+        let saved_cwd = std::env::current_dir().unwrap();
+        let shims_canon = fs::canonicalize(&shims).unwrap();
+
+        // Check while cwd is shims (and symlink to shims).
+        for cwd in [&shims, &alias] {
+            std::env::set_current_dir(cwd).unwrap();
+            let path = OsString::from(format!(":{}:/usr/bin:/bin", bin.display()));
+            assert_eq!(
+                strip_shims_from_path(&path, &shims_canon),
+                OsString::from(format!("{}:/usr/bin:/bin", bin.display())),
+                "leading empty entry in {cwd:?}"
+            );
+            let mid = OsString::from(format!("{}::/usr/bin", bin.display()));
+            assert_eq!(
+                strip_shims_from_path(&mid, &shims_canon),
+                OsString::from(format!("{}:/usr/bin", bin.display())),
+                "middle empty entry in {cwd:?}"
+            );
+            let trail = OsString::from(format!("{}:/usr/bin:", bin.display()));
+            assert_eq!(
+                strip_shims_from_path(&trail, &shims_canon),
+                OsString::from(format!("{}:/usr/bin", bin.display())),
+                "trailing empty entry in {cwd:?}"
+            );
+            assert_eq!(
+                strip_shims_from_path(OsStr::new(""), &shims_canon),
+                OsString::from(""),
+                "sole empty entry in {cwd:?}"
+            );
+        }
+
+        // Check while cwd is NOT shims: empty entries and their positions stay.
+        std::env::set_current_dir(&other).unwrap();
+        let keep_empty = OsString::from(format!(
+            ":{}:{}::{}:",
+            shims.display(),
+            bin.display(),
+            alias.display()
+        ));
+        assert_eq!(
+            strip_shims_from_path(&keep_empty, &shims_canon),
+            OsString::from(format!(":{}::", bin.display()))
+        );
+        let leading_only = OsString::from(format!(":{}", bin.display()));
+        assert_eq!(
+            strip_shims_from_path(&leading_only, &shims_canon),
+            leading_only
+        );
+        let _ = std::env::set_current_dir(&saved_cwd);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

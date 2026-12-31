@@ -1131,10 +1131,11 @@ fn forked_subshells_from_interactive_shell_strip_shims() {
             "f | cat",
             "echo before_extra",
             "/usr/bin/time agy",
+            "time agy",
         ],
     );
     let lines: Vec<&str> = calls.lines().collect();
-    assert_eq!(lines.len(), 6, "calls={calls:?}");
+    assert_eq!(lines.len(), 7, "calls={calls:?}");
     for (i, label) in [
         "agy &",
         "(agy)",
@@ -1147,10 +1148,411 @@ fn forked_subshells_from_interactive_shell_strip_shims() {
     {
         assert_eq!(parse_path_from_line(lines[i]), stripped_path, "{label}");
     }
-    // `/usr/bin/time agy` is an indirect launch through an external binary.
+    // `/usr/bin/time agy` and unqualified `time agy` are indirect launches through an external binary.
     assert_eq!(
         parse_path_from_line(lines[5]),
         full_path,
         "/usr/bin/time agy"
     );
+    assert_eq!(parse_path_from_line(lines[6]), full_path, "time agy");
+}
+
+fn add_env_presence_recorder(d: &TempDir, dir_rel: &str, name: &str) {
+    let rel = format!("{dir_rel}/{name}");
+    // Use perl instead of /bin/sh because macOS /bin/sh synthesizes SHELL when unset.
+    let script = format!(
+        "#!/usr/bin/perl\nopen my $fh, '>>', '{dir}/calls' or die $!;\nmy $p = exists $ENV{{PATH}} ? \"<$ENV{{PATH}}>\" : '<UNSET>';\nmy $s = exists $ENV{{SHELL}} ? \"<$ENV{{SHELL}}>\" : '<UNSET>';\nprint $fh \"{name}|PATH=$p|SHELL=$s\\n\";\n",
+        dir = d.path.display()
+    );
+    d.write(&rel, &script);
+    let p = d.path.join(&rel);
+    let mut perm = fs::metadata(&p).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(&p, perm).unwrap();
+}
+
+fn set_past_atime(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let times = [
+        libc::timeval {
+            tv_sec: 1_600_000_000,
+            tv_usec: 0,
+        },
+        libc::timeval {
+            tv_sec: 1_600_000_100,
+            tv_usec: 0,
+        },
+    ];
+    let rc = unsafe { libc::utimes(cpath.as_ptr(), times.as_ptr()) };
+    assert_eq!(rc, 0, "utimes failed for {path:?}");
+}
+
+fn atime_secs(path: &Path) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).unwrap().atime()
+}
+
+#[test]
+fn interactive_nesting_depth_and_strict_json_match_serde_json() {
+    let d = TempDir::new("depth-strict");
+    let (_root, shims, _alias, real) = d.setup_shims();
+    d.add_env_recorder("bin", "agy");
+    let bin = d.path.join("bin");
+    let local_bin = d.path.join(".local/bin");
+    let full_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let stripped_path = format!("{}:/usr/bin:/bin:{}", bin.display(), local_bin.display());
+    let shim_shell = shims.join("zsh");
+    let shims_str = shims.to_str().unwrap();
+    let vars = [
+        &NEW_TAB[..],
+        &[
+            ("PATH", full_path.as_str()),
+            ("RUSH_SHIM_DIR", shims_str),
+            ("SHELL", shim_shell.to_str().unwrap()),
+            ("RUSH_LOGIN_SHELL", "/bin/bash"),
+        ],
+    ]
+    .concat();
+
+    let allow_with = |val: &str| {
+        format!(
+            r#"{{"permissions":{{"allow":["read_file({})","read_file({})"]}},"other":{val}}}"#,
+            shims.display(),
+            real.display()
+        )
+    };
+
+    let mut cases: Vec<(String, String, Decision)> = Vec::new();
+    for inner in [63usize, 64, 65, 100, 126] {
+        cases.push((
+            format!("nested arrays {inner} (total {})", inner + 1),
+            allow_with(&format!("{}0{}", "[".repeat(inner), "]".repeat(inner))),
+            Decision::KeepRush,
+        ));
+    }
+    cases.push((
+        "nested arrays 127 (total 128)".to_owned(),
+        allow_with(&format!("{}0{}", "[".repeat(127), "]".repeat(127))),
+        Decision::LeaveOutRush,
+    ));
+    for (label, val) in [
+        ("leading zero 01", "01"),
+        ("trailing dot 1.", "1."),
+        ("leading dot -.5", "-.5"),
+        ("unicode escape +041", r#""\u+041""#),
+    ] {
+        cases.push((
+            format!("invalid json: {label}"),
+            allow_with(val),
+            Decision::LeaveOutRush,
+        ));
+    }
+
+    let mut p = Pty::spawn(&d.path, &vars);
+    for (i, (label, doc, expected)) in cases.iter().enumerate() {
+        d.write_settings(doc);
+        p.send("agy\r");
+        p.expect(READY);
+        let calls = fs::read_to_string(d.path.join("calls")).unwrap_or_default();
+        let line = calls.lines().nth(i).expect("missing recorder line");
+        let (want_path, want_shell) = match expected {
+            Decision::KeepRush => (full_path.as_str(), shim_shell.to_str().unwrap()),
+            Decision::LeaveOutRush => (stripped_path.as_str(), "/bin/bash"),
+        };
+        assert_eq!(parse_path_from_line(line), want_path, "PATH case: {label}");
+        assert_eq!(
+            parse_shell_from_line(line),
+            want_shell,
+            "SHELL case: {label}"
+        );
+    }
+    p.send("exit 0\r");
+    assert_eq!(p.wait(), 0);
+}
+
+#[test]
+fn unexported_shell_and_path_are_not_passed_to_agy() {
+    let d = TempDir::new("unexported-env");
+    let (_root, shims, _alias, _real) = d.setup_shims();
+    add_env_presence_recorder(&d, "bin", "agy");
+    add_env_presence_recorder(&d, "bin", "other");
+    d.write_settings("{}");
+
+    let bin = d.path.join("bin");
+    // Include $HOME/.local/bin so env_boot never injects /opt/homebrew/bin.
+    let local_bin = d.path.join(".local/bin");
+    let full_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let stripped_path = format!("{}:/usr/bin:/bin:{}", bin.display(), local_bin.display());
+    let shim_shell = shims.join("zsh");
+    let shims_str = shims.to_str().unwrap();
+
+    // Case 1: SHELL unset then assigned without export.
+    let vars_shell = [
+        &NEW_TAB[..],
+        &[
+            ("PATH", full_path.as_str()),
+            ("RUSH_SHIM_DIR", shims_str),
+            ("SHELL", shim_shell.to_str().unwrap()),
+            ("RUSH_LOGIN_SHELL", "/bin/bash"),
+        ],
+    ]
+    .concat();
+    let calls_shell = run_interactive(
+        &d,
+        &vars_shell,
+        &[
+            "unset SHELL",
+            &format!("SHELL={}", shell_quote(shim_shell.to_str().unwrap())),
+            "other",
+            "agy",
+            "other",
+            &format!("SHELL={} agy", shell_quote(shim_shell.to_str().unwrap())),
+        ],
+    );
+    let lines: Vec<&str> = calls_shell.lines().collect();
+    assert_eq!(lines.len(), 4, "calls={calls_shell:?}");
+    assert_eq!(lines[0], format!("other|PATH=<{full_path}>|SHELL=<UNSET>"));
+    assert_eq!(
+        lines[1],
+        format!("agy|PATH=<{stripped_path}>|SHELL=<UNSET>"),
+        "unexported SHELL must not be exported to agy"
+    );
+    assert_eq!(lines[2], format!("other|PATH=<{full_path}>|SHELL=<UNSET>"));
+    assert_eq!(
+        lines[3],
+        format!("agy|PATH=<{stripped_path}>|SHELL=</bin/bash>"),
+        "command-scoped temporary SHELL must still be restored"
+    );
+
+    // Case 2: PATH unset then assigned without export (still used for shell lookup, not exported).
+    let _ = fs::remove_file(d.path.join("calls"));
+    let vars_path = [
+        &NEW_TAB[..],
+        &[
+            ("PATH", full_path.as_str()),
+            ("RUSH_SHIM_DIR", shims_str),
+            ("SHELL", "/bin/bash"),
+        ],
+    ]
+    .concat();
+    let calls_path = run_interactive(
+        &d,
+        &vars_path,
+        &[
+            "unset PATH",
+            &format!("PATH={}", shell_quote(&full_path)),
+            "other",
+            "agy",
+            &format!("PATH={} agy", shell_quote(&full_path)),
+        ],
+    );
+    let lines: Vec<&str> = calls_path.lines().collect();
+    assert_eq!(lines.len(), 3, "calls={calls_path:?}");
+    assert_eq!(lines[0], "other|PATH=<UNSET>|SHELL=</bin/bash>");
+    assert_eq!(
+        lines[1], "agy|PATH=<UNSET>|SHELL=</bin/bash>",
+        "unexported PATH must not be exported to agy"
+    );
+    assert_eq!(
+        lines[2],
+        format!("agy|PATH=<{stripped_path}>|SHELL=</bin/bash>"),
+        "command-scoped temporary PATH must still be stripped"
+    );
+}
+
+#[test]
+fn empty_path_entry_is_removed_when_cwd_is_shims_and_preserved_elsewhere() {
+    let d = TempDir::new("empty-path-entry");
+    let (_root, shims, alias, _real) = d.setup_shims();
+    d.add_env_recorder("bin", "agy");
+    d.write_settings("{}");
+
+    let bin = d.path.join("bin");
+    let other = d.path.join("other");
+    let local_bin = d.path.join(".local/bin");
+    fs::create_dir_all(&other).unwrap();
+    let shims_str = shims.to_str().unwrap();
+    // Include $HOME/.local/bin so env_boot never injects /opt/homebrew/bin.
+    let base_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let vars = [
+        &NEW_TAB[..],
+        &[("PATH", base_path.as_str()), ("RUSH_SHIM_DIR", shims_str)],
+    ]
+    .concat();
+
+    let calls = run_interactive(
+        &d,
+        &vars,
+        &[
+            &format!("cd {}", shell_quote(shims_str)),
+            &format!("PATH=:{}:/usr/bin:/bin agy", bin.display()),
+            &format!("PATH={}::/usr/bin:/bin agy", bin.display()),
+            &format!("PATH={}:/usr/bin:/bin: agy", bin.display()),
+            &format!("cd {}", shell_quote(alias.to_str().unwrap())),
+            &format!("PATH=:{}:/usr/bin:/bin agy", bin.display()),
+            &format!("cd {}", shell_quote(other.to_str().unwrap())),
+            &format!("PATH=:{}:/usr/bin:/bin agy", bin.display()),
+            &format!(
+                "PATH={}:{}::/usr/bin:/bin: agy",
+                shims.display(),
+                bin.display()
+            ),
+        ],
+    );
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 6, "calls={calls:?}");
+    let want_no_empty = format!("{}:/usr/bin:/bin", bin.display());
+    assert_eq!(
+        parse_path_from_line(lines[0]),
+        want_no_empty,
+        "leading empty in shims"
+    );
+    assert_eq!(
+        parse_path_from_line(lines[1]),
+        want_no_empty,
+        "middle empty in shims"
+    );
+    assert_eq!(
+        parse_path_from_line(lines[2]),
+        want_no_empty,
+        "trailing empty in shims"
+    );
+    assert_eq!(
+        parse_path_from_line(lines[3]),
+        want_no_empty,
+        "leading empty in shims alias"
+    );
+    assert_eq!(
+        parse_path_from_line(lines[4]),
+        format!(":{}:/usr/bin:/bin", bin.display()),
+        "leading empty outside shims must be kept"
+    );
+    assert_eq!(
+        parse_path_from_line(lines[5]),
+        format!("{}::/usr/bin:/bin:", bin.display()),
+        "empty entries and order outside shims must be kept"
+    );
+}
+
+#[test]
+fn non_interactive_legacy_and_other_commands_do_not_open_settings() {
+    let d = TempDir::new("no-open-atime");
+    let (_root, shims, _alias, _real) = d.setup_shims();
+    d.add_env_recorder("bin", "agy");
+    d.add_env_recorder("bin", "other");
+    d.write("script.sh", "agy\n");
+    let zsh_shim = d.path.join("shim-zsh/zsh");
+    fs::create_dir_all(zsh_shim.parent().unwrap()).unwrap();
+    symlink(RUSH, &zsh_shim).unwrap();
+    let rush_agent = d.path.join("shim-agent/rush-agent");
+    fs::create_dir_all(rush_agent.parent().unwrap()).unwrap();
+    symlink(RUSH, &rush_agent).unwrap();
+
+    let settings = d.write_settings("{}");
+    let bin = d.path.join("bin");
+    // Include $HOME/.local/bin so env_boot never injects /opt/homebrew/bin.
+    let local_bin = d.path.join(".local/bin");
+    let full_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let stripped_path = format!("{}:/usr/bin:/bin:{}", bin.display(), local_bin.display());
+    let shims_str = shims.to_str().unwrap();
+    let new_vars = [
+        &NEW_TAB[..],
+        &[("PATH", full_path.as_str()), ("RUSH_SHIM_DIR", shims_str)],
+    ]
+    .concat();
+
+    // Positive control: interactive new tab launching `agy` MUST advance atime.
+    set_past_atime(&settings);
+    let base_atime = atime_secs(&settings);
+    let pos_calls = run_interactive(&d, &new_vars, &["agy"]);
+    assert_eq!(
+        parse_path_from_line(pos_calls.lines().last().unwrap()),
+        stripped_path
+    );
+    assert!(
+        atime_secs(&settings) > base_atime,
+        "positive control failed: launching agy did not update settings atime"
+    );
+
+    // Negative controls: none of these may open settings.json or strip PATH.
+    let _ = fs::remove_file(d.path.join("calls"));
+    set_past_atime(&settings);
+    let expected_atime = atime_secs(&settings);
+
+    for (label, bin_path, args) in [
+        ("-c agy", Path::new(RUSH), &["-c", "agy"][..]),
+        ("-ic agy", Path::new(RUSH), &["-ic", "agy"][..]),
+        ("script.sh", Path::new(RUSH), &["script.sh"][..]),
+        (
+            "--agent-prefix",
+            Path::new(RUSH),
+            &["--agent-prefix", "zsh -c 'agy'"][..],
+        ),
+        ("rush-agent", rush_agent.as_path(), &["zsh -c 'agy'"][..]),
+        ("zsh shim", zsh_shim.as_path(), &["-c", "agy"][..]),
+    ] {
+        let st = isolated_command(&d.path, bin_path)
+            .args(args)
+            .env("PATH", &full_path)
+            .env("RUSH_SHIM_DIR", shims_str)
+            .envs(NEW_TAB)
+            .status()
+            .unwrap();
+        assert!(st.success(), "{label}");
+        assert_eq!(
+            atime_secs(&settings),
+            expected_atime,
+            "{label} must not open settings.json"
+        );
+    }
+
+    // Legacy HANGAR_* tab launching agy.
+    let old_vars = [
+        &OLD_TAB[..],
+        &[("PATH", full_path.as_str()), ("RUSH_SHIM_DIR", shims_str)],
+    ]
+    .concat();
+    let _ = run_interactive(&d, &old_vars, &["agy"]);
+    assert_eq!(
+        atime_secs(&settings),
+        expected_atime,
+        "legacy HANGAR_* tab must not open settings.json"
+    );
+
+    // Interactive new tab launching a non-agy command.
+    let _ = run_interactive(&d, &new_vars, &["other"]);
+    assert_eq!(
+        atime_secs(&settings),
+        expected_atime,
+        "other command must not open settings.json"
+    );
+
+    let calls = fs::read_to_string(d.path.join("calls")).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 8, "calls={calls:?}");
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(parse_path_from_line(line), full_path, "line {i}");
+    }
 }
