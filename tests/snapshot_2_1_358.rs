@@ -463,7 +463,50 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     );
 
     // Plain pipe with built-in cat (exercises fusion.rs plan_group bypass)
-    env.compare(&work, "cat sample.txt | grep -n hello", "rush", "C");
+    // Verify with RUSH_FUSE_TRACE that clean fuses cat|grep and dirty does not skip collision.
+    let fuse_clean = env.tmp.join("fuse-clean");
+    let fuse_dirty = env.tmp.join("fuse-dirty");
+    for (dir, fuse_file) in [(&clean, &fuse_clean), (&dirty, &fuse_dirty)] {
+        let _ = fs::remove_file(fuse_file);
+        let out = common::command(RUSH)
+            .args([
+                "--agent-prefix",
+                "-c",
+                &format!(
+                    "source {} 2>/dev/null; eval 'cat sample.txt | grep -n hello'",
+                    quote(env.snap.to_str().unwrap())
+                ),
+            ])
+            .current_dir(dir)
+            .env("HOME", &env.home)
+            .env("TMPDIR", &env.tmp)
+            .env("RUSH_DAEMON_DIR", &env.daemon)
+            .env("RUSH_FUSE_TRACE", fuse_file)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let want = env.run_one(
+            Path::new(ZSH),
+            "-c",
+            dir,
+            "cat sample.txt | grep -n hello",
+            "C",
+            &env.daemon,
+        );
+        assert_eq!(out.status.code(), want.res.code);
+        assert_eq!(out.stdout, want.res.stdout);
+        assert_eq!(out.stderr, want.res.stderr);
+    }
+    let clean_fused = fs::read_to_string(&fuse_clean).unwrap_or_default();
+    let dirty_fused = fs::read_to_string(&fuse_dirty).unwrap_or_default();
+    assert!(
+        clean_fused.contains("fused\tcat|grep"),
+        "expected clean pipe to fuse cat|grep, got: {clean_fused:?}"
+    );
+    assert_eq!(
+        dirty_fused, "",
+        "expected dirty pipe with ./-n not to fuse, got: {dirty_fused:?}"
+    );
 
     // Old v2.1.346 snapshot in the exact same directory containing `-n`, `-c`, `-e`, `-efoo`
     // must NOT trigger 2.1.358's collision check, AND must preserve the 4 historical zsh fallbacks.
@@ -1127,6 +1170,350 @@ fn stats_reports_unknown_snapshot_functions_and_clears_when_known() {
             && !k_human.contains("function not known"),
         "stats human mismatch for known 2.1.358: {k_human}"
     );
+}
+
+#[test]
+fn grep_32k_boundary_with_generated_flag_collision_does_not_drop_last_file() {
+    let env = Env::new("grep-32k-collision");
+    let work = env.home.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let args_log = env.tmp.join("args.log");
+    let helper = env.home.join("helper");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-G" ]; then
+  shift 11
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -J1|--directories=read|-Y) shift ;;
+      *) break ;;
+    esac
+  done
+  printf 'call:%s\n' "$*" >> {}
+  exec /usr/bin/grep "$@"
+fi
+exit 93
+"#,
+        quote(args_log.to_str().unwrap())
+    );
+    make_exec(&helper, &script);
+    let body = instantiate(
+        GREP_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+    env.write_snap(&body);
+
+    // 4096 lines of `a:hello\n` is 32,768 bytes (exact PIECE flush boundary).
+    let a_4096 = "hello\n".repeat(4096);
+    let a_4095 = "hello\n".repeat(4095);
+    fs::write(work.join("a"), &a_4096).unwrap();
+    // U+017F (LATIN SMALL LETTER LONG S) forces non-ASCII `-i` fallback to child function.
+    fs::write(work.join("b"), "hello \u{017f}\n").unwrap();
+    fs::write(work.join("-H"), "").unwrap();
+
+    for locale in LOCALES {
+        // Must NOT drop `b` after flushing 32 KiB: route whole command to zsh before writing.
+        let trace = env.compare(&work, "grep -i hello a b", "rush", locale);
+        assert!(
+            trace.contains("grep\tzsh:"),
+            "expected whole grep to fall back to zsh before output [{locale}], got: {trace:?}"
+        );
+    }
+
+    // With 4095 lines (< 32 KiB), still falls back cleanly to zsh with no partial output.
+    fs::write(work.join("a"), &a_4095).unwrap();
+    for locale in LOCALES {
+        env.compare(&work, "grep -i hello a b", "rush", locale);
+    }
+
+    // Without `./-H`, 4096 lines stays in rush and delegates only `b` with `-H`.
+    fs::write(work.join("a"), &a_4096).unwrap();
+    fs::remove_file(work.join("-H")).unwrap();
+    let _ = fs::remove_file(&args_log);
+    env.compare(&work, "grep -i hello a b", "rush", "C");
+    let logged = read_log(&args_log);
+    assert!(
+        logged.iter().any(|l| l.contains("-H") && l.contains(" b")),
+        "expected child delegation for b with -H when no ./-H exists, got: {logged:?}"
+    );
+}
+
+#[test]
+fn grep_function_single_mutation_always_unknown() {
+    let env = Env::new("grep-mutation");
+    let work = env.home.join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("sample.txt"), "hello\nHELLO\n").unwrap();
+    let helper = env.home.join("helper");
+    // Fake program honors `-i` (even when injected before `-G`) and forwards to /usr/bin/grep.
+    make_exec(
+        &helper,
+        r#"#!/bin/sh
+extra=""
+if [ "$1" = "-i" ]; then
+  extra="-i"
+  shift
+fi
+if [ "$1" = "-G" ]; then
+  shift 11
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -J1|--directories=read|-Y) shift ;;
+      *) break ;;
+    esac
+  done
+  if [ -n "$extra" ]; then
+    exec /usr/bin/grep "$extra" "$@"
+  fi
+  exec /usr/bin/grep "$@"
+fi
+exit 93
+"#,
+    );
+    let helper_s = helper.to_str().unwrap();
+
+    // First verify the exact review counterexample: adding `-i` on line 87 of 2.1.358.
+    let orig_358 = instantiate(GREP_358, &env.home, "/nonexistent/claude", helper_s);
+    let mut_358_line87 = orig_358.replace(
+        &format!("ARGV0=ugrep {helper_s} -G"),
+        &format!("ARGV0=ugrep {helper_s} -i -G"),
+    );
+    // Only mutate the last occurrence (line 87), leaving earlier lines unchanged.
+    let mut_358_once = {
+        let needle = format!("ARGV0=ugrep {helper_s} -G");
+        let idx = orig_358.rfind(&needle).expect("needle in 358");
+        let mut s = orig_358.clone();
+        s.replace_range(idx..idx + needle.len(), &format!("ARGV0=ugrep {helper_s} -i -G"));
+        s
+    };
+    assert_ne!(mut_358_once, orig_358);
+    assert_ne!(mut_358_line87, orig_358);
+
+    // Check hash CLI and runtime routing for the review counterexample.
+    let mut_snap = env.home.join("mut358.sh");
+    fs::write(&mut_snap, &mut_358_once).unwrap();
+    let out = common::command(RUSH)
+        .args(["--agent-grep-hash", mut_snap.to_str().unwrap()])
+        .env("HOME", &env.home)
+        .env("TMPDIR", &env.tmp)
+        .output()
+        .unwrap();
+    let hash_s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        hash_s.contains("unknown"),
+        "expected mutated 2.1.358 line 87 to be unknown, got: {hash_s:?}"
+    );
+    env.write_snap(&mut_358_once);
+    for locale in LOCALES {
+        env.compare(&work, "grep -c hello sample.txt", "zsh", locale);
+    }
+
+    // Systematic single-point mutations across ALL 3 known templates (2.1.346, 2.1.350, 2.1.358).
+    let helper1 = env.home.join("helper1");
+    let helper2 = env.home.join("helper2");
+    let h1 = helper1.to_str().unwrap();
+    let h2 = helper2.to_str().unwrap();
+    for (label, tmpl) in [("2.1.346", GREP_346), ("2.1.350", GREP_350), ("2.1.358", GREP_358)] {
+        let base = instantiate(tmpl, &env.home, h1, h2);
+        let mut mutations: Vec<(&str, String)> = Vec::new();
+        // Extra `-i` in first branch ugrep invocation
+        {
+            let needle = format!("ARGV0=ugrep {h1} -G");
+            let idx = base.find(&needle).unwrap();
+            let mut s = base.clone();
+            s.replace_range(idx..idx + needle.len(), &format!("ARGV0=ugrep {h1} -i -G"));
+            mutations.push(("branch1-extra-flag", s));
+        }
+        // Extra `-i` in second branch ugrep invocation
+        {
+            let needle = format!("ARGV0=ugrep {h2} -G");
+            let idx = base.rfind(&needle).unwrap();
+            let mut s = base.clone();
+            s.replace_range(idx..idx + needle.len(), &format!("ARGV0=ugrep {h2} -i -G"));
+            mutations.push(("branch2-extra-flag", s));
+        }
+        // Extra `-i` in exec -a ugrep line (branch 2)
+        {
+            let needle = format!("exec -a ugrep {h2} -G");
+            let idx = base.rfind(&needle).unwrap();
+            let mut s = base.clone();
+            s.replace_range(idx..idx + needle.len(), &format!("exec -a ugrep {h2} -i -G"));
+            mutations.push(("branch2-exec-extra-flag", s));
+        }
+        // Swap h1 -> h2 on a branch1 ugrep line (-x check no longer matches invoked binary)
+        {
+            let needle = format!("ARGV0=ugrep {h1} -G");
+            let idx = base.find(&needle).unwrap();
+            let mut s = base.clone();
+            s.replace_range(idx..idx + needle.len(), &format!("ARGV0=ugrep {h2} -G"));
+            mutations.push(("branch1-mismatch-prog", s));
+        }
+        // Swap h2 -> h1 on a branch2 ugrep line
+        {
+            let needle = format!("ARGV0=ugrep {h2} -G");
+            let idx = base.rfind(&needle).unwrap();
+            let mut s = base.clone();
+            s.replace_range(idx..idx + needle.len(), &format!("ARGV0=ugrep {h1} -G"));
+            mutations.push(("branch2-mismatch-prog", s));
+        }
+        // Swap flag order inside UGREP_FLAGS
+        mutations.push((
+            "reordered-ugrep-flags",
+            base.replacen("-G --ignore-files --hidden", "-G --hidden --ignore-files", 1),
+        ));
+        // Replace `-x` order (swap `if [[ -x h1 ]]` and `elif [[ -x h2 ]]` headers only)
+        {
+            let s = base
+                .replacen(&format!("if [[ -x {h1} ]]"), &format!("if [[ -x {h2} ]]"), 1)
+                .replacen(
+                    &format!("elif [[ -x {h2} ]]"),
+                    &format!("elif [[ -x {h1} ]]"),
+                    1,
+                );
+            mutations.push(("swapped-x-checks", s));
+        }
+        // Add a dummy option right before `UGREP_FLAGS` via different spacing
+        mutations.push((
+            "extra-space-before-flags",
+            base.replacen(&format!("{h2} -G"), &format!("{h2}  -G"), 1),
+        ));
+
+        for (mname, mutated) in mutations {
+            assert_ne!(mutated, base, "{label}/{mname} did not mutate template");
+            let p = env.home.join(format!("mut-{label}-{mname}.sh"));
+            fs::write(&p, &mutated).unwrap();
+            let o = common::command(RUSH)
+                .args(["--agent-grep-hash", p.to_str().unwrap()])
+                .env("HOME", &env.home)
+                .env("TMPDIR", &env.tmp)
+                .output()
+                .unwrap();
+            let s = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                s.contains("unknown"),
+                "{label}/{mname} should be unknown, got stdout={s:?} status={:?}",
+                o.status.code()
+            );
+        }
+    }
+}
+
+#[test]
+fn find_with_snapshot_ifs_override_falls_back_and_keeps_delete_guard() {
+    let env = Env::new("find-ifs-358");
+    let work = env.home.join("work");
+    fs::create_dir_all(work.join("data")).unwrap();
+    fs::write(work.join("data/keep.txt"), "keep\n").unwrap();
+
+    let count_file = env.tmp.join("bfs-count");
+    let helper = env.home.join("helper");
+    make_exec(&helper, &fake_bfs_recorder_script(&count_file));
+    let find_body = instantiate(
+        FIND_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+
+    // With IFS=: in the snapshot, zsh joins `$*` with `:`, so this read-only query MUST NOT be rejected.
+    env.write_snap(&format!("IFS=:\n{find_body}"));
+    for locale in LOCALES {
+        env.compare_with_log(
+            &work,
+            "find data -name 'a -prune' -iname '-delete c'",
+            "zsh",
+            locale,
+            &count_file,
+            ExpectedLogs {
+                zsh: &["bfs"],
+                prefix: &["bfs"],
+                shim: &["bfs"],
+            },
+        );
+    }
+
+    // Real delete MUST still be blocked by Rush's guard even when snapshot overrides IFS.
+    let _ = fs::remove_file(&count_file);
+    let out = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "find data -prune -delete",
+        "C",
+        &env.daemon,
+    );
+    assert_eq!(out.res.code, Some(126));
+    assert_eq!(read_log(&count_file), Vec::<String>::new());
+    assert!(work.join("data/keep.txt").exists());
+
+    // Without IFS=:, the exact same read-only query is rejected by 2.1.358's `-prune -delete` check.
+    env.write_snap(&find_body);
+    env.compare_with_log(
+        &work,
+        "find data -name 'a -prune' -iname '-delete c'",
+        "rush",
+        "C",
+        &count_file,
+        ExpectedLogs {
+            zsh: &[],
+            prefix: &[],
+            shim: &[],
+        },
+    );
+}
+
+#[test]
+fn snapshot_overridden_printf_or_echo_falls_back_to_zsh() {
+    let env = Env::new("override-printf-echo");
+    let work = env.home.join("work");
+    fs::create_dir_all(work.join("data")).unwrap();
+    fs::write(work.join("sample.txt"), "hello\n").unwrap();
+    fs::write(work.join("-n"), "").unwrap();
+
+    let count_file = env.tmp.join("helper-count");
+    let helper = env.home.join("helper");
+    make_exec(&helper, &fake_bfs_recorder_script(&count_file));
+    let grep_body = instantiate(
+        GREP_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+    let find_body = instantiate(
+        FIND_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+
+    // Overridden `printf` before `function grep`
+    env.write_snap(&format!(
+        "function printf {{ builtin printf 'CUSTOM PRINTF\\n' }}\n{grep_body}"
+    ));
+    for locale in LOCALES {
+        env.compare(&work, "grep -n hello sample.txt", "zsh", locale);
+    }
+
+    // Overridden `echo` before `function find`
+    env.write_snap(&format!(
+        "function echo {{ builtin printf 'CUSTOM ECHO\\n' }}\n{find_body}"
+    ));
+    for locale in LOCALES {
+        env.compare_with_log(
+            &work,
+            "find data -name 'a -prune b -delete c'",
+            "zsh",
+            locale,
+            &count_file,
+            ExpectedLogs {
+                zsh: &[],
+                prefix: &[],
+                shim: &[],
+            },
+        );
+    }
 }
 
 #[test]
