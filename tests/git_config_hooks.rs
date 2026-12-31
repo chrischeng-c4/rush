@@ -1817,3 +1817,184 @@ fn official_git_candidate_selection() {
     assert!(err.contains(&bad_cached.display().to_string()), "{err}");
     assert!(err.contains("git_suite -- prepare"), "{err}");
 }
+
+fn setup_submodule_base(tag: &str) -> (Sandbox, PathBuf, PathBuf) {
+    let base = Sandbox::new(tag);
+    let sub_origin = base.root.join("sub-origin");
+    fs::create_dir_all(&sub_origin).unwrap();
+    base.git_ok_in(&sub_origin, &["init", "-q", "--template=", "-b", "main"]);
+    assert_no_template_hooks(&sub_origin.join(".git/hooks"));
+    base.git_ok_in(&sub_origin, &["config", "maintenance.auto", "false"]);
+    fs::write(sub_origin.join("s.txt"), "sub-one\n").unwrap();
+    base.git_ok_in(&sub_origin, &["add", "s.txt"]);
+    base.git_ok_in(&sub_origin, &["commit", "-q", "-m", "sub1"]);
+
+    let sub_url = format!("file://{}", sub_origin.display());
+    base.git_ok(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &sub_url,
+        "sub",
+    ]);
+    base.git_ok(&["commit", "-q", "-m", "add-sub"]);
+
+    let sub_dir = base.repo.join("sub");
+    let sub_git_dir = base.repo.join(".git/modules/sub");
+    assert!(sub_dir.join(".git").is_file());
+    assert!(sub_git_dir.join("config").is_file());
+    base.git_ok_in(&sub_dir, &["config", "maintenance.auto", "false"]);
+    (base, sub_dir, sub_git_dir)
+}
+
+fn copy_submodule_sandbox(base: &Sandbox) -> (Sandbox, PathBuf, PathBuf) {
+    let copy = base.copy_with_new_root();
+    let mut olds = vec![base.root.to_string_lossy().into_owned()];
+    if let Ok(canon) = fs::canonicalize(&base.root) {
+        let cs = canon.to_string_lossy().into_owned();
+        if !olds.contains(&cs) {
+            olds.push(cs);
+        }
+    }
+    let new_root = copy.root.to_string_lossy().into_owned();
+    let sub_dir = copy.repo.join("sub");
+    let sub_git_dir = copy.repo.join(".git/modules/sub");
+    rewrite_file_roots(&sub_dir.join(".git"), &olds, &new_root);
+    rewrite_file_roots(&sub_git_dir.join("config"), &olds, &new_root);
+    rewrite_dir_files(&sub_git_dir.join("hooks"), &olds, &new_root);
+    (copy, sub_dir, sub_git_dir)
+}
+
+#[test]
+fn submodule_config_hook_falls_back_with_parity() {
+    verify_official_git_254();
+    let (base, sub_dir, sub_git_dir) = setup_submodule_base("sub-cfg-hook");
+    let cfg = base.rec_cfg("pic", "post-index-change");
+    base.append_config(&sub_git_dir.join("config"), &cfg);
+    make_stat_dirty(&sub_dir.join("s.txt"));
+
+    let mut cases = Vec::new();
+    for (cmd, want_reason) in [
+        ("git status --porcelain", "status hook"),
+        ("git diff", "diff hook"),
+        ("git diff HEAD", "diff hook"),
+    ] {
+        cases.push((
+            cmd,
+            want_reason,
+            copy_submodule_sandbox(&base),
+            copy_submodule_sandbox(&base),
+            copy_submodule_sandbox(&base),
+        ));
+    }
+    settle();
+
+    for (cmd, want_reason, (s_strict, _, sub_git_s), (s_git, _, _), (s_rush, _, _)) in cases {
+        let git_args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+        let sub_idx_s = fs::metadata(sub_git_s.join("index")).unwrap().ino();
+        let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, cmd, &[]);
+        assert_eq!(strict.code, 125, "{cmd}: stderr={}", strict.stderr);
+        assert!(strict_pkts.is_empty(), "{cmd}: {strict_pkts:?}");
+        assert_eq!(
+            fs::metadata(sub_git_s.join("index")).unwrap().ino(),
+            sub_idx_s,
+            "{cmd}"
+        );
+        assert!(s_strict.read_events().is_empty(), "{cmd}");
+
+        let want = s_git.git_in(&s_git.repo, &git_args, &[]);
+        let want_evs = s_git.read_events();
+        let (got, reasons) = s_rush.reasons_in(&s_rush.repo, cmd, &[]);
+        let got_evs = s_rush.read_events();
+
+        assert_eq!(got.code, want.code, "{cmd}: stderr={}", got.stderr);
+        assert_eq!(got.stdout, want.stdout, "{cmd}");
+        assert_eq!(got.stderr, want.stderr, "{cmd}");
+        assert_eq!(got_evs, want_evs, "{cmd}");
+        assert_eq!(reasons, [want_reason], "{cmd}");
+    }
+}
+
+#[test]
+fn submodule_file_hook_and_hooks_path_fall_back_with_parity() {
+    verify_official_git_254();
+    let mechanisms = [("file_hook", "hook"), ("hooks_path", "config-hooks-path")];
+    for (mech, want_suffix) in mechanisms {
+        let (base, sub_dir, sub_git_dir) = setup_submodule_base(&format!("sub-{mech}"));
+        match mech {
+            "file_hook" => base.write_file_hook(&sub_git_dir, "post-index-change"),
+            "hooks_path" => {
+                let hp = base.root.join("custom-hooks");
+                base.write_hook_in(&hp, "post-index-change");
+                base.append_config(
+                    &sub_git_dir.join("config"),
+                    &format!("[core]\n\thooksPath = {}\n", hp.display()),
+                );
+            }
+            _ => unreachable!(),
+        }
+        make_stat_dirty(&sub_dir.join("s.txt"));
+
+        let mut cases = Vec::new();
+        for (cmd, prefix) in [
+            ("git status --porcelain", "status"),
+            ("git diff", "diff"),
+            ("git diff HEAD", "diff"),
+        ] {
+            cases.push((
+                cmd,
+                format!("{prefix} {want_suffix}"),
+                copy_submodule_sandbox(&base),
+                copy_submodule_sandbox(&base),
+                copy_submodule_sandbox(&base),
+            ));
+        }
+        settle();
+
+        for (cmd, want_reason, (s_strict, _, sub_git_s), (s_git, _, _), (s_rush, _, _)) in cases {
+            let label = format!("{mech}/{cmd}");
+            let git_args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+            let sub_idx_s = fs::metadata(sub_git_s.join("index")).unwrap().ino();
+            let (strict, strict_pkts) = s_strict.strict_run(&s_strict.repo, cmd, &[]);
+            assert_eq!(strict.code, 125, "{label}: stderr={}", strict.stderr);
+            assert!(strict_pkts.is_empty(), "{label}: {strict_pkts:?}");
+            assert_eq!(
+                fs::metadata(sub_git_s.join("index")).unwrap().ino(),
+                sub_idx_s,
+                "{label}"
+            );
+            assert!(s_strict.read_events().is_empty(), "{label}");
+
+            let want = s_git.git_in(&s_git.repo, &git_args, &[]);
+            let want_evs = s_git.read_events();
+            let (got, reasons) = s_rush.reasons_in(&s_rush.repo, cmd, &[]);
+            let got_evs = s_rush.read_events();
+
+            assert_eq!(got.code, want.code, "{label}: stderr={}", got.stderr);
+            assert_eq!(got.stdout, want.stdout, "{label}");
+            assert_eq!(got.stderr, want.stderr, "{label}");
+            assert_eq!(got_evs, want_evs, "{label}");
+            assert_eq!(reasons, [want_reason.as_str()], "{label}");
+        }
+    }
+}
+
+#[test]
+fn submodule_without_hooks_stays_native() {
+    verify_official_git_254();
+    let (base, sub_dir, _) = setup_submodule_base("sub-ctrl");
+    make_stat_dirty(&sub_dir.join("s.txt"));
+    settle();
+
+    for cmd in ["git status --porcelain", "git diff", "git diff HEAD"] {
+        let git_args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+        let want = base.git_in(&base.repo, &git_args, &[]);
+        let (got, reasons) = base.reasons_in(&base.repo, cmd, &[("RUSH_TOOL_STRICT", "1")]);
+        assert_eq!(got.code, 0, "{cmd}: stderr={}", got.stderr);
+        assert_eq!(got.stdout, want.stdout, "{cmd}");
+        assert_eq!(got.stderr, want.stderr, "{cmd}");
+        assert!(reasons.is_empty(), "{cmd}: {reasons:?}");
+    }
+}
