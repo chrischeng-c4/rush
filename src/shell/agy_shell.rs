@@ -12,6 +12,7 @@ use crate::raw;
 
 const SHIM_CANDIDATES: [&str; 4] = ["zsh", "rush", "sh", "bash"];
 const DEFAULT_REAL_SHELL: &str = "/bin/zsh";
+const DEFAULT_SAFE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const SETTINGS_INPUT_LIMIT: usize = 1024 * 1024;
 /// Matches `serde_json::Deserializer`'s default recursion limit of 128:
 /// `remaining_depth` starts at 128, decrements on entering each `{` or `[`,
@@ -924,11 +925,6 @@ fn real_shim_dir(shims_dir: &Path) -> Option<PathBuf> {
 }
 
 fn same_dir(candidate: &Path, shims_dir: &Path, shims_canon: Option<&Path>) -> bool {
-    let candidate = if candidate.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        candidate
-    };
     if candidate == shims_dir {
         return true;
     }
@@ -939,17 +935,31 @@ fn same_dir(candidate: &Path, shims_dir: &Path, shims_canon: Option<&Path>) -> b
 }
 
 /// Removes every `PATH` entry that is `shims_dir` (exact or canonical path),
-/// preserving the order of the remaining entries.
+/// preserving the order of the remaining entries. An empty `PATH` entry is
+/// treated as the current directory only during `PATH` filtering; when no
+/// entries remain after filtering, falls back to [`DEFAULT_SAFE_PATH`] so a
+/// child process does not interpret an empty `PATH` as the current directory.
 fn strip_shims_from_path(path: &OsStr, shims_dir: &Path) -> OsString {
     let shims_canon = fs::canonicalize(shims_dir).ok();
     let kept: Vec<PathBuf> = std::env::split_paths(path)
-        .filter(|entry| !same_dir(entry, shims_dir, shims_canon.as_deref()))
+        .filter(|entry| {
+            let candidate = if entry.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                entry.as_path()
+            };
+            !same_dir(candidate, shims_dir, shims_canon.as_deref())
+        })
         .collect();
-    std::env::join_paths(kept).unwrap_or_default()
+    if kept.is_empty() {
+        return OsString::from(DEFAULT_SAFE_PATH);
+    }
+    std::env::join_paths(kept).unwrap_or_else(|_| OsString::from(DEFAULT_SAFE_PATH))
 }
 
 /// Returns the real shell (`login_shell` or `/bin/zsh`) when `shell` points
-/// into `shims_dir` (exact or canonical path), or `None` otherwise.
+/// into `shims_dir` (exact or canonical path), or `None` otherwise. Bare names
+/// without a directory component (e.g. `SHELL=fish`) are left unchanged.
 fn real_shell_if_shim(
     shell: Option<&OsStr>,
     shims_dir: &Path,
@@ -957,6 +967,9 @@ fn real_shell_if_shim(
 ) -> Option<OsString> {
     let shell_path = Path::new(shell?);
     let parent = shell_path.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
     let shims_canon = fs::canonicalize(shims_dir).ok();
     if !same_dir(parent, shims_dir, shims_canon.as_deref()) {
         return None;
@@ -2117,7 +2130,10 @@ mod tests {
                 .env(SUBPROC_ENV, "1")
                 .status()
                 .unwrap();
-            assert!(status.success(), "bare shell subprocess test failed: {status}");
+            assert!(
+                status.success(),
+                "bare shell subprocess test failed: {status}"
+            );
             return;
         }
 
