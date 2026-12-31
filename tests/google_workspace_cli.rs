@@ -628,9 +628,7 @@ fn writes_helpers_and_screening_stay_with_the_original() {
     };
     let home = Home::new();
     for command in [
-        r#"gws drive files delete --params '{"fileId":"1"}'"#,
-        r#"gws drive files delete --params '{"fileId":"1"}' --dry-run"#,
-        r#"gws drive files create --json '{"name":"x"}'"#,
+        r#"gws drive files create --upload file.txt"#,
         "gws drive +upload file.txt",
         "gws gmail +triage",
         "gws workflow +standup-report",
@@ -838,14 +836,9 @@ fn what_the_original_will_run_needs_no_document() {
     };
     let home = Home::bare().with_original();
     for command in [
-        r#"gws drive files delete --params '{"fileId":"1"}'"#,
-        r#"gws drive files delete --params '{"fileId":"1"}' --dry-run"#,
-        "gws --api-version v3 drive --format json files create",
-        "gws gmail users messages send --params '{}'",
         "gws drive +upload file.txt",
         "gws gmail +triage",
         "gws workflow +standup-report",
-        "gws drive files list --json '{}'",
         "gws drive files list --upload=x",
         "gws drive files list --sanitize t",
         "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list",
@@ -1045,14 +1038,7 @@ fn unsupported_gws_without_original_reports_reason_and_exits_3() {
     };
 
     for (script, expected_part) in [
-        (
-            r#"gws drive files create --dry-run --json '{"name":"x"}'"#,
-            "drive.files.create",
-        ),
-        (
-            r#"gws drive files delete --params '{"fileId":"1"}'"#,
-            "drive.files.delete",
-        ),
+        ("gws drive files create --upload file.txt", "--upload"),
         (
             "gws gmail +send --to a@example.com --subject hi --body hello",
             "+send",
@@ -1107,13 +1093,10 @@ fn unsupported_gws_without_original_reports_reason_and_exits_3() {
     assert!(!stderr.contains("command not found"), "{stderr:?}");
     fs::remove_file(home.work().join(".env")).unwrap();
 
-    // Even without a Discovery cache, known unsupported writes/helpers exit 3, not 127.
+    // Even without a Discovery cache, known unsupported uploads/helpers exit 3, not 127.
     let bare = Home::bare();
     for (script, expected_part) in [
-        (
-            r#"gws drive files create --dry-run --json '{"name":"x"}'"#,
-            "drive.files.create",
-        ),
+        ("gws drive files create --upload file.txt", "--upload"),
         (
             "gws gmail +send --to a@example.com --subject hi --body hello",
             "+send",
@@ -1166,7 +1149,7 @@ fn unsupported_gws_with_original_installed_still_hands_over() {
             .unwrap()
     };
     for script in [
-        r#"gws drive files create --dry-run --json '{"name":"x"}'"#,
+        "gws drive files create --upload file.txt",
         "gws gmail +send --to a@example.com --subject hi --body hello",
         "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list",
         "HTTPS_PROXY=http://127.0.0.1:1 gws drive files list",
@@ -1189,7 +1172,7 @@ fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
         return;
     };
     let home = Home::new();
-    let cmd = r#"gws drive files create --dry-run --json '{"name":"x"}'"#;
+    let cmd = "gws gmail +send --to a@example.com --subject hi --body hello";
     let check_err = |label: &str, out: &Output, expected_part: &str| {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{label}: {out:?}");
@@ -1214,7 +1197,7 @@ fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
         .env("PATH", "/usr/bin:/bin")
         .output()
         .unwrap();
-    check_err("pipeline first stage", &pipe_first, "drive.files.create");
+    check_err("pipeline first stage", &pipe_first, "+send");
     assert!(pipe_first.stdout.is_empty(), "{pipe_first:?}");
 
     let pipe_second = home
@@ -1245,7 +1228,7 @@ fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
         "rc=3 out=\n",
         "{cmdsub_plain:?}"
     );
-    assert!(stderr.contains("drive.files.create"), "{stderr:?}");
+    assert!(stderr.contains("+send"), "{stderr:?}");
     assert!(stderr.contains("original gws"), "{stderr:?}");
     assert!(!stderr.contains("command not found"), "{stderr:?}");
 
@@ -1302,7 +1285,7 @@ fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
         .stdin(Stdio::null())
         .args(["--agent-prefix", &inv]);
     let prefix_out = prefix_cmd.output().unwrap();
-    check_err("--agent-prefix", &prefix_out, "drive.files.create");
+    check_err("--agent-prefix", &prefix_out, "+send");
     let trace_text = fs::read_to_string(&trace).unwrap_or_default();
     assert!(
         trace_text.starts_with("rush\t"),
@@ -1334,7 +1317,7 @@ fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
             .stdin(Stdio::null())
             .args(["-c", cmd]);
         let out = c.output().unwrap();
-        check_err(&format!("{name} shim"), &out, "drive.files.create");
+        check_err(&format!("{name} shim"), &out, "+send");
         let trace_text = fs::read_to_string(&shim_trace).unwrap_or_default();
         assert!(
             trace_text.starts_with("rush\t"),

@@ -298,11 +298,199 @@ fn request(
     Ok(Request { url, query })
 }
 
+/// Validates a JSON request body against a Discovery Document schema.
+/// Ported from gws (Apache-2.0, Copyright 2026 Google LLC):
+/// crates/google-workspace-cli/src/executor.rs.
+fn validate_body_against_schema(
+    body: &Value,
+    schema_name: &str,
+    doc: &Value,
+) -> Result<(), Failure> {
+    let mut errors = Vec::new();
+    validate_value(body, schema_name, doc, "$", 0, &mut errors);
+    if !errors.is_empty() {
+        return Err(invalid(format!(
+            "Request body failed schema validation:\n- {}",
+            errors.join("\n- ")
+        )));
+    }
+    Ok(())
+}
+
+fn value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Float(_) => "number (float)",
+        Value::Unsigned(_) | Value::Signed(_) => "integer",
+        Value::Str(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn validate_value(
+    value: &Value,
+    schema_name: &str,
+    doc: &Value,
+    path: &str,
+    depth: usize,
+    errors: &mut Vec<String>,
+) {
+    if depth > 64 {
+        return;
+    }
+    let Some(schema) = doc.get("schemas").and_then(|s| s.get(schema_name)) else {
+        errors.push(format!("{path}: Schema '{schema_name}' not found"));
+        return;
+    };
+    let props = schema.get("properties").and_then(Value::as_object);
+    if schema.str_at("type") == Some("object") || props.is_some_and(|p| !p.is_empty()) {
+        if let Value::Object(obj) = value {
+            let empty = BTreeMap::new();
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .unwrap_or(&[]);
+            validate_properties(
+                obj,
+                props.unwrap_or(&empty),
+                required,
+                doc,
+                path,
+                depth + 1,
+                errors,
+            );
+        } else {
+            errors.push(format!("{path}: Expected object"));
+        }
+    }
+}
+
+fn validate_properties(
+    obj: &BTreeMap<String, Value>,
+    properties: &BTreeMap<String, Value>,
+    required: &[Value],
+    doc: &Value,
+    path: &str,
+    depth: usize,
+    errors: &mut Vec<String>,
+) {
+    for req_key in required.iter().filter_map(Value::as_str) {
+        if !obj.contains_key(req_key) {
+            errors.push(format!("{path}: Missing required property '{req_key}'"));
+        }
+    }
+    for (key, val) in obj {
+        let current_path = if path == "$" {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        let Some(prop_schema) = properties.get(key) else {
+            let valid_keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+            errors.push(format!(
+                "{current_path}: Unknown property. Valid properties: {valid_keys:?}"
+            ));
+            continue;
+        };
+        validate_property(val, prop_schema, doc, &current_path, depth, errors);
+    }
+}
+
+fn validate_property(
+    value: &Value,
+    prop_schema: &Value,
+    doc: &Value,
+    path: &str,
+    depth: usize,
+    errors: &mut Vec<String>,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(ref_name) = prop_schema.str_at("$ref") {
+        validate_value(value, ref_name, doc, path, depth + 1, errors);
+        return;
+    }
+    if let Some(expected_type) = prop_schema.str_at("type") {
+        let matches = matches!(
+            (expected_type, value),
+            ("string", Value::Str(_))
+                | ("integer", Value::Unsigned(_) | Value::Signed(_))
+                | (
+                    "number",
+                    Value::Unsigned(_) | Value::Signed(_) | Value::Float(_)
+                )
+                | ("boolean", Value::Bool(_))
+                | ("array", Value::Array(_))
+                | ("object", Value::Object(_))
+                | ("any", _)
+        );
+        if !matches {
+            errors.push(format!(
+                "{path}: Expected type '{expected_type}', found {}",
+                value_type_name(value)
+            ));
+            return;
+        }
+    }
+    if prop_schema.str_at("type") == Some("array") {
+        if let (Some(items_schema), Value::Array(arr)) = (prop_schema.get("items"), value) {
+            for (i, item) in arr.iter().enumerate() {
+                validate_property(
+                    item,
+                    items_schema,
+                    doc,
+                    &format!("{path}[{i}]"),
+                    depth + 1,
+                    errors,
+                );
+            }
+        }
+    }
+    if prop_schema.str_at("type") == Some("object") {
+        if let (Some(props), Value::Object(obj)) = (
+            prop_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .filter(|p| !p.is_empty()),
+            value,
+        ) {
+            validate_properties(obj, props, &[], doc, path, depth + 1, errors);
+        }
+    }
+    if let (Some(enum_values), Value::Str(s)) =
+        (prop_schema.get("enum").and_then(Value::as_array), value)
+    {
+        let allowed: Vec<&str> = enum_values.iter().filter_map(Value::as_str).collect();
+        if !allowed.contains(&s.as_str()) {
+            errors.push(format!(
+                "{path}: Value '{s}' is not a valid enum member. Valid options: {allowed:?}"
+            ));
+        }
+    }
+}
+
+fn http_timeout_ms(env: &Env<'_>) -> u32 {
+    if cfg!(debug_assertions) {
+        if let Some(ms) = env
+            .get("RUSH_TEST_RPC_TIMEOUT_MS")
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            return ms.clamp(1, 30_000);
+        }
+    }
+    30_000
+}
+
 /// Why there is no reply.
 enum Unsent {
     /// The daemon took the request and its answer was lost; it is not repeated.
     Lost(CliOutput),
     Failed(String),
+    /// A write was started and its outcome is unknown; never retry or fall back.
+    Uncertain(String),
 }
 
 impl From<String> for Unsent {
@@ -339,18 +527,21 @@ fn headers(token: Option<&str>, quota: Option<&str>) -> Vec<String> {
     out
 }
 
-fn get(
+fn send_http(
     client: &mut CurlClient,
+    method: &str,
     url: &str,
     headers: &[String],
+    body: Option<&[u8]>,
     limit: usize,
+    timeout_ms: u32,
 ) -> Result<Reply, String> {
     let options = ApiOptions {
         max_bytes: limit,
-        timeout_ms: 30_000,
+        timeout_ms,
         ca_pem: None,
     };
-    let response = client.api_get(url, headers, options)?;
+    let response = client.api_request(method, url, headers, body, options)?;
     let content_type = response
         .headers
         .iter()
@@ -361,6 +552,15 @@ fn get(
         content_type,
         body: response.body,
     })
+}
+
+fn get(
+    client: &mut CurlClient,
+    url: &str,
+    headers: &[String],
+    limit: usize,
+) -> Result<Reply, String> {
+    send_http(client, "GET", url, headers, None, limit, 30_000)
 }
 
 fn textual(content_type: &str) -> bool {
@@ -385,6 +585,46 @@ pub(in crate::google) fn serve(req: &Json, client: &mut CurlClient) -> Option<Js
         body,
         reply.content_type,
     ))
+}
+
+/// The daemon's half for writes (`op: "gws_write"`). Validates inputs before
+/// sending; once the HTTP request starts, NEVER returns `None` (`fallback`) so
+/// the client will never retry or hand the write back to the original.
+pub(in crate::google) fn serve_write(req: &Json, client: &mut CurlClient) -> Option<Json> {
+    let method = req.get_str("method")?;
+    if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+        return None;
+    }
+    let mock = std::env::var("RUSH_GWS_API_BASE").ok();
+    let url = Mock::from(mock.as_deref()).route(req.get_str("url")?)?;
+    let body = req.get_str("body").map(str::as_bytes);
+    let mut hdrs = headers(req.get_str("token"), req.get_str("quota"));
+    if body.is_some() {
+        hdrs.push("Content-Type: application/json".into());
+    }
+    let timeout_ms = if cfg!(debug_assertions) {
+        req.get_u64("timeout_ms")
+            .map(|v| (v as u32).clamp(1, 30_000))
+            .unwrap_or(30_000)
+    } else {
+        30_000
+    };
+    let reply = match send_http(client, method, &url, &hdrs, body, RPC_LIMIT / 2, timeout_ms) {
+        Ok(reply) => reply,
+        Err(err) => return Some(crate::google::http::result(0, String::new(), err)),
+    };
+    match String::from_utf8(reply.body) {
+        Ok(text) => Some(crate::google::http::result(
+            i32::from(reply.status),
+            text,
+            reply.content_type,
+        )),
+        Err(_) => Some(crate::google::http::result(
+            0,
+            String::new(),
+            "non-UTF-8 response after write".into(),
+        )),
+    }
 }
 
 struct Sender<'a, 'e> {
@@ -428,6 +668,77 @@ impl Sender<'_, '_> {
         }
         let client = self.client.as_mut().ok_or("no HTTP client".to_string())?;
         Ok(get(client, &url, &self.credentials.headers(), DOWNLOAD)?)
+    }
+
+    /// Sends one non-GET request. Uses the dedicated `gws_write` RPC when
+    /// available and the body fits, otherwise sends once directly in-process.
+    /// Never retries after sending begins.
+    fn send_write(&mut self, method: &str, url: &str, body: Option<&str>) -> Result<Reply, Unsent> {
+        let timeout_ms = http_timeout_ms(self.env);
+        if cfg!(target_os = "macos")
+            && self.env.standard_transport()
+            && !self.download
+            && body.is_none_or(|b| b.len() <= RPC_LIMIT / 2)
+        {
+            let mut fields = Vec::new();
+            crate::google::field(&mut fields, "op", "gws_write");
+            crate::google::field(&mut fields, "method", method);
+            crate::google::field(&mut fields, "url", url);
+            if let Some(token) = &self.credentials.token {
+                crate::google::field(&mut fields, "token", token);
+            }
+            if let Some(quota) = &self.credentials.quota {
+                crate::google::field(&mut fields, "quota", quota);
+            }
+            if let Some(body) = body {
+                crate::google::field(&mut fields, "body", body);
+            }
+            if cfg!(debug_assertions) && timeout_ms != 30_000 {
+                fields.push(("timeout_ms".into(), Json::Int(i64::from(timeout_ms))));
+            }
+            let req = Json::Object(fields);
+            let dir = self.env.daemon_dir();
+            let rpc_timeout = if cfg!(debug_assertions) && timeout_ms != 30_000 {
+                timeout_ms as i32
+            } else {
+                45_000
+            };
+            if let Some(res) = crate::ipc::rpc_once(&dir, &req, rpc_timeout) {
+                let resp = res.map_err(|e| Unsent::Uncertain(format!("daemon reply lost: {e}")))?;
+                let status = resp.get_i64("exit_code").unwrap_or(0) as i32;
+                if status < 100 {
+                    let detail = resp.get_str("stderr").unwrap_or("write transport error");
+                    return Err(Unsent::Uncertain(detail.to_string()));
+                }
+                return Ok(Reply {
+                    status: status as u16,
+                    content_type: resp.get_str("stderr").unwrap_or("").to_string(),
+                    body: resp.get_str("stdout").unwrap_or("").as_bytes().to_vec(),
+                });
+            }
+        }
+        let routed = self
+            .mock
+            .route(url)
+            .ok_or("no permitted route".to_string())?;
+        if self.client.is_none() {
+            self.client = Some(CurlClient::new()?);
+        }
+        let client = self.client.as_mut().ok_or("no HTTP client".to_string())?;
+        let mut hdrs = self.credentials.headers();
+        if body.is_some() {
+            hdrs.push("Content-Type: application/json".into());
+        }
+        send_http(
+            client,
+            method,
+            &routed,
+            &hdrs,
+            body.map(str::as_bytes),
+            DOWNLOAD,
+            timeout_ms,
+        )
+        .map_err(Unsent::Uncertain)
     }
 }
 
@@ -587,7 +898,8 @@ fn quota(env: &Env<'_>, dir: &Path) -> Option<String> {
     read(&adc)?.str_at("quota_project_id").map(str::to_string)
 }
 
-/// Runs the `GET` method the command line named.
+/// Runs the Discovery method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) the
+/// command line named.
 pub(super) fn run(
     env: &Env<'_>,
     dir: &Path,
@@ -597,6 +909,16 @@ pub(super) fn run(
     format: Format,
     mut printed: String,
 ) -> Result<CliOutput, Stop> {
+    let http_method = method.str_at("httpMethod").unwrap_or("GET");
+    if !matches!(http_method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        let message = format!("Unsupported HTTP method: {http_method}");
+        return Err(Failure::Internal {
+            short: message.clone(),
+            message,
+        }
+        .into());
+    }
+    let is_write = http_method != "GET";
     let dry_run = matches.flag("dry-run");
     let output = matches
         .get("output")
@@ -617,7 +939,7 @@ pub(super) fn run(
         .into());
     }
     let mock = Mock::from(env.get("RUSH_GWS_API_BASE"));
-    if matches!(mock, Mock::Refused) {
+    if !dry_run && matches!(mock, Mock::Refused) {
         return Err(Stop::Original(Cow::Borrowed(
             "non-loopback RUSH_GWS_API_BASE",
         )));
@@ -644,6 +966,17 @@ pub(super) fn run(
         }
         None => BTreeMap::new(),
     };
+    let body = match matches.get("json") {
+        Some(text) => {
+            let val =
+                value::parse(text).map_err(|e| invalid(format!("Invalid --json body: {e}")))?;
+            if let Some(schema_name) = method.get("request").and_then(|r| r.str_at("$ref")) {
+                validate_body_against_schema(&val, schema_name, doc)?;
+            }
+            Some(val)
+        }
+        None => None,
+    };
     let request = request(doc, method, &params, &mut printed)?;
     // A parameter must not have moved the request to another host.
     if !discovery::allowed(&request.url) {
@@ -659,16 +992,17 @@ pub(super) fn run(
             .iter()
             .map(|(k, v)| Value::Array(vec![Value::str(k.as_str()), Value::str(v.as_str())]));
         let info = Value::object([
-            ("body", Value::Null),
+            ("body", body.unwrap_or(Value::Null)),
             ("dry_run", Value::Bool(true)),
             ("is_multipart_upload", Value::Bool(false)),
-            ("method", Value::str("GET")),
+            ("method", Value::str(http_method)),
             ("query_params", Value::Array(query.collect())),
             ("url", Value::str(request.url.as_str())),
         ]);
         return finish(0, render(format, &info, None)?, printed);
     }
-    let paging = matches.flag("page-all");
+    let body_text = body.as_ref().map(Value::compact);
+    let paging = !is_write && matches.flag("page-all");
     let number = |id: &str, default: u64| {
         matches
             .get(id)
@@ -691,12 +1025,33 @@ pub(super) fn run(
     let mut fetched = 0u64;
     loop {
         let first = fetched == 0;
-        let reply = match sender.send(&request.full(page.as_deref())) {
+        let full_url = request.full(page.as_deref());
+        let reply = match if is_write {
+            sender.send_write(http_method, &full_url, body_text.as_deref())
+        } else {
+            sender.send(&full_url)
+        } {
             Ok(reply) => reply,
             Err(Unsent::Lost(out)) => return Err(Stop::Done(out)),
+            Err(Unsent::Uncertain(e)) => {
+                let mut out = Failure::Internal {
+                    message: format!(
+                        "HTTP request failed: {}",
+                        redact(&e, sender.credentials.token.as_deref())
+                    ),
+                    short: "HTTP request failed".into(),
+                }
+                .output(env);
+                out.stderr.splice(0..0, printed.into_bytes());
+                out.stderr
+                    .extend_from_slice(crate::ipc::WRITE_MAY_HAVE_HAPPENED.as_bytes());
+                return Err(Stop::Done(out));
+            }
             // Too large or too slow for this client; nothing is printed yet.
             Err(Unsent::Failed(e))
-                if first && (e.contains("curl error 23") || e.contains("curl error 28")) =>
+                if !is_write
+                    && first
+                    && (e.contains("curl error 23") || e.contains("curl error 28")) =>
             {
                 return Err(Stop::Original(Cow::Borrowed(
                     "downloads larger than 256 MiB or slower than 30s",
@@ -704,7 +1059,10 @@ pub(super) fn run(
             }
             Err(Unsent::Failed(e)) => {
                 return Err(Failure::Internal {
-                    message: format!("HTTP request failed: {e}"),
+                    message: format!(
+                        "HTTP request failed: {}",
+                        redact(&e, sender.credentials.token.as_deref())
+                    ),
                     short: "HTTP request failed".into(),
                 }
                 .into())
@@ -718,7 +1076,19 @@ pub(super) fn run(
         }
         if !textual(&reply.content_type) {
             let saved = save(&reply, output.as_deref())?;
-            return finish(0, render(format, &saved, None)?, printed);
+            let out = match render(format, &saved, None) {
+                Ok(out) => out,
+                Err(Stop::Original(_)) if is_write => {
+                    let message = "The write succeeded, but the response is too large to format";
+                    return Err(Failure::Internal {
+                        message: message.into(),
+                        short: message.into(),
+                    }
+                    .into());
+                }
+                Err(stop) => return Err(stop),
+            };
+            return finish(0, out, printed);
         }
         let text = String::from_utf8_lossy(&reply.body);
         let Ok(json) = value::parse(&text) else {
@@ -732,9 +1102,14 @@ pub(super) fn run(
         fetched += 1;
         let out = match render(format, &json, paging.then_some(fetched == 1)) {
             Ok(out) => out,
-            // Earlier pages are printed: the original would print them again.
-            Err(Stop::Original(_)) if fetched > 1 => {
-                let message = "A page is too large to format";
+            // Earlier pages are printed, or a write already succeeded: never
+            // hand back to the original to run again.
+            Err(Stop::Original(_)) if is_write || fetched > 1 => {
+                let message = if is_write {
+                    "The write succeeded, but the response is too large to format"
+                } else {
+                    "A page is too large to format"
+                };
                 return Err(Failure::Internal {
                     message: message.into(),
                     short: message.into(),

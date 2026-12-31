@@ -369,6 +369,17 @@ pub fn handle_read(req: &Json, client: Option<&mut crate::curl_ffi::CurlClient>)
     result.unwrap_or_else(http::fallback)
 }
 
+#[cfg(target_os = "macos")]
+pub fn handle_write(req: &Json, client: Option<&mut crate::curl_ffi::CurlClient>) -> Json {
+    let Some(c) = client else {
+        return http::fallback();
+    };
+    match req.get_str("op") {
+        Some("gws_write") => workspace::serve_write(req, c).unwrap_or_else(http::fallback),
+        _ => http::fallback(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

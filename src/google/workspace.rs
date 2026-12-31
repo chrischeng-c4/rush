@@ -35,7 +35,7 @@ use output::Format;
 use report::Failure;
 use value::Value;
 
-pub(in crate::google) use execute::serve;
+pub(in crate::google) use execute::{serve, serve_write};
 
 impl From<Loading> for Stop {
     fn from(loading: Loading) -> Stop {
@@ -185,33 +185,10 @@ fn unsupported_hint(
         }
         return Some(Cow::Owned(format!("helper '{alias} {helper}'")));
     }
-    if let Some((_, methods)) = writes::WRITES.iter().find(|(name, _)| *name == api) {
-        if let Some(path) = (2..=words.len()).find_map(|n| {
-            let path = words[..n].join(".");
-            methods.split(' ').any(|m| m == path).then_some(path)
-        }) {
-            return Some(Cow::Owned(format!("write method '{api}.{path}'")));
-        }
-    }
     if given("--upload") {
         return Some(Cow::Borrowed("--upload (media upload)"));
     }
-    if given("--json") {
-        return Some(Cow::Borrowed("--json (request body)"));
-    }
     None
-}
-
-/// Whether the words alone show that the original will run this command, so
-/// that no Discovery document has to be read or fetched for it.
-#[cfg(test)]
-fn surely_original(api: &str, args: &[String]) -> bool {
-    let vars = std::collections::HashMap::new();
-    let env = Env {
-        vars: &vars,
-        temp: &[],
-    };
-    unsupported_hint(api, api, args, &env).is_some()
 }
 
 /// Help text, or a usage error as gws reports it.
@@ -351,19 +328,8 @@ fn service_command(
             matches.path.join(".")
         )))
     })?;
-    let http_method = method.str_at("httpMethod").unwrap_or("unknown");
-    if http_method != "GET" {
-        return Err(Stop::Original(Cow::Owned(format!(
-            "write method '{}.{}' ({http_method})",
-            service.api,
-            matches.path.join(".")
-        ))));
-    }
     if matches.flag("upload") {
         return Err(Stop::Original(Cow::Borrowed("--upload (media upload)")));
-    }
-    if matches.flag("json") {
-        return Err(Stop::Original(Cow::Borrowed("--json (request body)")));
     }
     execute::run(env, &dir, &doc, method, &matches, format, warning)
 }
@@ -438,18 +404,33 @@ pub(super) fn status(words: &[String]) -> Option<&'static str> {
         "auth" => auth::parse(words).map(|_| "in-process"),
         _ => {
             let service = surface::service(first.split(':').next()?).ok()?;
-            let named = words
+            let args = service_words(words, first);
+            if args.iter().any(|a| {
+                a == "--upload"
+                    || a.starts_with("--upload=")
+                    || a == "--sanitize"
+                    || a.starts_with("--sanitize=")
+            }) {
+                return None;
+            }
+            let path = method_words(&args);
+            let named = *path.last()?;
+            if path.first().is_some_and(|w| w.starts_with('+')) {
+                return (service.api == "sheets" && path == ["+read"]).then_some("daemon");
+            }
+            let known_write = writes::WRITES
                 .iter()
-                .skip_while(|w| *w != first)
-                .skip(1)
-                .take_while(|w| !w.starts_with('-'))
-                .last()?;
-            // A guess from the name; other verbs are often POST methods.
-            let read = (named == "+read" && service.api == "sheets")
-                || ["get", "list", "export"]
-                    .iter()
-                    .any(|verb| named.starts_with(verb));
-            read.then_some("daemon")
+                .find(|(name, _)| *name == service.api)
+                .is_some_and(|(_, methods)| {
+                    (2..=path.len()).any(|n| {
+                        let p = path[..n].join(".");
+                        methods.split(' ').any(|m| m == p)
+                    })
+                });
+            let read = ["get", "list", "export"]
+                .iter()
+                .any(|verb| named.starts_with(verb));
+            (read || known_write).then_some("daemon")
         }
     }
 }
@@ -469,10 +450,11 @@ mod tests {
             ("calendar events get", Some("daemon")),
             ("sheets +read --range A", Some("daemon")),
             ("gmail +read --id 1", None),
-            ("drive files download", None),
+            ("drive files download", Some("daemon")),
             ("gmail users messages search", None),
             ("drive:v3 files export", Some("daemon")),
-            ("drive files delete", None),
+            ("drive files delete", Some("daemon")),
+            ("drive files create --upload f.txt", None),
             ("nothing files list", None),
             ("drive", None),
             ("", None),
@@ -497,9 +479,13 @@ mod tests {
     fn the_index_agrees_with_the_recorded_documents() {
         fn walk(node: &Value, prefix: String, api: &str, seen: &mut usize) {
             for (name, method) in node.entries("methods") {
-                let args = words(&format!("{prefix}{name}").replace('.', " "));
+                let path = format!("{prefix}{name}");
                 let write = method.str_at("httpMethod") != Some("GET");
-                assert_eq!(surely_original(api, &args), write, "{api} {prefix}{name}");
+                let indexed = writes::WRITES
+                    .iter()
+                    .find(|(n, _)| *n == api)
+                    .is_some_and(|(_, m)| m.split(' ').any(|entry| entry == path));
+                assert_eq!(indexed, write, "{api} {path}");
                 *seen += 1;
             }
             for (name, resource) in node.entries("resources") {

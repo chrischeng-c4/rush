@@ -399,10 +399,35 @@ impl CurlClient {
         headers: &[String],
         options: ApiOptions<'_>,
     ) -> Result<HttpResponse, String> {
+        self.api_request("GET", url, headers, None, options)
+    }
+
+    /// Bounded single-origin API request (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`).
+    /// Never follows redirects. Non-GET requests always use a fresh connection
+    /// so libcurl never retries on a stale keep-alive socket.
+    pub fn api_request(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: &[String],
+        body: Option<&[u8]>,
+        options: ApiOptions<'_>,
+    ) -> Result<HttpResponse, String> {
+        if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return Err(format!("unsupported API method: {method}"));
+        }
         if headers.iter().any(|h| h.chars().any(char::is_control)) {
             return Err("invalid API header".into());
         }
-        self.transfer("GET", url, headers, None, Some(options))
+        let is_write = method != "GET";
+        if is_write {
+            self.begin_write();
+        }
+        let res = self.transfer(method, url, headers, body, Some(options));
+        if is_write {
+            self.end_write();
+        }
+        res
     }
 
     /// Cloud Logging's read operation is a POST with the filter in the

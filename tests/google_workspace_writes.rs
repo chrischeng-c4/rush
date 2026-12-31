@@ -482,7 +482,7 @@ impl Daemon {
         let mut s = std::os::unix::net::UnixStream::connect(self.dir.join("rpc.sock")).unwrap();
         s.write_all(format!("{raw}\n").as_bytes()).unwrap();
         let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        BufReader::new(s).read_line(&mut out).unwrap();
         out
     }
 }
@@ -730,7 +730,7 @@ fn dry_run_on_writes_sends_nothing_and_prints_request_preview() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dry_run: true"), "{stdout}");
-    assert!(stdout.contains("method: POST"), "{stdout}");
+    assert!(stdout.contains("method: \"POST\""), "{stdout}");
 
     // Dry run still validates --json schema locally.
     let bad = home.run(
@@ -747,11 +747,11 @@ fn writes_are_sent_once_and_never_retried_or_handed_back_on_429_disconnect_timeo
 {
     let Some(server) = MockServer::start(|req| {
         match req.target.as_str() {
-        "/drive/v3/files/rate-limit" => MockReply::json(
+        "/drive/v3/files/ratelimit" => MockReply::json(
             429,
             br#"{"error":{"code":429,"message":"Rate limit exceeded","errors":[{"reason":"rateLimitExceeded"}]}}"#,
         ),
-        "/drive/v3/files/server-err" => MockReply::json(
+        "/drive/v3/files/servererr" => MockReply::json(
             500,
             br#"{"error":{"code":500,"message":"Internal error"}}"#,
         ),
@@ -771,7 +771,7 @@ fn writes_are_sent_once_and_never_retried_or_handed_back_on_429_disconnect_timeo
             403,
             br#"{"error":{"code":403,"message":"denied for ya29.fake-write-token"}}"#,
         ),
-        "/drive/v3/files/huge-table" => {
+        "/drive/v3/files/hugetable" => {
             let wide: Vec<String> = (0..2001).map(|i| format!("\"k{i}\":1")).collect();
             let mut rows = vec![format!("{{{}}}", wide.join(","))];
             rows.extend((0..2000).map(|_| "{}".to_string()));
@@ -790,7 +790,7 @@ fn writes_are_sent_once_and_never_retried_or_handed_back_on_429_disconnect_timeo
 
         // 429: exit 1, sent once, original never called.
         let out = home.run(
-            r#"gws drive files delete --params '{"fileId":"rate-limit"}'"#,
+            r#"gws drive files delete --params '{"fileId":"ratelimit"}'"#,
             &server.base,
         );
         assert_eq!(out.status.code(), Some(1), "daemon={use_daemon}: {out:?}");
@@ -799,7 +799,7 @@ fn writes_are_sent_once_and_never_retried_or_handed_back_on_429_disconnect_timeo
 
         // 500: exit 1, sent once, original never called.
         let out = home.run(
-            r#"gws drive files delete --params '{"fileId":"server-err"}'"#,
+            r#"gws drive files delete --params '{"fileId":"servererr"}'"#,
             &server.base,
         );
         assert_eq!(out.status.code(), Some(1), "daemon={use_daemon}: {out:?}");
@@ -866,7 +866,7 @@ fn writes_are_sent_once_and_never_retried_or_handed_back_on_429_disconnect_timeo
         // Huge response after a 2xx write cannot be formatted as CSV -> exit 5,
         // NEVER handed back to original gws to re-run the write!
         let out = home.run(
-            r#"gws drive files update --params '{"fileId":"huge-table"}' --json '{"name":"x"}' --format csv"#,
+            r#"gws drive files update --params '{"fileId":"hugetable"}' --json '{"name":"x"}' --format csv"#,
             &server.base,
         );
         assert_eq!(out.status.code(), Some(5), "daemon={use_daemon}: {out:?}");

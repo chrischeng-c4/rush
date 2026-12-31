@@ -949,7 +949,7 @@ pub fn rpc_call_fifo(dir: &Path, req: &Json, timeout_ms: i32) -> Result<Json, St
 fn google_request(req: &Json) -> bool {
     matches!(
         req.get_str("op"),
-        Some("gcloud_read" | "gws_read" | "kubectl_read")
+        Some("gcloud_read" | "gws_read" | "gws_write" | "kubectl_read")
     )
 }
 
