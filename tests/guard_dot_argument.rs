@@ -74,6 +74,13 @@ fn a_command_that_runs_text_stays_denied() {
         r"echo . $'\\Client'; eval x",
         r"find . -name x -exec grep $'\\cite' {} +",
         r"echo . $'\\Client'; sh -c true",
+        "alias x=.\nx ./h.sh $'\\\\Client'",
+        "alias -g x=.\nx ./h.sh $'\\\\Client'",
+        "shopt -s expand_aliases\nalias x=.\nx ./h.sh $'\\\\Client'",
+        r"set -A aliases x .; x ./h.sh $'\\Client'",
+        r"zstyle -e :x y 'echo x'; echo . $'\\Client'",
+        r"echo 2>&1foo . $'\\Client'",
+        r"echo 2>>&1 . $'\\Client'",
     ]);
 }
 

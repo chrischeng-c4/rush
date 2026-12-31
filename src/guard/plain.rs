@@ -335,6 +335,12 @@ mod tests {
             "a # b",
             "a >&b . f",
             "a <&b . f",
+            "a 2>&1foo . f",
+            "a 2>>&1 . f",
+            "a 0<&1foo . f",
+            "alias x=.; x f",
+            "set -A aliases x .; x f",
+            "zstyle -e :x y 'echo 1'; echo .",
         ] {
             assert!(!dots_are_arguments(text), "{text}");
         }
