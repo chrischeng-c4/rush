@@ -1148,5 +1148,9 @@ fn forked_subshells_from_interactive_shell_strip_shims() {
         assert_eq!(parse_path_from_line(lines[i]), stripped_path, "{label}");
     }
     // `/usr/bin/time agy` is an indirect launch through an external binary.
-    assert_eq!(parse_path_from_line(lines[5]), full_path, "/usr/bin/time agy");
+    assert_eq!(
+        parse_path_from_line(lines[5]),
+        full_path,
+        "/usr/bin/time agy"
+    );
 }

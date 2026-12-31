@@ -52,7 +52,7 @@ fn rule_blocks_folder(target: &str, folder: &Path) -> bool {
 }
 
 fn string_array<'a>(obj: &'a [(String, Json)], key: &str) -> Result<Vec<&'a str>, ()> {
-    let Some((_, value)) = obj.iter().find(|(k, _)| k == key) else {
+    let Some(value) = get_field(obj, key) else {
         return Ok(Vec::new());
     };
     let arr = value.as_array().ok_or(())?;
@@ -60,7 +60,7 @@ fn string_array<'a>(obj: &'a [(String, Json)], key: &str) -> Result<Vec<&'a str>
 }
 
 fn get_field<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    obj.iter().rfind(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 /// Decides from `agy`'s `settings.json` text, command-line arguments, the shim
@@ -141,15 +141,16 @@ pub(super) fn decide(
     }
 }
 
-/// Reads `<home>/.gemini/antigravity-cli/settings.json` safely, returning
-/// `None` if missing, symlink, non-regular, unreadable, oversized, or not UTF-8.
+/// Reads `<home>/.gemini/antigravity-cli/settings.json` safely, following
+/// symlinks and returning `None` if missing, non-regular, unreadable,
+/// oversized, or not UTF-8.
 fn read_settings(home: &Path) -> Option<String> {
     let path = home.join(".gemini/antigravity-cli/settings.json");
     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
     let fd = unsafe {
         libc::open(
             cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -242,8 +243,9 @@ fn real_shell_if_shim(
 }
 
 /// Returns per-process `PATH` (and optional `SHELL`) overrides when an
-/// interactive Rush inside a new `RUSTERM_*` tab launches `agy` without
-/// sandbox read rules for Rush's shims and binary folder.
+/// interactive Rush (or a subshell forked from it) inside a new `RUSTERM_*`
+/// tab launches `agy` without sandbox read rules for Rush's shims and binary
+/// folder.
 pub(super) fn env_overrides(
     shell: &Shell,
     argv: &[String],
@@ -814,12 +816,18 @@ mod tests {
 
         fs::remove_file(&file).unwrap();
         let target_allow = home.join("allow-settings.json");
-        let allow_json = format!(r#"{{"permissions":{{"allow":["read_file({SHIMS})","read_file({REAL})"]}}}}"#);
+        let allow_json =
+            format!(r#"{{"permissions":{{"allow":["read_file({SHIMS})","read_file({REAL})"]}}}}"#);
         fs::write(&target_allow, &allow_json).unwrap();
         symlink(&target_allow, &file).unwrap();
         assert_eq!(read_settings(&home).as_deref(), Some(allow_json.as_str()));
         assert_eq!(
-            decide(read_settings(&home).as_deref(), &[], Path::new(SHIMS), Path::new(REAL)),
+            decide(
+                read_settings(&home).as_deref(),
+                &[],
+                Path::new(SHIMS),
+                Path::new(REAL)
+            ),
             Decision::KeepRush
         );
 
@@ -829,7 +837,12 @@ mod tests {
         symlink(&target_deny, &file).unwrap();
         assert_eq!(read_settings(&home).as_deref(), Some("{}"));
         assert_eq!(
-            decide(read_settings(&home).as_deref(), &[], Path::new(SHIMS), Path::new(REAL)),
+            decide(
+                read_settings(&home).as_deref(),
+                &[],
+                Path::new(SHIMS),
+                Path::new(REAL)
+            ),
             Decision::LeaveOutRush
         );
 
@@ -839,7 +852,10 @@ mod tests {
 
         fs::remove_file(&file).unwrap();
         let fifo_target = home.join("settings-target.fifo");
-        let made = Command::new("/usr/bin/mkfifo").arg(&fifo_target).status().unwrap();
+        let made = Command::new("/usr/bin/mkfifo")
+            .arg(&fifo_target)
+            .status()
+            .unwrap();
         assert!(made.success());
         symlink(&fifo_target, &file).unwrap();
         assert_eq!(read_settings(&home), None);

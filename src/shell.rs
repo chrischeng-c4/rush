@@ -3266,12 +3266,10 @@ impl Shell {
         };
         let cpath = sys::cstr(&path);
         let mut cargs: Vec<CString> = argv.iter().map(|a| sys::cstr(a)).collect();
-        let agy_temp = if self.interactive {
+        if self.interactive {
             hangar::append_context(self, argv, temp, &mut cargs);
-            agy_shell::env_overrides(self, argv, &cargs, temp)
-        } else {
-            Vec::new()
-        };
+        }
+        let agy_temp = agy_shell::env_overrides(self, argv, &cargs, temp);
         let agy_eff_temp: Vec<(String, String)>;
         let eff_temp: &[(String, String)] = if agy_temp.is_empty() {
             eff_temp
