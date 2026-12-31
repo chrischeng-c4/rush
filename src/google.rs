@@ -108,8 +108,15 @@ impl Env<'_> {
         )
     }
 
+    pub(crate) fn transport_setting(&self) -> Option<&'static str> {
+        TRANSPORT
+            .iter()
+            .copied()
+            .find(|key| self.nonempty(key).is_some())
+    }
+
     pub(crate) fn standard_transport(&self) -> bool {
-        !TRANSPORT.iter().any(|key| self.nonempty(key).is_some())
+        self.transport_setting().is_none()
     }
 
     pub fn nonempty(&self, name: &str) -> Option<&str> {
@@ -334,7 +341,7 @@ pub fn execute(argv: &[String], env: &Env<'_>) -> Option<CliOutput> {
             gcloud::run_gsutil(&argv[0], args, env)
         }
         #[cfg(target_os = "macos")]
-        "gws" => workspace::execute(args, env),
+        "gws" => workspace::execute(&argv[0], args, env),
         "kubectl" if args.first().map(String::as_str) != Some("kustomize") => {
             kube::run(kube::parse(args)?, env)
         }

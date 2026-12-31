@@ -1128,7 +1128,10 @@ fn unsupported_gws_without_original_reports_reason_and_exits_3() {
         assert_eq!(out.status.code(), Some(3), "{script}: {out:?}");
         assert!(stderr.contains(expected_part), "{script}: {stderr:?}");
         assert!(stderr.contains("original gws"), "{script}: {stderr:?}");
-        assert!(!stderr.contains("command not found"), "{script}: {stderr:?}");
+        assert!(
+            !stderr.contains("command not found"),
+            "{script}: {stderr:?}"
+        );
     }
 
     // Supported forms are unchanged without the original.
