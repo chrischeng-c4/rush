@@ -134,7 +134,8 @@ impl Refresh {
                 "config-shared",
             )
             || gate(
-                has_executable_hook(&repo.common_dir, &["post-index-change"]),
+                repo.config.has_hook_config
+                    || has_executable_hook(&repo.common_dir, &["post-index-change"]),
                 "hook",
             )
             || !file.is_plain_file(&repo.git_dir)
