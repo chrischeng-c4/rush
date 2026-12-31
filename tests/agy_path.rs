@@ -42,11 +42,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rush-agy-path-{}-{}-{id}",
-            tag,
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rush-agy-path-{}-{}-{id}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         // Canonicalize so macOS `/var` -> `/private/var` matches canonical paths.
@@ -792,15 +789,27 @@ fn only_agy_loses_shims_and_shell_is_restored_when_pointing_into_shims() {
     let lines: Vec<&str> = calls.lines().collect();
     assert_eq!(lines.len(), 6, "calls={calls:?}");
     assert_eq!(parse_path_from_line(lines[0]), full_path);
-    assert_eq!(parse_shell_from_line(lines[0]), shim_shell.to_str().unwrap());
+    assert_eq!(
+        parse_shell_from_line(lines[0]),
+        shim_shell.to_str().unwrap()
+    );
     assert_eq!(parse_path_from_line(lines[1]), stripped_path);
     assert_eq!(parse_shell_from_line(lines[1]), "/bin/bash");
     assert_eq!(parse_path_from_line(lines[2]), full_path);
-    assert_eq!(parse_shell_from_line(lines[2]), shim_shell.to_str().unwrap());
+    assert_eq!(
+        parse_shell_from_line(lines[2]),
+        shim_shell.to_str().unwrap()
+    );
     assert_eq!(parse_path_from_line(lines[3]), full_path);
-    assert_eq!(parse_shell_from_line(lines[3]), shim_shell.to_str().unwrap());
+    assert_eq!(
+        parse_shell_from_line(lines[3]),
+        shim_shell.to_str().unwrap()
+    );
     assert_eq!(parse_path_from_line(lines[4]), full_path);
-    assert_eq!(parse_shell_from_line(lines[4]), shim_shell.to_str().unwrap());
+    assert_eq!(
+        parse_shell_from_line(lines[4]),
+        shim_shell.to_str().unwrap()
+    );
     assert_eq!(parse_path_from_line(lines[5]), stripped_path);
     assert_eq!(parse_shell_from_line(lines[5]), "/bin/bash");
 }
@@ -832,7 +841,10 @@ fn shell_defaults_to_bin_zsh_and_preserves_non_shim_shell() {
     ]
     .concat();
     let calls1 = run_interactive(&d, &vars_default, &["agy"]);
-    assert_eq!(parse_shell_from_line(calls1.lines().next().unwrap()), "/bin/zsh");
+    assert_eq!(
+        parse_shell_from_line(calls1.lines().next().unwrap()),
+        "/bin/zsh"
+    );
 
     // Non-shim SHELL -> left alone
     let vars_keep = [
@@ -846,7 +858,10 @@ fn shell_defaults_to_bin_zsh_and_preserves_non_shim_shell() {
     ]
     .concat();
     let calls2 = run_interactive(&d, &vars_keep, &["agy"]);
-    assert_eq!(parse_shell_from_line(calls2.lines().last().unwrap()), "/bin/bash");
+    assert_eq!(
+        parse_shell_from_line(calls2.lines().last().unwrap()),
+        "/bin/bash"
+    );
 }
 
 #[test]
@@ -1002,7 +1017,10 @@ fn settings_file_is_never_written_and_unreadable_leaves_out_rush() {
     let settings = d.write_settings(&allow_both);
     let mtime_before = fs::metadata(&settings).unwrap().modified().unwrap();
     let calls1 = run_interactive(&d, &vars, &["agy"]);
-    assert_eq!(parse_path_from_line(calls1.lines().next().unwrap()), full_path);
+    assert_eq!(
+        parse_path_from_line(calls1.lines().next().unwrap()),
+        full_path
+    );
     assert_eq!(fs::read_to_string(&settings).unwrap(), allow_both);
     assert_eq!(
         fs::metadata(&settings).unwrap().modified().unwrap(),
