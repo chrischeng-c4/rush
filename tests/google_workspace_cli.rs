@@ -1030,3 +1030,312 @@ fn no_gws_test_can_leave_this_machine() {
     }
     assert!(unguarded.is_empty(), "{unguarded:#?}");
 }
+
+#[test]
+fn unsupported_gws_without_original_reports_reason_and_exits_3() {
+    let Some(server) = Server::new(|_| None) else {
+        return;
+    };
+    let home = Home::new();
+    let run = |script: &str| {
+        home.command(script, &server.base)
+            .env_remove("RUSH_TOOL_STRICT")
+            .output()
+            .unwrap()
+    };
+
+    for (script, expected_part) in [
+        (
+            r#"gws drive files create --dry-run --json '{"name":"x"}'"#,
+            "drive.files.create",
+        ),
+        (
+            r#"gws drive files delete --params '{"fileId":"1"}'"#,
+            "drive.files.delete",
+        ),
+        (
+            "gws gmail +send --to a@example.com --subject hi --body hello",
+            "+send",
+        ),
+        ("gws workflow +standup-report", "+standup-report"),
+        (
+            "gws drive files list --sanitize projects/p/locations/l/templates/t",
+            "--sanitize",
+        ),
+        (
+            "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list",
+            "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
+        ),
+        (
+            "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list",
+            "GOOGLE_WORKSPACE_CLI_LOG",
+        ),
+        (
+            "HTTPS_PROXY=http://127.0.0.1:1 gws drive files list",
+            "HTTPS_PROXY",
+        ),
+    ] {
+        let out = run(script);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{script}: {out:?}");
+        assert!(out.stdout.is_empty(), "{script}: {out:?}");
+        assert!(
+            stderr.contains(expected_part),
+            "{script}: expected {expected_part:?} in stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("original gws"),
+            "{script}: expected original gws hint in stderr: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("command not found"),
+            "{script}: must not look like command not found: {stderr:?}"
+        );
+    }
+
+    // `.env` with gws settings also explains why the original is needed.
+    fs::write(
+        home.work().join(".env"),
+        "GWS_SANITIZE_TEMPLATE=projects/p/locations/l/templates/t\n",
+    )
+    .unwrap();
+    let out = run("gws drive files list");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(stderr.contains(".env"), "{stderr:?}");
+    assert!(stderr.contains("original gws"), "{stderr:?}");
+    assert!(!stderr.contains("command not found"), "{stderr:?}");
+    fs::remove_file(home.work().join(".env")).unwrap();
+
+    // Even without a Discovery cache, known unsupported writes/helpers exit 3, not 127.
+    let bare = Home::bare();
+    for (script, expected_part) in [
+        (
+            r#"gws drive files create --dry-run --json '{"name":"x"}'"#,
+            "drive.files.create",
+        ),
+        (
+            "gws gmail +send --to a@example.com --subject hi --body hello",
+            "+send",
+        ),
+    ] {
+        let out = bare
+            .command(script, "refused")
+            .env_remove("RUSH_TOOL_STRICT")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{script}: {out:?}");
+        assert!(stderr.contains(expected_part), "{script}: {stderr:?}");
+        assert!(stderr.contains("original gws"), "{script}: {stderr:?}");
+        assert!(!stderr.contains("command not found"), "{script}: {stderr:?}");
+    }
+
+    // Supported forms are unchanged without the original.
+    let help = run("gws gmail +send --help");
+    assert_eq!(help.status.code(), Some(0), "{help:?}");
+    let read = run("gws drive files list");
+    assert_eq!(read.status.code(), Some(0), "{read:?}");
+
+    // RUSH_EXTERNAL=1 still requires the original binary (127 when absent).
+    let ext = home
+        .command(
+            r#"gws drive files create --dry-run --json '{"name":"x"}'"#,
+            &server.base,
+        )
+        .env_remove("RUSH_TOOL_STRICT")
+        .env("RUSH_EXTERNAL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(ext.status.code(), Some(127), "{ext:?}");
+}
+
+#[test]
+fn unsupported_gws_with_original_installed_still_hands_over() {
+    let Some(server) = Server::new(|_| None) else {
+        return;
+    };
+    let home = Home::new().with_original();
+    let run = |script: &str| {
+        home.command(script, &server.base)
+            .env_remove("RUSH_TOOL_STRICT")
+            .output()
+            .unwrap()
+    };
+    for script in [
+        r#"gws drive files create --dry-run --json '{"name":"x"}'"#,
+        "gws gmail +send --to a@example.com --subject hi --body hello",
+        "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list",
+        "HTTPS_PROXY=http://127.0.0.1:1 gws drive files list",
+    ] {
+        let out = run(script);
+        assert_eq!(out.status.code(), Some(99), "{script}: {out:?}");
+    }
+    assert_eq!(server.take(), "");
+
+    // Supported forms remain native even when original gws is on PATH.
+    assert_eq!(run("gws drive files list").status.code(), Some(0));
+    assert_eq!(run("gws gmail +send --help").status.code(), Some(0));
+}
+
+#[test]
+fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
+    use std::os::unix::fs::symlink;
+
+    let Some(server) = Server::new(|_| None) else {
+        return;
+    };
+    let home = Home::new();
+    let cmd = r#"gws drive files create --dry-run --json '{"name":"x"}'"#;
+    let check_err = |label: &str, out: &Output, expected_part: &str| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{label}: {out:?}");
+        assert!(
+            stderr.contains(expected_part),
+            "{label}: expected {expected_part:?} in stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("original gws"),
+            "{label}: expected original gws hint in stderr: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("command not found"),
+            "{label}: must not report command not found: {stderr:?}"
+        );
+    };
+
+    // 1. Pipeline (first stage with pipefail, and second stage).
+    let pipe_first = home
+        .command(&format!("set -o pipefail; {cmd} | cat"), &server.base)
+        .env_remove("RUSH_TOOL_STRICT")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    check_err("pipeline first stage", &pipe_first, "drive.files.create");
+    assert!(pipe_first.stdout.is_empty(), "{pipe_first:?}");
+
+    let pipe_second = home
+        .command(
+            "echo hi | gws gmail +send --to a@example.com --subject hi --body hello",
+            &server.base,
+        )
+        .env_remove("RUSH_TOOL_STRICT")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    check_err("pipeline second stage", &pipe_second, "+send");
+
+    // 2. Command substitution (plain fast path and temp-env path).
+    let cmdsub_plain = home
+        .command(
+            &format!(r#"out=$({cmd}); rc=$?; printf 'rc=%d out=%s\n' "$rc" "$out""#),
+            &server.base,
+        )
+        .env_remove("RUSH_TOOL_STRICT")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&cmdsub_plain.stderr);
+    assert_eq!(cmdsub_plain.status.code(), Some(0), "{cmdsub_plain:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&cmdsub_plain.stdout),
+        "rc=3 out=\n",
+        "{cmdsub_plain:?}"
+    );
+    assert!(stderr.contains("drive.files.create"), "{stderr:?}");
+    assert!(stderr.contains("original gws"), "{stderr:?}");
+    assert!(!stderr.contains("command not found"), "{stderr:?}");
+
+    let cmdsub_env = home
+        .command(
+            r#"out=$(GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list); rc=$?; printf 'rc=%d out=%s\n' "$rc" "$out""#,
+            &server.base,
+        )
+        .env_remove("RUSH_TOOL_STRICT")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&cmdsub_env.stderr);
+    assert_eq!(cmdsub_env.status.code(), Some(0), "{cmdsub_env:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&cmdsub_env.stdout),
+        "rc=3 out=\n",
+        "{cmdsub_env:?}"
+    );
+    assert!(
+        stderr.contains("GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE"),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("original gws"), "{stderr:?}");
+
+    // 3. --agent-prefix (Claude Code invocation wrapper).
+    let snap_dir = home.0.join("shell-snapshots");
+    fs::create_dir_all(&snap_dir).unwrap();
+    let snapshot = snap_dir.join("snapshot-zsh-1-gws.sh");
+    fs::write(&snapshot, "# Snapshot file\nexport PATH='/usr/bin:/bin'\n").unwrap();
+    let cwd_file = home.0.join("cwd-out");
+    let inv = format!(
+        "source {} 2>/dev/null || true && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL \
+         NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true && \
+         {{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; }} >/dev/null 2>&1 || true && \
+         {{ \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; }} >/dev/null 2>&1 || true && \
+         eval '{}' < /dev/null && pwd -P >| {}",
+        snapshot.display(),
+        cmd.replace('\'', "'\"'\"'"),
+        cwd_file.display()
+    );
+    let trace = home.0.join("prefix-trace");
+    let mut prefix_cmd = common::command(RUSH);
+    common::isolated(&mut prefix_cmd)
+        .env("HOME", &home.0)
+        .env("USER", "probe")
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("RUSH_GWS_API_BASE", &server.base)
+        .env("RUSH_AGENT_TRACE", &trace)
+        .env("GOOGLE_WORKSPACE_CLI_TOKEN", "fake-token")
+        .env("GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND", "file")
+        .current_dir(home.work())
+        .stdin(Stdio::null())
+        .args(["--agent-prefix", &inv]);
+    let prefix_out = prefix_cmd.output().unwrap();
+    check_err("--agent-prefix", &prefix_out, "drive.files.create");
+    let trace_text = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(
+        trace_text.starts_with("rush\t"),
+        "expected --agent-prefix to run in rush, trace={trace_text:?}"
+    );
+
+    // 4. zsh / bash / sh shims.
+    let shim_dir = home.0.join("shims");
+    fs::create_dir_all(&shim_dir).unwrap();
+    for name in ["zsh", "bash", "sh"] {
+        symlink(RUSH, shim_dir.join(name)).unwrap();
+    }
+    let shim_path = format!("{}:/usr/bin:/bin", shim_dir.display());
+    for name in ["zsh", "bash", "sh"] {
+        let shim_trace = home.0.join(format!("shim-{name}-trace"));
+        let shim_bin = shim_dir.join(name);
+        let mut c = common::command(&shim_bin);
+        common::isolated(&mut c)
+            .env("HOME", &home.0)
+            .env("USER", "probe")
+            .env("PATH", &shim_path)
+            .env("RUSH_SHIM_DIR", &shim_dir)
+            .env("RUSH_AGENT_TRACE", &shim_trace)
+            .env("LC_ALL", "C")
+            .env("RUSH_GWS_API_BASE", &server.base)
+            .env("GOOGLE_WORKSPACE_CLI_TOKEN", "fake-token")
+            .env("GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND", "file")
+            .current_dir(home.work())
+            .stdin(Stdio::null())
+            .args(["-c", cmd]);
+        let out = c.output().unwrap();
+        check_err(&format!("{name} shim"), &out, "drive.files.create");
+        let trace_text = fs::read_to_string(&shim_trace).unwrap_or_default();
+        assert!(
+            trace_text.starts_with("rush\t"),
+            "{name} shim should stay in rush, trace={trace_text:?}"
+        );
+    }
+}
