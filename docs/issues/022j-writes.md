@@ -10,7 +10,7 @@
 
 ## 進度與限制
 
-本階段沒有接手 Google 雲端寫入、部署或 kubectl exec。未知形式仍由原程式執行，沿用 shell 的 guard 規則。
+`gws` 寫入（含寄信與分享類 Discovery 方法）依 [024 階段 d](024-gws-native.md#階段-d-的實作41) 由 Rush 原生處理，使用獨立的 `gws_write` RPC 且不自動重送；其他 Google CLI（`gcloud`、`gsutil`、`kubectl`、`kustomize`）的寫入、部署或 `kubectl exec` 仍維持外部執行，沿用 shell 的 guard 規則。
 
 ## 驗收
 
