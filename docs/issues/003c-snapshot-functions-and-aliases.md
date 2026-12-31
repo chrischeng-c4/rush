@@ -26,7 +26,34 @@
 
 - **方案 A（特徵片段／關鍵字比對，如只認 `ARGV0=ugrep` 或 `ARGV0=bfs`）**：**不採用**。2.1.358 的改動本身就是反例——若只認核心執行行，Rush 會靜默略過新增的選項撞檔名拒絕、`-Y` 空匹配與 `-prune -delete` 拒絕，違反「執行時從不猜測」的 P0 正確性原則。
 - **方案 B（完整 zsh AST 語意等價分析）**：**不採用**。需要驗證任意參數展開、glob、子 shell 與 `set --` 變動，工程與誤判風險遠高於維護版本化 fixture 與比對測試。
-- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：持續標準化 `@HOME@`/`@BASE@`/`@PARENT@`/執行檔路徑（及 `find` 的 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh。`rush stats` 可呈現 `grep` 與 `find` 兩者的 `function not known`，`rush agent status` 與 `scripts/check-claude-snapshot.sh` 目前只檢查 `function grep`。
+- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：只正規化已核對位置的執行檔路徑（`grep` 嚴格比對兩個 `-x` 分支與對應 `ugrep` 行上的程式字詞完全一致，拒絕任何多出選項、空白變動、對調程式或順序與額外分支；`find` 亦核對完整範本與兩種 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh。若 snapshot 覆寫 `printf`（`grep`／`find` 依賴）或 `echo`（`find` 依賴），或修改 `IFS`（`find` 的 `$*` 判斷依賴），保守退回 zsh（真正的刪除動作仍由 guard 攔截）。在 2.1.358 `opt_guard` 下，多檔 `grep` 送出任何結果前會先檢查單檔委派時產生的參數（如 `-H`/`-h`/`-c`）是否撞到 `.` 內同名檔案，可能撞名時先交給 zsh，避免部分輸出後漏檔。
+
+### 效能證據（release 新舊交錯量測與彙總樣本）
+
+#### 1. release 版新舊交錯量測（實測）
+
+- 環境：macOS，Rust `1.99.1`，`--release --locked`，關閉 daemon（`RUSH_DAEMON_DIR` 指向不存在目錄），`LC_ALL=C`，2.1.358 snapshot fixture（假 helper 轉接 `/usr/bin/grep` 與 `/usr/bin/find`），`N = 40` 次，每輪交錯順序執行（偶數輪 `base -> new`、奇數輪 `new -> base`）。
+- 版本：
+  - `base`：`origin/main`（`6ccdee50`，rush `0.9.5`）
+  - `new`：`fix/snapshot-369`（`4808895`，rush `0.9.5`）
+- 系統負載（load average）：開始 `7.31 / 6.76 / 8.99`，結束 `7.52 / 6.81 / 8.99`。
+- 以 `RUSH_AGENT_TRACE` 確認實際路由，CPU 時間以 `RUSAGE_CHILDREN`（`user + sys`）量測，取中位數：
+
+| 命令 | `base` 路由 | `new` 路由 | `base` 經過時間 | `new` 經過時間 | `base` CPU | `new` CPU | 差異（`new - base`） |
+|---|---|---|---|---|---|---|---|
+| `cat f.txt`（對照組） | `rush` | `rush` | 5.59 ms | 5.33 ms | 4.41 ms | 4.04 ms | 經過 -0.26 ms / CPU -0.37 ms |
+| `grep -c hello f.txt` | `zsh`（`function not known`） | `rush` | 19.12 ms | 5.37 ms | 13.06 ms | 4.03 ms | 經過 **-13.75 ms（-71.9%）** / CPU **-9.03 ms（-69.1%）** |
+| `find . -name f.txt` | `zsh`（`function not known`） | `rush` | 17.73 ms | 11.72 ms | 12.22 ms | 8.58 ms | 經過 **-6.01 ms（-33.9%）** / CPU **-3.64 ms（-29.8%）** |
+
+#### 2. 去識別化彙總樣本（`rush stats --json`）
+
+以本機既有 daemon 彙總數字（build `4fd18c28`，`0.9.5`）整理，未讀取或寫出任何使用者命令內容：
+
+- 分母：`total_calls = 770,163`（其中 `fallback_zsh_calls = 147,630`、`fallback_bash_calls = 128,666`、`fallback_sh_calls = 12,981`、`rush_inproc_calls = 2,987`、`rush_daemon_calls = 169`、`rush_ext_calls = 477,008`、`blocked_calls = 722`）。
+- 原先因 `function not known` 回退 zsh 的次數（`top_fallbacks`）：
+  - `` `grep' is an alias or a function of the snapshot: function not known ``：**32,583**（占 `total_calls` 4.23%、`fallback_zsh_calls` 22.07%）。
+  - `` `find' is an alias or a function of the snapshot: function not known ``：**459**（占 `total_calls` 0.06%、`fallback_zsh_calls` 0.31%）。
+- **限制與誠實說明**：`rush stats --json` 只統計回退原因次數，不包含每次呼叫的參數形式，因此**無法**直接得知上述 32,583 筆 `grep` 與 459 筆 `find` 中，實際有多少比例屬於 Rush 可接手的形式（不包含 `-f`、anchors、`Containers`、撞名、覆寫 `printf`/`echo` 或修改 `IFS` 等保守回退案例）。故 32,583 與 459 僅能作為**受影響呼叫次數上限**；實際可節省 CPU 需以「實際可接手次數 × 單次平均節省 CPU」計算（以上述單檔 `grep`／簡易 `find` 基準而言，單次分別約省 9.03 ms／3.64 ms CPU，實際值會隨檔案大小與 helper 成本而異）。
 
 ### 診斷證據
 
