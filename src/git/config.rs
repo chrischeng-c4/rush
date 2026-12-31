@@ -361,6 +361,12 @@ impl GitConfig {
     }
 
     fn parse_optional_system_file(&mut self, path: &Path, includes: &mut Includes) -> Option<()> {
+        // Apple and Homebrew Git lexically normalize `..` in `GIT_CONFIG_SYSTEM` before opening
+        // (even past missing, non-directory, or symlink segments). Fall back rather than diverge.
+        if has_parent_dir(path) {
+            stage("config-file");
+            return None;
+        }
         let bytes = match read_optional_regular_file(path) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Some(()),
@@ -1222,6 +1228,10 @@ pub(crate) fn resolve_system_config_plan(
         }
     }
     Err("config-file")
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 /// Opens a system config file once with `O_NONBLOCK | O_CLOEXEC`.
