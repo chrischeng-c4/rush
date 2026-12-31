@@ -1291,7 +1291,10 @@ exit 93
         let needle = format!("ARGV0=ugrep {helper_s} -G");
         let idx = orig_358.rfind(&needle).expect("needle in 358");
         let mut s = orig_358.clone();
-        s.replace_range(idx..idx + needle.len(), &format!("ARGV0=ugrep {helper_s} -i -G"));
+        s.replace_range(
+            idx..idx + needle.len(),
+            &format!("ARGV0=ugrep {helper_s} -i -G"),
+        );
         s
     };
     assert_ne!(mut_358_once, orig_358);
@@ -1323,7 +1326,11 @@ exit 93
     let helper2 = env.home.join("helper2");
     let h1 = helper1.to_str().unwrap();
     let h2 = helper2.to_str().unwrap();
-    for (label, tmpl) in [("2.1.346", GREP_346), ("2.1.350", GREP_350), ("2.1.358", GREP_358)] {
+    for (label, tmpl) in [
+        ("2.1.346", GREP_346),
+        ("2.1.350", GREP_350),
+        ("2.1.358", GREP_358),
+    ] {
         let base = instantiate(tmpl, &env.home, h1, h2);
         let mut mutations: Vec<(&str, String)> = Vec::new();
         // Extra `-i` in first branch ugrep invocation
@@ -1347,7 +1354,10 @@ exit 93
             let needle = format!("exec -a ugrep {h2} -G");
             let idx = base.rfind(&needle).unwrap();
             let mut s = base.clone();
-            s.replace_range(idx..idx + needle.len(), &format!("exec -a ugrep {h2} -i -G"));
+            s.replace_range(
+                idx..idx + needle.len(),
+                &format!("exec -a ugrep {h2} -i -G"),
+            );
             mutations.push(("branch2-exec-extra-flag", s));
         }
         // Swap h1 -> h2 on a branch1 ugrep line (-x check no longer matches invoked binary)
@@ -1369,12 +1379,20 @@ exit 93
         // Swap flag order inside UGREP_FLAGS
         mutations.push((
             "reordered-ugrep-flags",
-            base.replacen("-G --ignore-files --hidden", "-G --hidden --ignore-files", 1),
+            base.replacen(
+                "-G --ignore-files --hidden",
+                "-G --hidden --ignore-files",
+                1,
+            ),
         ));
         // Replace `-x` order (swap `if [[ -x h1 ]]` and `elif [[ -x h2 ]]` headers only)
         {
             let s = base
-                .replacen(&format!("if [[ -x {h1} ]]"), &format!("if [[ -x {h2} ]]"), 1)
+                .replacen(
+                    &format!("if [[ -x {h1} ]]"),
+                    &format!("if [[ -x {h2} ]]"),
+                    1,
+                )
                 .replacen(
                     &format!("elif [[ -x {h2} ]]"),
                     &format!("elif [[ -x {h1} ]]"),
