@@ -226,15 +226,15 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 
 ## 安裝原版時的行為
 
-提議如下，階段 f 定案：
-
 | 情況 | 行為 |
 |---|---|
 | 支援的形式 | 走原生，不論有沒有原版 |
 | 不支援的形式，有原版 | 交回原版 |
-| 不支援的形式，沒有原版 | stderr 指出不支援的部分，exit 3 |
+| 不支援的形式，沒有原版 | stderr 指出不支援的部分與需要原版 `gws`，exit 3（已實作，Refs [#43](https://github.com/chrischeng-c4/rush/issues/43)） |
 | 有原版，但 Rush 無法非互動讀取憑證 | 交回原版 |
-| `RUSH_EXTERNAL=1` | 一律原版 |
+| `RUSH_EXTERNAL=1` | 一律原版（沒有原版時仍為 127） |
+
+上述「不支援的形式，沒有原版」規則涵蓋直接執行、`--agent-prefix`、`zsh`/`bash`/`sh` shim、管線與命令替換；`command -v` 與非 Rush shell 的入口留待階段 f（[#43](https://github.com/chrischeng-c4/rush/issues/43)）其餘項目完成。
 
 寫入一旦送出，任何情況都不再交回原版重做。
 
