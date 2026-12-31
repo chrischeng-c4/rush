@@ -1478,12 +1478,11 @@ fn find_with_snapshot_ifs_override_falls_back_and_keeps_delete_guard() {
     assert_eq!(read_log(&count_file), Vec::<String>::new());
     assert!(work.join("data/keep.txt").exists());
 
-    // Additional snapshot IFS mutation forms must also fall back to zsh for `find`.
+    // Additional snapshot IFS mutation forms at top level must fall back to zsh for `find`.
     for snippet in [
         "true && IFS=:",
         "false || IFS=:",
         "{ IFS=:; }",
-        "f() { typeset -g IFS=:; }",
         "read IFS < /dev/null",
         ": ${IFS:=:}",
         "IFS+=:",
@@ -1506,6 +1505,24 @@ fn find_with_snapshot_ifs_override_falls_back_and_keeps_delete_guard() {
             got.trace
         );
     }
+
+    // `IFS` inside an unexecuted user function body does NOT execute when sourcing the snapshot,
+    // so `find` must stay in `rush` (corrected rule per review).
+    env.write_snap(&format!("f() {{ typeset -g IFS=:; }}\n{find_body}"));
+    let got_fn = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "find data -name 'a -prune b -delete c'",
+        "C",
+        &env.daemon,
+    );
+    assert_eq!(
+        route_of(&got_fn.trace),
+        "rush",
+        "expected rush for unexecuted function body containing IFS, got trace={:?}",
+        got_fn.trace
+    );
 
     // Without IFS=:, the exact same read-only query is rejected by 2.1.358's `-prune -delete` check.
     env.write_snap(&find_body);
@@ -1601,6 +1618,9 @@ fn snapshot_overridden_printf_or_echo_falls_back_to_zsh() {
         "unfunction echo",
         "alias -g echo=printf",
         "eval 'function echo { builtin printf X; }'",
+        "enable -n echo",
+        "zmodload zsh/stat",
+        "source /nonexistent/extra.sh",
     ] {
         env.write_snap(&format!("{snippet}\n{find_body}"));
         let got = env.run_one(
@@ -1618,6 +1638,103 @@ fn snapshot_overridden_printf_or_echo_falls_back_to_zsh() {
             got.trace
         );
     }
+
+    // Alias names that redefine printf/echo fall back to zsh.
+    env.write_snap(&format!("alias -- printf='echo X'\n{grep_body}"));
+    let got_ap = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "grep -n hello sample.txt",
+        "C",
+        &env.daemon,
+    );
+    assert_eq!(route_of(&got_ap.trace), "zsh");
+
+    env.write_snap(&format!("alias -- echo='printf X'\n{find_body}"));
+    let got_ae = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "find data -name 'a -prune b -delete c'",
+        "C",
+        &env.daemon,
+    );
+    assert_eq!(route_of(&got_ae.trace), "zsh");
+}
+
+#[test]
+fn realistic_user_snapshot_with_30_plus_functions_keeps_rush_routing() {
+    let env = Env::new("realistic-snap-358");
+    let work = env.home.join("work");
+    fs::create_dir_all(work.join("data")).unwrap();
+    fs::write(work.join("sample.txt"), "hello\nworld\n").unwrap();
+    fs::write(work.join("data/one.txt"), "hello\n").unwrap();
+
+    let count_file = env.tmp.join("helper-count");
+    let helper = env.home.join("helper");
+    make_exec(&helper, &fake_multicall_script(Some(&count_file)));
+    let grep_body = instantiate(
+        GREP_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+    let find_body = instantiate(
+        FIND_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+
+    // Build a synthetic snapshot with 35+ user functions and aliases containing
+    // echo, printf, local IFS=, IFS=$'\n', read, eval, here-documents, nested braces,
+    // quoted closing braces, and single-line functions.
+    let mut snap = String::new();
+    snap.push_str("alias -- grt='cd \"$(git rev-parse --show-toplevel || echo .)\"'\n");
+    snap.push_str("alias -- say='printf \"%s\\n\" hello'\n");
+    snap.push_str("alias -- ll='ls -la'\n");
+    snap.push_str("function user_nested_braces {\n  local x=\"}\"\n  local y='}'\n  {\n    echo \"inner $x $y\"\n    printf '%s\\n' ok\n  }\n}\n");
+    snap.push_str("user_heredoc () {\n  cat <<EOF\n}\necho not-top-level\nIFS=:\nEOF\n  cat <<'END'\n}\nprintf nope\nEND\n}\n");
+    snap.push_str("user_ifs_read () {\n  local IFS=$'\\n'\n  local line\n  read -r line < /dev/null\n  eval \"echo \\$line\"\n}\n");
+    snap.push_str("user_single_line() { local IFS=:; printf '%s\\n' \"$1\"; echo done; }\n");
+    for i in 0..32 {
+        snap.push_str(&format!(
+            "user_fn_{i} () {{\n  local IFS=' '\n  echo \"fn {i}\"\n  printf '%s\\n' \"{}\"\n}}\n",
+            i
+        ));
+    }
+    snap.push_str(&find_body);
+    snap.push('\n');
+    snap.push_str(&grep_body);
+    snap.push('\n');
+    env.write_snap(&snap);
+
+    for locale in LOCALES {
+        env.compare(&work, "grep -c hello sample.txt", "rush", locale);
+        env.compare(&work, "find data -name 'a -prune b -delete c'", "rush", locale);
+    }
+
+    // Unclosed brace makes function boundaries uncertain -> conservatively fall back to zsh.
+    env.write_snap(&format!("broken_fn () {{\n  echo oops\n{grep_body}\n{find_body}"));
+    let got_g = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "grep -c hello sample.txt",
+        "C",
+        &env.daemon,
+    );
+    let got_f = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "find data -name 'a -prune b -delete c'",
+        "C",
+        &env.daemon,
+    );
+    assert_eq!(route_of(&got_g.trace), "zsh");
+    assert_eq!(route_of(&got_f.trace), "zsh");
 }
 
 #[test]
