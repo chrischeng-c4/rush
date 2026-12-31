@@ -1745,6 +1745,72 @@ fn realistic_user_snapshot_with_30_plus_functions_keeps_rush_routing() {
 }
 
 #[test]
+fn all_macos_zsh_builtin_functions_with_2_1_358_keep_rush_routing() {
+    let env = Env::new("all-zsh-fns-358");
+    let work = env.home.join("work");
+    fs::create_dir_all(work.join("data")).unwrap();
+    fs::write(work.join("sample.txt"), "hello\nworld\n").unwrap();
+    fs::write(work.join("data/one.txt"), "hello\n").unwrap();
+
+    let count_file = env.tmp.join("helper-count");
+    let helper = env.home.join("helper");
+    make_exec(&helper, &fake_multicall_script(Some(&count_file)));
+    let grep_body = instantiate(
+        GREP_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+    let find_body = instantiate(
+        FIND_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+
+    let out = common::command(ZSH)
+        .args([
+            "-fc",
+            r#"setopt null_glob
+dirs=(/usr/share/zsh/5*/functions)
+if (( ${#dirs} == 0 )); then
+  exit 2
+fi
+for d in $dirs; do
+  fpath=($d $d/**/*(N/))
+  for f in $d/**/*(.N); do
+    n=${f:t}
+    autoload -Uz +X -- "$n" 2>/dev/null || continue
+    typeset -f -- "$n"
+  done
+done"#,
+        ])
+        .output()
+        .expect("run /bin/zsh");
+    if out.status.code() == Some(2) {
+        common::skipped("/usr/share/zsh/5*/functions directory is unavailable");
+        return;
+    }
+    let builtins = String::from_utf8_lossy(&out.stdout);
+    // Place 2.1.358 wrappers before the 4 MB macOS completion corpus so pre-existing
+    // `guard::defined` scanning of an earlier completion function does not hide them.
+    let snap = format!("{find_body}\n{grep_body}\n{builtins}\n");
+    env.write_snap(&snap);
+
+    for locale in LOCALES {
+        let gt = env.compare(&work, "grep -c hello sample.txt", "rush", locale);
+        assert!(!gt.contains("function not known"), "grep trace={gt:?}");
+        let ft = env.compare(
+            &work,
+            "find data -name 'a -prune b -delete c'",
+            "rush",
+            locale,
+        );
+        assert!(!ft.contains("function not known"), "find trace={ft:?}");
+    }
+}
+
+#[test]
 fn real_claude_2_1_358_parity_when_installed() {
     let Some(claude) = std::env::var_os("HOME")
         .map(PathBuf::from)

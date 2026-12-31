@@ -924,7 +924,44 @@ fn harmless_option(name: &str) -> bool {
 fn build_index(text: &str, home: &str) -> Index {
     let mut idx = Index::empty();
     let mut soft = Vec::new();
+    let mut st = ScanState::default();
+    let mut waiting_brace = false;
     for line in text.lines() {
+        let mut at_top = true;
+        if let Some((delim, strip_tabs)) = st.heredocs.first() {
+            let cmp = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if cmp == delim {
+                st.heredocs.remove(0);
+            }
+            at_top = false;
+        } else if st.in_function() {
+            let _ = scan_code_line(line, &mut st);
+            at_top = false;
+        } else {
+            let trimmed = line.trim_start();
+            if waiting_brace && !trimmed.is_empty() && !trimmed.starts_with('#') {
+                waiting_brace = false;
+                if trimmed.starts_with('{') {
+                    let _ = scan_code_line(trimmed, &mut st);
+                    at_top = false;
+                }
+            } else if !trimmed.starts_with("alias ") && !trimmed.starts_with('#') {
+                if let Some((_, brace_pos)) = parse_func_header(trimmed) {
+                    if let Some(pos) = brace_pos {
+                        let _ = scan_code_line(&trimmed[pos..], &mut st);
+                    } else {
+                        waiting_brace = true;
+                    }
+                }
+            }
+        }
+        if !at_top {
+            continue;
+        }
         if let Some(r) = line.strip_prefix("alias -- ") {
             if let Some(eq) = r.find('=') {
                 let name = &r[..eq];
@@ -1127,7 +1164,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 16 {} {} {} {} {} {home}",
+        "rush-agent-index 18 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -2544,16 +2581,25 @@ fn parse_heredoc_delim(rest: &[u8]) -> Option<(String, bool, usize)> {
         i += 1;
         d
     } else {
-        let start = i;
+        let mut d = Vec::new();
         while i < rest.len() && !matches!(rest[i], b' ' | b'\t' | b';' | b'&' | b'|' | b')' | b'>')
         {
+            if rest[i] == b'\\' {
+                if i + 1 >= rest.len() {
+                    return None;
+                }
+                i += 1;
+                d.push(rest[i]);
+                i += 1;
+                continue;
+            }
+            if matches!(rest[i], b'$' | b'`') {
+                return None;
+            }
+            d.push(rest[i]);
             i += 1;
         }
-        let d = String::from_utf8(rest[start..i].to_vec()).ok()?;
-        if d.contains(['$', '`', '\\']) {
-            return None;
-        }
-        d
+        String::from_utf8(d).ok()?
     };
     if delim.is_empty() {
         return None;
@@ -2561,25 +2607,61 @@ fn parse_heredoc_delim(rest: &[u8]) -> Option<(String, bool, usize)> {
     Some((delim, strip_tabs, i))
 }
 
-/// Scan braces, quotes, escapes, comments, and here-doc starts on one line.
-/// Returns `false` if a here-doc delimiter cannot be determined statically.
-fn scan_code_line(
-    line: &str,
-    depth: &mut usize,
-    quote: &mut Option<u8>,
-    heredocs: &mut Vec<(String, bool)>,
-) -> bool {
-    let b = line.as_bytes();
-    let mut i = 0;
-    let mut word_start = true;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanCtx {
+    /// Function or compound body `{ ... }`.
+    Brace,
+    /// Double-quoted string `"..."` (allows `$(...)`, `${...}`, `` `...` ``).
+    DoubleQuote,
+    /// Parameter expansion `${...}` (`#` is never a comment, `<<` is never a heredoc).
+    Param,
+    /// Command substitution `$(...)` (own nested quotes, parens, braces, comments).
+    CmdSubst,
+    /// Arithmetic expansion `$((...))` or command `((...))` (`<<` is shift, `#` is not comment).
+    Arith(usize),
+    /// Backtick command substitution `` `...` ``.
+    Backtick,
+    /// Single-quoted string `'...'` (literal until `'`).
+    SingleQuote,
+    /// ANSI-C quoted string `$'...'` (`\` escapes next byte).
+    DollarSingleQuote,
+}
+
+#[derive(Default)]
+struct ScanState {
+    stack: Vec<ScanCtx>,
+    heredocs: Vec<(String, bool)>,
+    pending_escape: bool,
+}
+
+impl ScanState {
+    fn in_function(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    fn is_clean(&self) -> bool {
+        self.stack.is_empty() && self.heredocs.is_empty() && !self.pending_escape
+    }
+
+    fn in_param_or_arith(&self) -> bool {
+        matches!(self.stack.last(), Some(ScanCtx::Param | ScanCtx::Arith(_)))
+    }
+}
+
+fn bare_arith_closes_on_line(b: &[u8]) -> bool {
+    if b.len() < 4 || b[0] != b'(' || b[1] != b'(' {
+        return false;
+    }
+    let mut i = 2;
+    let mut p = 0usize;
+    let mut q: Option<u8> = None;
     while i < b.len() {
         let c = b[i];
-        match *quote {
+        match q {
             Some(b'\'') => {
                 if c == b'\'' {
-                    *quote = None;
+                    q = None;
                 }
-                i += 1;
             }
             Some(b'"') => {
                 if c == b'\\' && i + 1 < b.len() {
@@ -2587,22 +2669,295 @@ fn scan_code_line(
                     continue;
                 }
                 if c == b'"' {
-                    *quote = None;
+                    q = None;
                 }
-                i += 1;
             }
             _ => {
                 if c == b'\\' && i + 1 < b.len() {
                     i += 2;
-                    word_start = false;
                     continue;
                 }
                 if c == b'\'' || c == b'"' {
-                    *quote = Some(c);
+                    q = Some(c);
+                } else if c == b'(' {
+                    p += 1;
+                } else if c == b')' {
+                    if p > 0 {
+                        p -= 1;
+                    } else {
+                        return i + 1 < b.len() && b[i + 1] == b')';
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scan braces, quotes, escapes, parameter/command/arithmetic expansions, comments,
+/// and here-doc starts on one line using an explicit nesting stack.
+/// Returns `false` if syntax is malformed or a here-doc delimiter cannot be determined.
+fn scan_code_line(line: &str, st: &mut ScanState) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut word_start = true;
+    if st.pending_escape {
+        st.pending_escape = false;
+        if b.is_empty() {
+            return true;
+        }
+        // Line continuation outside quotes swallows the newline; continue scanning normally.
+    }
+    while i < b.len() {
+        let c = b[i];
+        match st.stack.last().copied() {
+            Some(ScanCtx::SingleQuote) => {
+                if c == b'\'' {
+                    st.stack.pop();
+                }
+                i += 1;
+            }
+            Some(ScanCtx::DollarSingleQuote) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'\'' {
+                    st.stack.pop();
+                }
+                i += 1;
+            }
+            Some(ScanCtx::DoubleQuote) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'"' {
+                    st.stack.pop();
+                    i += 1;
+                } else if c == b'$' && i + 1 < b.len() {
+                    if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        i += 2;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst);
+                            word_start = true;
+                            i += 2;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else if c == b'`' {
+                    st.stack.push(ScanCtx::Backtick);
+                    word_start = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::Arith(paren)) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'\'' {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    i += 1;
+                } else if c == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
+                    st.stack.push(ScanCtx::Param);
+                    i += 2;
+                } else if c == b'$' && i + 1 < b.len() && b[i + 1] == b'(' {
+                    if i + 2 < b.len() && b[i + 2] == b'(' {
+                        st.stack.push(ScanCtx::Arith(0));
+                        i += 3;
+                    } else {
+                        st.stack.push(ScanCtx::CmdSubst);
+                        word_start = true;
+                        i += 2;
+                    }
+                } else if c == b'(' {
+                    if let Some(ScanCtx::Arith(p)) = st.stack.last_mut() {
+                        *p += 1;
+                    }
+                    i += 1;
+                } else if c == b')' {
+                    if paren > 0 {
+                        if let Some(ScanCtx::Arith(p)) = st.stack.last_mut() {
+                            *p -= 1;
+                        }
+                        i += 1;
+                    } else if i + 1 < b.len() && b[i + 1] == b')' {
+                        st.stack.pop();
+                        i += 2;
+                        word_start = true;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    // Inside `(( ... ))` / `$(( ... ))`, `#` is never a comment and `<<` is shift.
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::Backtick) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'`' {
+                    st.stack.pop();
                     word_start = false;
                     i += 1;
-                } else if c == b'#' && word_start {
+                } else if c == b'\'' {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::Param) => {
+                let in_dquote = st.stack.iter().rev().any(|c| *c == ScanCtx::DoubleQuote);
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'$' && i + 1 < b.len() {
+                    if b[i + 1] == b'\'' {
+                        st.stack.push(ScanCtx::DollarSingleQuote);
+                        i += 2;
+                    } else if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        i += 2;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst);
+                            word_start = true;
+                            i += 2;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else if c == b'\'' && !in_dquote {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    i += 1;
+                } else if c == b'`' {
+                    st.stack.push(ScanCtx::Backtick);
+                    i += 1;
+                } else if c == b'{' && !in_dquote {
+                    st.stack.push(ScanCtx::Param);
+                    i += 1;
+                } else if c == b'}' {
+                    st.stack.pop();
+                    i += 1;
+                    word_start = false;
+                } else {
+                    // Inside `${...}`, `#` is never a comment and `<<` is never a heredoc.
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::CmdSubst) | Some(ScanCtx::Brace) | None => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                        word_start = false;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'$' && i + 1 < b.len() {
+                    if b[i + 1] == b'\'' {
+                        st.stack.push(ScanCtx::DollarSingleQuote);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            word_start = false;
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst);
+                            word_start = true;
+                            i += 2;
+                        }
+                        continue;
+                    }
+                }
+                if c == b'\'' {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'`' {
+                    st.stack.push(ScanCtx::Backtick);
+                    word_start = true;
+                    i += 1;
+                } else if c == b'#' && word_start && !st.in_param_or_arith() {
                     break;
+                } else if c == b'('
+                    && i + 1 < b.len()
+                    && b[i + 1] == b'('
+                    && word_start
+                    && bare_arith_closes_on_line(&b[i..])
+                {
+                    st.stack.push(ScanCtx::Arith(0));
+                    word_start = false;
+                    i += 2;
+                } else if c == b')' && matches!(st.stack.last(), Some(ScanCtx::CmdSubst)) {
+                    st.stack.pop();
+                    word_start = false;
+                    i += 1;
                 } else if c == b'<' && i + 1 < b.len() && b[i + 1] == b'<' {
                     // Skip here-string `<<<`
                     if i + 2 < b.len() && b[i + 2] == b'<' {
@@ -2613,22 +2968,36 @@ fn scan_code_line(
                     let Some((delim, strip_tabs, used)) = parse_heredoc_delim(&b[i + 2..]) else {
                         return false;
                     };
-                    heredocs.push((delim, strip_tabs));
+                    st.heredocs.push((delim, strip_tabs));
                     i += 2 + used;
                     word_start = false;
                 } else if c == b'{' {
-                    *depth += 1;
-                    i += 1;
-                    word_start = true;
-                } else if c == b'}' {
-                    if *depth == 0 {
-                        return false;
+                    // In a zsh `case` pattern like `({)` or glob class like `[^{]`/`[^{\\]`,
+                    // `{` is a literal pattern character, not a compound brace block.
+                    let in_pattern =
+                        (i > 0 && b[i - 1] == b'(' && i + 1 < b.len() && b[i + 1] == b')')
+                            || (i > 0 && matches!(b[i - 1], b'[' | b'^'));
+                    if in_pattern {
+                        i += 1;
+                        word_start = false;
+                    } else {
+                        st.stack.push(ScanCtx::Brace);
+                        word_start = true;
+                        i += 1;
                     }
-                    *depth -= 1;
-                    i += 1;
+                } else if c == b'}' && word_start && matches!(st.stack.last(), Some(ScanCtx::Brace))
+                {
+                    st.stack.pop();
                     word_start = true;
+                    i += 1;
+                } else if c == b'}' && matches!(st.stack.last(), Some(ScanCtx::Brace)) {
+                    // Also handle compact `foo() { echo hi;}` without space before `}`.
+                    st.stack.pop();
+                    word_start = true;
+                    i += 1;
                 } else {
-                    word_start = matches!(c, b' ' | b'\t' | b';' | b'|' | b'&' | b'(' | b')');
+                    // `#` is only a comment at true command/word start (whitespace, `;`, `&`, `|`).
+                    word_start = matches!(c, b' ' | b'\t' | b';' | b'|' | b'&');
                     i += 1;
                 }
             }
@@ -2703,25 +3072,23 @@ fn check_snapshot_env(text: &str) -> SnapshotEnvCheck {
     let mut top_level_unsafe = false;
     let mut uncertain = false;
 
-    let mut depth: usize = 0;
+    let mut st = ScanState::default();
     let mut waiting_brace = false;
-    let mut quote: Option<u8> = None;
-    let mut heredocs: Vec<(String, bool)> = Vec::new();
 
     for line in text.lines() {
-        if let Some((delim, strip_tabs)) = heredocs.first() {
+        if let Some((delim, strip_tabs)) = st.heredocs.first() {
             let cmp = if *strip_tabs {
                 line.trim_start_matches('\t')
             } else {
                 line
             };
             if cmp == delim {
-                heredocs.remove(0);
+                st.heredocs.remove(0);
             }
             continue;
         }
-        if depth > 0 {
-            if !scan_code_line(line, &mut depth, &mut quote, &mut heredocs) {
+        if st.in_function() {
+            if !scan_code_line(line, &mut st) {
                 uncertain = true;
                 break;
             }
@@ -2734,7 +3101,7 @@ fn check_snapshot_env(text: &str) -> SnapshotEnvCheck {
         if waiting_brace {
             if trimmed.starts_with('{') {
                 waiting_brace = false;
-                if !scan_code_line(trimmed, &mut depth, &mut quote, &mut heredocs) {
+                if !scan_code_line(trimmed, &mut st) {
                     uncertain = true;
                     break;
                 }
@@ -2777,7 +3144,7 @@ fn check_snapshot_env(text: &str) -> SnapshotEnvCheck {
                 redefines_echo = true;
             }
             if let Some(pos) = brace_pos {
-                if !scan_code_line(&trimmed[pos..], &mut depth, &mut quote, &mut heredocs) {
+                if !scan_code_line(&trimmed[pos..], &mut st) {
                     uncertain = true;
                     break;
                 }
@@ -2798,7 +3165,7 @@ fn check_snapshot_env(text: &str) -> SnapshotEnvCheck {
         }
     }
 
-    if depth != 0 || waiting_brace || quote.is_some() || !heredocs.is_empty() {
+    if waiting_brace || !st.is_clean() {
         uncertain = true;
     }
 
@@ -7459,6 +7826,136 @@ mod tests {
 
     /// Claude Code writes a command of one word without quotes (#343). Only a word that
     /// a shell gives to `eval` as it is written counts.
+    #[test]
+    fn check_snapshot_env_handles_zsh_param_expansions_and_builtin_functions() {
+        let tricky = r#"
+tricky_hash () {
+  local a=${#name}
+  if (( ${#pipestatus:#0} > 0 )); then
+    local b=${$(cmd current)#v}
+    local c=${(P)#hook}
+    local d=${${(f)"$(cmd --format='"%(x)"')"}#refs/heads/}
+    local e=${x//#(#b)remote.(*).url */$match[1]}
+    local f=${(M)${"$(cmd)":7}##[^.]##.[^.]##}
+    local g=$((1 << 2))
+    local h=`echo '}'`
+    local i=$'it\'s } fine'
+    case "$a" in
+      foo|bar) echo "}" ;;
+    esac
+    if [[ $a == \} ]]; then
+      echo ok
+    fi
+  fi
+}
+"#;
+        let check = check_snapshot_env(tricky);
+        assert!(
+            !check.grep_unsafe && !check.find_unsafe,
+            "tricky expansions should be safe"
+        );
+
+        // Verify trailing top-level overrides after `tricky_hash` are still detected.
+        for tail in [
+            "printf () { builtin printf X; }",
+            "alias -- printf='echo X'",
+            "disable printf",
+        ] {
+            let c = check_snapshot_env(&format!("{tricky}\n{tail}\n"));
+            assert!(
+                c.grep_unsafe && c.find_unsafe,
+                "trailing override not detected: {tail}"
+            );
+        }
+        let c_ifs = check_snapshot_env(&format!("{tricky}\nIFS=:\n"));
+        assert!(c_ifs.find_unsafe, "trailing IFS not detected");
+
+        // Load all macOS built-in zsh functions in one `/bin/zsh -fc` call.
+        let out = std::process::Command::new("/bin/zsh")
+            .args([
+                "-fc",
+                r#"setopt null_glob
+dirs=(/usr/share/zsh/5*/functions)
+if (( ${#dirs} == 0 )); then
+  print -u2 "NO_ZSH_FUNCS"
+  exit 2
+fi
+for d in $dirs; do
+  fpath=($d $d/**/*(N/))
+  for f in $d/**/*(.N); do
+    n=${f:t}
+    autoload -Uz +X -- "$n" 2>/dev/null || continue
+    typeset -f -- "$n"
+    print -r -- "__RUSH_FUNC_END__:$n"
+  done
+done"#,
+            ])
+            .output()
+            .expect("run /bin/zsh");
+        if out.status.code() == Some(2) {
+            panic!("macOS /usr/share/zsh/5*/functions directory not found");
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut total = 0usize;
+        let mut failures = Vec::new();
+        let mut cur_body = String::new();
+        let mut all_concat = String::new();
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("__RUSH_FUNC_END__:") {
+                if !cur_body.trim().is_empty() {
+                    total += 1;
+                    all_concat.push_str(&cur_body);
+                    all_concat.push('\n');
+                    let c = check_snapshot_env(&cur_body);
+                    let tail_fn = check_snapshot_env(&format!(
+                        "{cur_body}\nprintf () {{ builtin printf X; }}\n"
+                    ));
+                    let tail_alias =
+                        check_snapshot_env(&format!("{cur_body}\nalias -- printf='echo X'\n"));
+                    let tail_dis = check_snapshot_env(&format!("{cur_body}\ndisable printf\n"));
+                    let tail_ifs = check_snapshot_env(&format!("{cur_body}\nIFS=:\n"));
+                    if c.grep_unsafe
+                        || c.find_unsafe
+                        || !tail_fn.grep_unsafe
+                        || !tail_alias.grep_unsafe
+                        || !tail_dis.grep_unsafe
+                        || !tail_ifs.find_unsafe
+                    {
+                        failures.push((
+                            name.to_string(),
+                            c.grep_unsafe,
+                            c.find_unsafe,
+                            tail_fn.grep_unsafe,
+                            tail_alias.grep_unsafe,
+                            tail_dis.grep_unsafe,
+                            tail_ifs.find_unsafe,
+                        ));
+                    }
+                }
+                cur_body.clear();
+            } else {
+                cur_body.push_str(line);
+                cur_body.push('\n');
+            }
+        }
+        assert!(
+            total > 1000,
+            "expected >1000 built-in zsh functions, got {total}"
+        );
+        assert!(
+            failures.is_empty(),
+            "{}/{} built-in zsh functions failed check_snapshot_env: {:?}",
+            failures.len(),
+            total,
+            &failures[..failures.len().min(25)]
+        );
+        let all_check = check_snapshot_env(&all_concat);
+        assert!(
+            !all_check.grep_unsafe && !all_check.find_unsafe,
+            "concatenated {total} built-in zsh functions failed check_snapshot_env"
+        );
+    }
+
     #[test]
     fn eval_takes_a_word_without_quotes() {
         for word in [
