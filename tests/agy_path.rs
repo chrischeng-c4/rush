@@ -1452,6 +1452,144 @@ fn empty_path_entry_is_removed_when_cwd_is_shims_and_preserved_elsewhere() {
 }
 
 #[test]
+fn empty_path_after_stripping_uses_safe_default_and_does_not_find_shim() {
+    let d = TempDir::new("empty-path-safe-default");
+    let (_root, shims, alias, real) = d.setup_shims();
+    symlink(real.join("rush"), shims.join("zsh")).unwrap();
+    d.write_settings("{}");
+
+    // Recorder uses /bin/sh to look up `zsh` without executing it.
+    let recorder = d.path.join("bin/agy");
+    fs::create_dir_all(recorder.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\nfound=$(/bin/sh -c 'command -v zsh' 2>/dev/null || true)\nprintf 'agy|PATH=%s|SHELL=%s|ZSH=%s\\n' \"$PATH\" \"${{SHELL:-}}\" \"$found\" >> '{}'\n",
+        d.path.join("calls").display()
+    );
+    fs::write(&recorder, script).unwrap();
+    let mut perm = fs::metadata(&recorder).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(&recorder, perm).unwrap();
+    // Link `agy` inside shims so PATH=:/./$RUSH_SHIM_DIR can launch it.
+    symlink(&recorder, shims.join("agy")).unwrap();
+
+    let bin = d.path.join("bin");
+    let local_bin = d.path.join(".local/bin");
+    let shims_str = shims.to_str().unwrap();
+    let alias_str = alias.to_str().unwrap();
+    let base_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let vars = [
+        &NEW_TAB[..],
+        &[("PATH", base_path.as_str()), ("RUSH_SHIM_DIR", shims_str)],
+    ]
+    .concat();
+
+    let calls = run_interactive(
+        &d,
+        &vars,
+        &[
+            &format!("cd {}", shell_quote(shims_str)),
+            "PATH=: agy",
+            "PATH=. agy",
+            &format!("PATH={} agy", shell_quote(shims_str)),
+            &format!("cd {}", shell_quote(alias_str)),
+            "PATH=: agy",
+            "PATH=. agy",
+            &format!("PATH={} agy", shell_quote(shims_str)),
+        ],
+    );
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 6, "calls={calls:?}");
+    let shim_zsh = format!("{}/zsh", shims.display());
+    let alias_zsh = format!("{}/zsh", alias.display());
+    for (idx, line) in lines.iter().enumerate() {
+        let path_val = parse_path_from_line(line);
+        assert_eq!(
+            path_val, "/usr/bin:/bin:/usr/sbin:/sbin",
+            "case {idx}: empty PATH after stripping must use safe default ({line})"
+        );
+        let found_zsh = line.split("|ZSH=").nth(1).unwrap_or("");
+        assert_ne!(
+            found_zsh, shim_zsh,
+            "case {idx}: subprocess must not find shim zsh ({line})"
+        );
+        assert_ne!(
+            found_zsh, alias_zsh,
+            "case {idx}: subprocess must not find alias shim zsh ({line})"
+        );
+        assert_ne!(
+            found_zsh, "./zsh",
+            "case {idx}: subprocess must not find relative shim zsh ({line})"
+        );
+        assert_eq!(
+            found_zsh, "/bin/zsh",
+            "case {idx}: subprocess should resolve system /bin/zsh ({line})"
+        );
+    }
+}
+
+#[test]
+fn bare_shell_name_is_preserved_when_cwd_is_shims() {
+    let d = TempDir::new("bare-shell-name");
+    let (_root, shims, alias, _real) = d.setup_shims();
+    d.add_env_recorder("bin", "agy");
+    d.write_settings("{}");
+
+    let bin = d.path.join("bin");
+    let local_bin = d.path.join(".local/bin");
+    let shims_str = shims.to_str().unwrap();
+    let alias_str = alias.to_str().unwrap();
+    let base_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let vars = [
+        &NEW_TAB[..],
+        &[
+            ("PATH", base_path.as_str()),
+            ("RUSH_SHIM_DIR", shims_str),
+            ("RUSH_LOGIN_SHELL", "/bin/bash"),
+        ],
+    ]
+    .concat();
+
+    let calls = run_interactive(
+        &d,
+        &vars,
+        &[
+            &format!("cd {}", shell_quote(shims_str)),
+            "SHELL=fish agy",
+            "SHELL=./zsh agy",
+            &format!("cd {}", shell_quote(alias_str)),
+            "SHELL=fish agy",
+        ],
+    );
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 3, "calls={calls:?}");
+    assert_eq!(
+        parse_shell_from_line(lines[0]),
+        "fish",
+        "bare SHELL=fish in shims must stay fish"
+    );
+    assert_eq!(
+        parse_shell_from_line(lines[1]),
+        "/bin/bash",
+        "relative SHELL=./zsh in shims must be replaced"
+    );
+    assert_eq!(
+        parse_shell_from_line(lines[2]),
+        "fish",
+        "bare SHELL=fish in shims alias must stay fish"
+    );
+}
+
+#[test]
 fn non_interactive_legacy_and_other_commands_do_not_open_settings() {
     let d = TempDir::new("no-open-atime");
     let (_root, shims, _alias, _real) = d.setup_shims();

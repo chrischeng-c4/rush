@@ -2024,6 +2024,20 @@ mod tests {
 
     #[test]
     fn strip_shims_treats_empty_entry_as_cwd_and_preserves_other_empty_entries() {
+        const SUBPROC_ENV: &str = "RUSH_TEST_AGY_SHELL_CWD_SUBPROC";
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = Command::new(exe)
+                .arg("--exact")
+                .arg("shell::agy_shell::tests::strip_shims_treats_empty_entry_as_cwd_and_preserves_other_empty_entries")
+                .arg("--nocapture")
+                .env(SUBPROC_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "cwd subprocess test failed: {status}");
+            return;
+        }
+
         let root = temp_dir("empty-entry");
         let shims = root.join("shims");
         let alias = root.join("alias");
@@ -2034,7 +2048,6 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         symlink(&shims, &alias).unwrap();
 
-        let saved_cwd = std::env::current_dir().unwrap();
         let shims_canon = fs::canonicalize(&shims).unwrap();
 
         // Check while cwd is shims (and symlink to shims).
@@ -2058,11 +2071,13 @@ mod tests {
                 OsString::from(format!("{}:/usr/bin", bin.display())),
                 "trailing empty entry in {cwd:?}"
             );
-            assert_eq!(
-                strip_shims_from_path(OsStr::new(""), &shims_canon),
-                OsString::from(""),
-                "sole empty entry in {cwd:?}"
-            );
+            for sole in [OsStr::new(""), OsStr::new("."), shims.as_os_str()] {
+                assert_eq!(
+                    strip_shims_from_path(sole, &shims_canon),
+                    OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"),
+                    "all entries removed ({sole:?}) in {cwd:?} must fall back to safe default PATH"
+                );
+            }
         }
 
         // Check while cwd is NOT shims: empty entries and their positions stay.
@@ -2082,7 +2097,58 @@ mod tests {
             strip_shims_from_path(&leading_only, &shims_canon),
             leading_only
         );
-        let _ = std::env::set_current_dir(&saved_cwd);
+        assert_eq!(
+            strip_shims_from_path(OsStr::new(""), &shims_canon),
+            OsString::from(""),
+            "intentionally kept empty entry outside shims must stay empty"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_shell_if_shim_preserves_bare_name_in_shims_dir() {
+        const SUBPROC_ENV: &str = "RUSH_TEST_AGY_SHELL_BARE_SUBPROC";
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = Command::new(exe)
+                .arg("--exact")
+                .arg("shell::agy_shell::tests::real_shell_if_shim_preserves_bare_name_in_shims_dir")
+                .arg("--nocapture")
+                .env(SUBPROC_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "bare shell subprocess test failed: {status}");
+            return;
+        }
+
+        let root = temp_dir("bare-shell");
+        let shims = root.join("shims");
+        let alias = root.join("alias");
+        fs::create_dir_all(&shims).unwrap();
+        symlink(&shims, &alias).unwrap();
+        let shims_canon = fs::canonicalize(&shims).unwrap();
+
+        for cwd in [&shims, &alias] {
+            std::env::set_current_dir(cwd).unwrap();
+            assert_eq!(
+                real_shell_if_shim(
+                    Some(OsStr::new("fish")),
+                    &shims_canon,
+                    Some(OsStr::new("/bin/bash")),
+                ),
+                None,
+                "bare SHELL=fish in {cwd:?} must be preserved"
+            );
+            assert_eq!(
+                real_shell_if_shim(
+                    Some(OsStr::new("./zsh")),
+                    &shims_canon,
+                    Some(OsStr::new("/bin/bash")),
+                ),
+                Some(OsString::from("/bin/bash")),
+                "relative SHELL=./zsh in {cwd:?} must be replaced"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
