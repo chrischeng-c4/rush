@@ -251,7 +251,7 @@ racy 項目每次都要讀內容，直到 index 有較新的時間。所以原�
 - 剛讀過內容的檔案，mtime 或 ctime 不早於「開始檢查的那一秒」，而且 mtime 早於新 index 的那一秒。它可能在讀取後同一秒內又被改寫，而新的 index 會讓官方 git 以為它沒變。下一次 `status` 會再寫。看到時已修改、但 index 記錄的 ctime 不早於「開始檢查的那一秒」的 racy 項目也一樣：它可能在同一秒內改回原來的大小。拿鎖之前就能確定不寫時，不拿鎖。官方 git 沒有檢查 ctime 這部分，所以改寫後還原 mtime 的檔案，rush 比它保守。
 - 檔案系統的時間和系統時鐘不同秒。
 
-**需要寫時整個交給官方 git：** 有 `post-index-change` hook 或設定了 `core.hooksPath`、設定了 `core.sharedRepository`、index 是 symlink，或 index 有 untracked cache（`UNTR`）。`UNTR` 記錄資料夾的時間，也受「同一秒」影響；只給 index 較新的時間，官方 git 會漏掉未追蹤檔案的改名。`.git` 不能寫入時（例如 sandbox），官方 git 也寫不了，所以不交給它，只照常輸出。
+**需要寫時整個交給官方 git：** 有 `post-index-change` hook、設定了 `core.hooksPath` 或任何 `hook.*`（[#331](https://github.com/chrischeng-c4/rush/issues/331)）、設定了 `core.sharedRepository`、index 是 symlink，或 index 有 untracked cache（`UNTR`）。`UNTR` 記錄資料夾的時間，也受「同一秒」影響；只給 index 較新的時間，官方 git 會漏掉未追蹤檔案的改名。`.git` 不能寫入時（例如 sandbox），官方 git 也寫不了，所以不交給它，只照常輸出。
 
 官方 git 只比到秒。只有 rush 看得到的差異（奈秒，或 ctime 不早於 index）官方不會寫，所以這時不交給它，只照常輸出；否則每次都會執行兩遍。
 
@@ -261,7 +261,7 @@ racy 項目每次都要讀內容，直到 index 有較新的時間。所以原�
 
 **和官方 git 的其他差異：**
 
-- 原生 `diff` 和子模組自己的 index 不寫。
+- 原生 `diff` 和子模組自己的 index 不寫；但比對工作目錄的 `diff`（`git diff`、`git diff <rev>`）在設定了任何 `hook.*` 或有可執行的 `post-index-change` hook 檔案時交給官方 git（原因 `hook`），設定了 `core.hooksPath` 時也交給官方 git（原因 `config-hooks-path`），即使 `GIT_OPTIONAL_LOCKS=0` 也一樣，因為官方 git 2.54.0 的這類 `diff` 會 refresh stat-dirty 的 index 並觸發 `post-index-change` 一次。純讀取、`diff --cached`（`--staged`）與兩個 rev 的 tree diff 不受影響。
 - `index.skipHash`、`core.splitIndex`、`core.untrackedCache`、`feature.manyFiles` 剛設定、index 還沒轉換時，官方 git 會在寫入時轉換，rush 維持原來的格式。
 
 和官方相同的限制：`status` 執行時，已修改的 racy 檔案剛好被移走、之後又移回來，官方 git 會看不到那個修改；rush 看得到。

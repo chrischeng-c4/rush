@@ -339,7 +339,14 @@ fn resolve_identity(
 // ===========================================================================
 
 pub fn cmd_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
-    if has_write_config_hazards(repo) {
+    if has_write_config_hazards(repo)
+        || gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["post-index-change"]),
+            "hook",
+        )
+    {
         return None;
     }
     if args.is_empty() {
@@ -620,6 +627,7 @@ fn reflog_subject(message: &str) -> String {
 pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if has_write_config_hazards(repo)
         || gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(repo.config.has_hook_config, "hook")
         || gate(repo.config.commit_gpgsign, "config-commit")
         || gate(repo.config.has_commit_template, "config-commit")
         || gate(has_message_config(&repo.config), "config-commit")
@@ -679,13 +687,20 @@ pub fn cmd_commit(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitE
     // Hook safety check: `--no-verify` skips `pre-commit` and `commit-msg`,
     // but `prepare-commit-msg` and `post-commit` STILL run!
     let hooks_to_check: &[&str] = if no_verify {
-        &["prepare-commit-msg", "post-commit"]
+        &[
+            "prepare-commit-msg",
+            "post-commit",
+            "post-index-change",
+            "reference-transaction",
+        ]
     } else {
         &[
             "pre-commit",
             "prepare-commit-msg",
             "commit-msg",
             "post-commit",
+            "post-index-change",
+            "reference-transaction",
         ]
     };
     if gate(
@@ -1516,7 +1531,11 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
             "config-worktree",
         )
         || gate(
-            has_executable_hook(&repo.common_dir, &["post-checkout"]),
+            repo.config.has_hook_config
+                || has_executable_hook(
+                    &repo.common_dir,
+                    &["post-checkout", "post-index-change", "reference-transaction"],
+                ),
             "hook",
         )
     {
@@ -1916,6 +1935,15 @@ fn cmd_worktree_add(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<Gi
 }
 
 fn cmd_worktree_remove(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
+    if gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["post-index-change"]),
+            "hook",
+        )
+    {
+        return None;
+    }
     if args.len() != 1 || args[0].starts_with('-') {
         // `--force` / `-f` or unknown flags -> blocked by guard / fallback.
         return None;
@@ -2112,6 +2140,11 @@ fn open_local_remote_store(
 
 pub fn cmd_fetch(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExecResult> {
     if gate(repo.config.has_hooks_path, "config-hooks-path")
+        || gate(
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["reference-transaction"]),
+            "hook",
+        )
         || gate(repo.config.has_core_abbrev, "config-abbrev")
     {
         return None;
@@ -2420,7 +2453,8 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     if gate(repo.config.has_hooks_path, "config-hooks-path")
         || gate(repo.config.has_core_abbrev, "config-abbrev")
         || gate(
-            has_executable_hook(&repo.common_dir, &["pre-push", "reference-transaction"]),
+            repo.config.has_hook_config
+                || has_executable_hook(&repo.common_dir, &["pre-push", "reference-transaction"]),
             "hook",
         )
         || gate(
@@ -2520,18 +2554,22 @@ pub fn cmd_push(repo: &GitRepo, args: &[String], env: &EnvView) -> Option<GitExe
     let (remote_git_dir, remote_cfg, remote_store) = open_local_remote_store(&remote_path, env)?;
 
     // Only push in-process to bare local remotes with no server-side hooks.
-    if !remote_cfg.bare
-        || remote_cfg.has_hooks_path
-        || has_executable_hook(
-            &remote_git_dir,
-            &[
-                "pre-receive",
-                "update",
-                "post-receive",
-                "post-update",
-                "proc-receive",
-                "reference-transaction",
-            ],
+    if gate(!remote_cfg.bare, "state")
+        || gate(remote_cfg.has_hooks_path, "config-hooks-path")
+        || gate(
+            remote_cfg.has_hook_config
+                || has_executable_hook(
+                    &remote_git_dir,
+                    &[
+                        "pre-receive",
+                        "update",
+                        "post-receive",
+                        "post-update",
+                        "proc-receive",
+                        "reference-transaction",
+                    ],
+                ),
+            "hook",
         )
     {
         return None;
@@ -2805,5 +2843,157 @@ mod tests {
         assert!(resolve_local_remote_path("git@github.com:a/b.git", None).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn paused_fetch_and_worktree_remove_leave_hooks_to_git() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        struct OwnedTempDir(PathBuf);
+        impl OwnedTempDir {
+            fn new(prefix: &str) -> Self {
+                let mut tmpl = format!("/tmp/{prefix}-XXXXXX\0").into_bytes();
+                let ptr = unsafe { libc::mkdtemp(tmpl.as_mut_ptr().cast()) };
+                assert!(!ptr.is_null(), "mkdtemp failed for {prefix}");
+                tmpl.pop();
+                OwnedTempDir(PathBuf::from(OsString::from_vec(tmpl)))
+            }
+        }
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = OwnedTempDir::new("rush-paused-hooks");
+        let home = tmp.0.join("h");
+        let xdg = tmp.0.join("x");
+        let trash = tmp.0.join("t");
+        let daemon = tmp.0.join("d");
+        let tmpdir = tmp.0.join("tmp");
+        let repo_dir = tmp.0.join("repo");
+        let wt_dir = tmp.0.join("wt");
+        let no_hooks = tmp.0.join("no-hooks");
+        for d in [&home, &xdg, &trash, &daemon, &tmpdir, &repo_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let git_ok = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .args(args)
+                .current_dir(cwd)
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("TMPDIR", &tmpdir)
+                .env("RUSH_TRASH_DIR", &trash)
+                .env("RUSH_DAEMON_DIR", &daemon)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t.invalid")
+                .env("GIT_AUTHOR_DATE", "1734150000 +0800")
+                .env("GIT_COMMITTER_DATE", "1734150000 +0800")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_ok(&repo_dir, &["init", "-q", "--template=", "-b", "main"]);
+        git_ok(&repo_dir, &["config", "maintenance.auto", "false"]);
+        std::fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
+        git_ok(&repo_dir, &["add", "a.txt"]);
+        git_ok(&repo_dir, &["commit", "-q", "-m", "c1"]);
+        git_ok(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wtb",
+                wt_dir.to_str().unwrap(),
+            ],
+        );
+        let env_pairs = vec![
+            ("HOME".to_string(), home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                xdg.to_string_lossy().into_owned(),
+            ),
+            ("TMPDIR".to_string(), tmpdir.to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+        ];
+        let env = EnvView {
+            exported: &[],
+            temp: &env_pairs,
+        };
+        let args_fetch = vec!["origin".to_string()];
+        let args_wt_rm = vec!["remove".to_string(), wt_dir.to_string_lossy().into_owned()];
+
+        // 1. `hook.*` config -> both fetch and worktree remove return None with reason "hook"
+        git_ok(
+            &repo_dir,
+            &["config", "hook.chk.event", "reference-transaction"],
+        );
+        git_ok(&repo_dir, &["config", "hook.chk.command", "false"]);
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_fetch(&repo, &args_fetch, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        stage("none");
+        assert!(cmd_worktree(&repo, &args_wt_rm, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        assert!(wt_dir.exists());
+
+        // 2. Unset hook.*, test `core.hooksPath` -> reason "config-hooks-path"
+        git_ok(&repo_dir, &["config", "--unset-all", "hook.chk.event"]);
+        git_ok(&repo_dir, &["config", "--unset-all", "hook.chk.command"]);
+        git_ok(
+            &repo_dir,
+            &["config", "core.hooksPath", no_hooks.to_str().unwrap()],
+        );
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_fetch(&repo, &args_fetch, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "config-hooks-path");
+        stage("none");
+        assert!(cmd_worktree(&repo, &args_wt_rm, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "config-hooks-path");
+        assert!(wt_dir.exists());
+
+        // 3. Unset hooksPath, test executable file hooks
+        git_ok(&repo_dir, &["config", "--unset-all", "core.hooksPath"]);
+        let hooks = repo_dir.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let rt = hooks.join("reference-transaction");
+        std::fs::write(&rt, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_fetch(&repo, &args_fetch, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        let _ = std::fs::remove_file(&rt);
+
+        let pic = hooks.join("post-index-change");
+        std::fs::write(&pic, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&pic, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = GitRepo::discover(&repo_dir, &env).unwrap().unwrap();
+        stage("none");
+        assert!(cmd_worktree(&repo, &args_wt_rm, &env).is_none());
+        assert_eq!(crate::git::fallback::reason(), "hook");
+        assert!(wt_dir.exists());
     }
 }

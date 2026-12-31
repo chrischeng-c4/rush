@@ -273,7 +273,7 @@ When native git gives a command to the official git, the client sends one more d
 | `state` | The content or state of the repository, or an argument that can be checked only against it, such as a start point or a remote |
 | `terminal` | The output is a terminal |
 | `no-repository`, `repository` | Not in a repository; a repository layout that rush does not read |
-| `bare`, `hook`, `attributes` | A command that a bare repository does not have in rush, or `core.bare` in the settings of a `.git`; a hook that git must run; a `.gitattributes` rule that can change the result |
+| `bare`, `hook`, `attributes` | A command that a bare repository does not have in rush, or `core.bare` in the settings of a `.git`; a hook (file or `hook.*` setting) that git must run; a `.gitattributes` rule that can change the result |
 | `mailmap` | `log` or `show` would print a name that `.mailmap` can change, or git cannot read `.mailmap` ([014](issues/014-git-read-commands.md)) |
 | `git-env`, `external-env` | An environment variable of git that rush does not know; a relative `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `XDG_CONFIG_HOME` or `HOME`; a command after `unset` of one of these, of `GIT_CONFIG_NOSYSTEM` or of `PWD`; `RUSH_EXTERNAL=1` |
 | `bytes` | The working directory or an exported variable has a byte that is not UTF-8 ([029](issues/029-non-utf8-bytes.md)) |
