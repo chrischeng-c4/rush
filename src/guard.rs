@@ -2820,10 +2820,16 @@ impl<'a> Guard<'a> {
 
     fn remove(&self, program: &str, args: Words) -> Verdict {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        self.remove_with_home(program, args, home.as_deref())
+        self.remove_with_rules(program, args, home.as_deref(), DEFAULT_PROTECTED_RULES)
     }
 
-    fn remove_with_home(&self, program: &str, args: Words, home: Option<&Path>) -> Verdict {
+    fn remove_with_rules(
+        &self,
+        program: &str,
+        args: Words,
+        home: Option<&Path>,
+        rules: ProtectedRules<'_>,
+    ) -> Verdict {
         // BSD `rm', `rmdir' and `unlink' stop reading options at the first operand:
         // a later word that starts with `-' is a path.
         let mut operands: Vec<&Option<String>> = Vec::new();
@@ -2883,6 +2889,7 @@ impl<'a> Guard<'a> {
             }
         };
         let root = workspace_root(&cwd);
+        let mut protected: Option<ProtectedSet<'_>> = None;
 
         for op in &operands {
             let op = op.as_deref().unwrap_or("");
@@ -2914,9 +2921,19 @@ impl<'a> Guard<'a> {
                     return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
                 }
             };
-            if let Some(reason) =
-                is_catastrophic_target(program, op, &target, root.as_deref(), home)
-            {
+            if let Some(reason) = protected_reference_reason(program, op) {
+                return Verdict::Deny(reason);
+            }
+            let set = match protected {
+                Some(ref s) => s,
+                None => match ProtectedSet::new(root.as_deref(), home, rules) {
+                    Ok(s) => protected.insert(s),
+                    Err(reason) => {
+                        return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
+                    }
+                },
+            };
+            if let Some(reason) = set.check(program, op, &target) {
                 return Verdict::Deny(reason);
             }
         }
@@ -3358,6 +3375,61 @@ fn workspace_root(cwd: &Path) -> Option<PathBuf> {
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileId {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+fn file_id_follow(path: &Path) -> Option<FileId> {
+    std::fs::metadata(path).ok().as_ref().map(FileId::from_meta)
+}
+
+fn file_id_nofollow(path: &Path) -> Option<FileId> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .as_ref()
+        .map(FileId::from_meta)
+}
+
+fn push_unique_id(out: &mut Vec<FileId>, id: FileId) {
+    if !out.contains(&id) {
+        out.push(id);
+    }
+}
+
+fn collect_path_ids(out: &mut Vec<FileId>, path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let is_symlink = meta.file_type().is_symlink();
+        push_unique_id(out, FileId::from_meta(&meta));
+        if is_symlink {
+            if let Some(id) = file_id_follow(path) {
+                push_unique_id(out, id);
+            }
+        }
+    }
+}
+
+struct ResolvedPath {
+    path: PathBuf,
+    /// `(st_dev, st_ino)` for every existing component below `/`, including the final
+    /// component when it exists. For an unfollowed trailing symlink this is the link's
+    /// own identity.
+    ids: Vec<FileId>,
+    /// Identity of the resolved target itself when it exists.
+    target_id: Option<FileId>,
+}
+
 #[derive(Debug)]
 enum PathStep {
     Parent,
@@ -3383,7 +3455,9 @@ fn push_steps(queue: &mut std::collections::VecDeque<PathStep>, path: &Path, fro
 /// Resolve `path` left-to-right like the kernel: expand symbolic links before applying
 /// `..`, and apply lexical normalization only to a nonexistent tail. Unreadable
 /// directories, symlink loops, or other I/O errors return `Err` so callers fail closed.
-fn resolve_path(path: &Path, follow_last: bool) -> Result<PathBuf, String> {
+/// Also collects `(st_dev, st_ino)` for every existing component encountered without
+/// extra `stat` calls.
+fn resolve_path(path: &Path, follow_last: bool) -> Result<ResolvedPath, String> {
     let start: std::borrow::Cow<Path> = if path.is_absolute() {
         std::borrow::Cow::Borrowed(path)
     } else {
@@ -3392,6 +3466,7 @@ fn resolve_path(path: &Path, follow_last: bool) -> Result<PathBuf, String> {
         std::borrow::Cow::Owned(cwd.join(path))
     };
     let mut cur = PathBuf::from("/");
+    let mut ids: Vec<FileId> = Vec::new();
     let mut queue = std::collections::VecDeque::new();
     push_steps(&mut queue, &start, false);
     let mut missing: usize = 0;
@@ -3410,6 +3485,7 @@ fn resolve_path(path: &Path, follow_last: bool) -> Result<PathBuf, String> {
                     })?;
                     if cur != Path::new("/") {
                         cur.pop();
+                        ids.pop();
                     }
                 }
             }
@@ -3441,10 +3517,12 @@ fn resolve_path(path: &Path, follow_last: bool) -> Result<PathBuf, String> {
                             }
                             if target.is_absolute() {
                                 cur = PathBuf::from("/");
+                                ids.clear();
                                 missing = 0;
                             }
                             push_steps(&mut queue, &target, true);
                         } else {
+                            ids.push(FileId::from_meta(&meta));
                             cur = next;
                         }
                     }
@@ -3455,6 +3533,7 @@ fn resolve_path(path: &Path, follow_last: bool) -> Result<PathBuf, String> {
                                 crate::raw::os_string(&next)
                             ));
                         }
+                        ids.push(FileId::from_meta(&meta));
                         cur = next;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3471,12 +3550,23 @@ fn resolve_path(path: &Path, follow_last: bool) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(cur)
+    let target_id = if missing > 0 {
+        None
+    } else if cur == Path::new("/") {
+        file_id_nofollow(Path::new("/"))
+    } else {
+        ids.last().copied()
+    };
+    Ok(ResolvedPath {
+        path: cur,
+        ids,
+        target_id,
+    })
 }
 
 /// The path that a delete command acts on. The last component is not followed when it
 /// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
-fn resolve_target(cwd: &Path, operand: &str) -> Result<PathBuf, String> {
+fn resolve_target(cwd: &Path, operand: &str) -> Result<ResolvedPath, String> {
     let operand_os = crate::raw::os(operand);
     let path = Path::new(&*operand_os);
     let candidate = if path.is_absolute() {
@@ -4425,83 +4515,14 @@ fn judge(prog: &Program, unrun: bool) -> Verdict {
     v.join(g.waiting())
 }
 
-/// Targets that must ALWAYS be blocked.
-fn is_catastrophic_target(
-    program: &str,
-    raw_op: &str,
-    target: &Path,
-    git_root: Option<&Path>,
-    home: Option<&Path>,
-) -> Option<String> {
-    let trimmed = raw_op.trim_end_matches('/');
-    if raw_op.is_empty()
-        || raw_op == "/"
-        || trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.ends_with("/.")
-        || trimmed.ends_with("/..")
-    {
-        return Some(format!(
-            "`{program}' target `{raw_op}' is a protected directory reference"
-        ));
-    }
-    if target == Path::new("/") {
-        return Some(format!(
-            "`{program}' target `{raw_op}' is the root directory"
-        ));
-    }
-    if let Some(root) = git_root {
-        if target == root {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is the Git root `{}'",
-                crate::raw::os_string(root)
-            ));
-        }
-    }
-    if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
-        let home_canon = match resolve_path(home_p, true) {
-            Ok(p) => p,
-            Err(e) => {
-                return Some(format!(
-                    "`{program}' target `{raw_op}': cannot verify home directory ({e})"
-                ));
-            }
-        };
-        if target == home_canon {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is the home directory"
-            ));
-        }
-        let trash_p = home_p.join(".Trash");
-        let trash_canon = match resolve_path(&trash_p, true) {
-            Ok(p) => p,
-            Err(e) => {
-                return Some(format!(
-                    "`{program}' target `{raw_op}': cannot verify Trash directory ({e})"
-                ));
-            }
-        };
-        let trash_link = match resolve_path(&trash_p, false) {
-            Ok(p) => p,
-            Err(e) => {
-                return Some(format!(
-                    "`{program}' target `{raw_op}': cannot verify Trash directory ({e})"
-                ));
-            }
-        };
-        if target == trash_canon
-            || target.starts_with(&trash_canon)
-            || target == trash_link
-            || target.starts_with(&trash_link)
-        {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is inside Trash `{}'",
-                crate::raw::os_string(&trash_canon)
-            ));
-        }
-    }
-    const PROTECTED_PREFIXES: &[&str] = &[
+#[derive(Clone, Copy)]
+struct ProtectedRules<'a> {
+    prefixes: &'a [&'a str],
+    exact: &'a [&'a str],
+}
+
+const DEFAULT_PROTECTED_RULES: ProtectedRules<'static> = ProtectedRules {
+    prefixes: &[
         "/System",
         "/bin",
         "/sbin",
@@ -4511,16 +4532,8 @@ fn is_catastrophic_target(
         "/etc",
         "/private/etc",
         "/dev",
-    ];
-    for prefix in PROTECTED_PREFIXES {
-        let p = Path::new(prefix);
-        if target == p || target.starts_with(p) {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is in protected system path `{prefix}'"
-            ));
-        }
-    }
-    const PROTECTED_EXACT: &[&str] = &[
+    ],
+    exact: &[
         "/Applications",
         "/Library",
         "/Users",
@@ -4535,13 +4548,156 @@ fn is_catastrophic_target(
         "/tmp",
         "/usr",
         "/var",
-    ];
-    for exact in PROTECTED_EXACT {
-        if target == Path::new(exact) {
+    ],
+};
+
+/// Resolved protected locations and their file identities, computed once per delete command.
+struct ProtectedSet<'a> {
+    rules: ProtectedRules<'a>,
+    root_ids: Vec<FileId>,
+    git_root: Option<(PathBuf, Option<FileId>)>,
+    home: Option<(PathBuf, Option<FileId>)>,
+    trash: Option<(PathBuf, PathBuf, Vec<FileId>)>,
+    prefix_ids: Vec<FileId>,
+    exact_ids: Vec<FileId>,
+}
+
+impl<'a> ProtectedSet<'a> {
+    fn new(
+        git_root: Option<&Path>,
+        home: Option<&Path>,
+        rules: ProtectedRules<'a>,
+    ) -> Result<Self, String> {
+        let mut root_ids = Vec::new();
+        collect_path_ids(&mut root_ids, Path::new("/"));
+
+        let git_root = git_root.map(|root| (root.to_path_buf(), file_id_follow(root)));
+
+        let (home_entry, trash_entry) =
+            if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
+                let home_canon = resolve_path(home_p, true)
+                    .map_err(|e| format!("cannot verify home directory ({e})"))?;
+                let trash_p = home_p.join(".Trash");
+                let trash_canon = resolve_path(&trash_p, true)
+                    .map_err(|e| format!("cannot verify Trash directory ({e})"))?;
+                let trash_link = resolve_path(&trash_p, false)
+                    .map_err(|e| format!("cannot verify Trash directory ({e})"))?;
+                let mut trash_ids = Vec::new();
+                if let Some(id) = trash_canon.target_id {
+                    push_unique_id(&mut trash_ids, id);
+                }
+                if let Some(id) = trash_link.target_id {
+                    push_unique_id(&mut trash_ids, id);
+                }
+                (
+                    Some((home_canon.path, home_canon.target_id)),
+                    Some((trash_canon.path, trash_link.path, trash_ids)),
+                )
+            } else {
+                (None, None)
+            };
+
+        let mut prefix_ids = Vec::new();
+        for prefix in rules.prefixes {
+            collect_path_ids(&mut prefix_ids, Path::new(prefix));
+        }
+        let mut exact_ids = Vec::new();
+        for exact in rules.exact {
+            collect_path_ids(&mut exact_ids, Path::new(exact));
+        }
+
+        Ok(Self {
+            rules,
+            root_ids,
+            git_root,
+            home: home_entry,
+            trash: trash_entry,
+            prefix_ids,
+            exact_ids,
+        })
+    }
+
+    fn check(&self, program: &str, raw_op: &str, resolved: &ResolvedPath) -> Option<String> {
+        let target = &resolved.path;
+        let target_id = resolved.target_id;
+        if target == Path::new("/") || target_id.is_some_and(|id| self.root_ids.contains(&id)) {
             return Some(format!(
-                "`{program}' target `{raw_op}' is protected system directory `{exact}'"
+                "`{program}' target `{raw_op}' is the root directory"
             ));
         }
+        if let Some((ref root, ref root_id)) = self.git_root {
+            if target == root || target_id.is_some_and(|id| root_id.is_some_and(|rid| id == rid)) {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is the Git root `{}'",
+                    crate::raw::os_string(root)
+                ));
+            }
+        }
+        if let Some((ref home_canon, ref home_id)) = self.home {
+            if target == home_canon
+                || target_id.is_some_and(|id| home_id.is_some_and(|hid| id == hid))
+            {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is the home directory"
+                ));
+            }
+        }
+        if let Some((ref trash_canon, ref trash_link, ref trash_ids)) = self.trash {
+            if target == trash_canon
+                || target.starts_with(trash_canon)
+                || target == trash_link
+                || target.starts_with(trash_link)
+                || resolved.ids.iter().any(|id| trash_ids.contains(id))
+            {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is inside Trash `{}'",
+                    crate::raw::os_string(trash_canon)
+                ));
+            }
+        }
+        for prefix in self.rules.prefixes {
+            let p = Path::new(prefix);
+            if target == p || target.starts_with(p) {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is in protected system path `{prefix}'"
+                ));
+            }
+        }
+        if resolved.ids.iter().any(|id| self.prefix_ids.contains(id)) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is in a protected system path"
+            ));
+        }
+        for exact in self.rules.exact {
+            if target == Path::new(exact) {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is protected system directory `{exact}'"
+                ));
+            }
+        }
+        if target_id.is_some_and(|id| self.exact_ids.contains(&id)) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is a protected system directory"
+            ));
+        }
+        None
+    }
+}
+
+/// Targets that are always blocked by syntactic form alone (before stat).
+fn protected_reference_reason(program: &str, raw_op: &str) -> Option<String> {
+    let trimmed = raw_op.trim_end_matches('/');
+    if raw_op.is_empty()
+        || raw_op == "/"
+        || trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with("/.")
+        || trimmed.ends_with("/..")
+    {
+        return Some(format!(
+            "`{program}' target `{raw_op}' is a protected directory reference"
+        ));
     }
     None
 }
@@ -4958,6 +5114,15 @@ mod tests {
     }
 
     fn remove_verdict_with_home(cwd: &Path, home: &Path, argv: &[&str]) -> Verdict {
+        remove_verdict_with_rules(cwd, home, DEFAULT_PROTECTED_RULES, argv)
+    }
+
+    fn remove_verdict_with_rules(
+        cwd: &Path,
+        home: &Path,
+        rules: ProtectedRules<'_>,
+        argv: &[&str],
+    ) -> Verdict {
         let g = Guard {
             cwd: Some(cwd.to_path_buf()),
             runtime: true,
@@ -4974,7 +5139,7 @@ mod tests {
             values: Values::default(),
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
-        g.remove_with_home(argv[0], &words[1..], Some(home))
+        g.remove_with_rules(argv[0], &words[1..], Some(home), rules)
     }
 
     #[test]
@@ -5057,6 +5222,170 @@ mod tests {
         }
 
         let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protected_locations_match_by_file_identity() {
+        let tmp = remove_layout("file-id");
+        let repo = tmp.join("repo");
+        let home = tmp.join("home");
+        let trash = home.join(".Trash");
+        let sys_prefix = tmp.join("sys_prefix");
+        let sys_exact = tmp.join("sys_exact");
+        let sys_prefix_link = tmp.join("sys_prefix_link");
+        let sys_exact_link = tmp.join("sys_exact_link");
+        let nfc_exact = tmp.join("caf\u{00e9}");
+        let nfd_exact = tmp.join("cafe\u{0301}");
+        let nfc_prefix = tmp.join("pr\u{00e9}fix");
+        let nfd_prefix = tmp.join("pre\u{0301}fix");
+        let outside = tmp.join("outside");
+
+        for d in [
+            &trash,
+            &sys_prefix,
+            &sys_exact,
+            &nfc_exact,
+            &nfc_prefix,
+            &outside,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(trash.join("saved"), "keep").unwrap();
+        std::fs::write(sys_prefix.join("item"), "keep").unwrap();
+        std::fs::write(nfc_prefix.join("item"), "keep").unwrap();
+        std::fs::write(outside.join("ok"), "ok").unwrap();
+        std::os::unix::fs::symlink(&sys_prefix, &sys_prefix_link).unwrap();
+        std::os::unix::fs::symlink(&sys_exact, &sys_exact_link).unwrap();
+
+        // User-created symlinks pointing at protected dirs.
+        std::os::unix::fs::symlink(&home, repo.join("link_home")).unwrap();
+        std::os::unix::fs::symlink(&repo, repo.join("link_repo")).unwrap();
+        std::os::unix::fs::symlink(&sys_exact, repo.join("link_exact")).unwrap();
+        std::os::unix::fs::symlink(&sys_exact_link, repo.join("link_exact_link")).unwrap();
+        std::os::unix::fs::symlink(&sys_prefix, repo.join("link_prefix")).unwrap();
+        std::os::unix::fs::symlink(&outside, sys_prefix.join("link_out")).unwrap();
+
+        let prefix_s = sys_prefix.to_string_lossy().into_owned();
+        let prefix_link_s = sys_prefix_link.to_string_lossy().into_owned();
+        let exact_s = sys_exact.to_string_lossy().into_owned();
+        let exact_link_s = sys_exact_link.to_string_lossy().into_owned();
+        let nfc_exact_s = nfc_exact.to_string_lossy().into_owned();
+        let nfc_prefix_s = nfc_prefix.to_string_lossy().into_owned();
+        let rules = ProtectedRules {
+            prefixes: &[&prefix_s, &prefix_link_s, &nfc_prefix_s],
+            exact: &[&exact_s, &exact_link_s, &nfc_exact_s],
+        };
+        let chk = |argv: &[&str]| remove_verdict_with_rules(&repo, &home, rules, argv);
+
+        // Direct protected locations (exact dirs, prefix dirs, files and missing children).
+        for target in [
+            home.to_string_lossy().into_owned(),
+            trash.to_string_lossy().into_owned(),
+            trash.join("saved").to_string_lossy().into_owned(),
+            trash.join("missing").to_string_lossy().into_owned(),
+            repo.to_string_lossy().into_owned(),
+            sys_exact.to_string_lossy().into_owned(),
+            sys_exact_link.to_string_lossy().into_owned(),
+            sys_prefix.to_string_lossy().into_owned(),
+            sys_prefix.join("item").to_string_lossy().into_owned(),
+            sys_prefix.join("missing").to_string_lossy().into_owned(),
+            sys_prefix.join("link_out").to_string_lossy().into_owned(),
+        ] {
+            let v = chk(&["rm", "-r", &target]);
+            assert!(matches!(v, Verdict::Deny(_)), "{target}: {v:?}");
+        }
+
+        // Removing a child of an exact-protected dir is allowed.
+        assert!(matches!(
+            chk(&["rm", &sys_exact.join("child").to_string_lossy()]),
+            Verdict::Allow
+        ));
+
+        // User-created symlinks themselves stay allowed without trailing slash,
+        // and are denied with trailing slash (target identity matches protected dir).
+        for link in [
+            "link_home",
+            "link_repo",
+            "link_exact",
+            "link_exact_link",
+            "link_prefix",
+        ] {
+            let v = chk(&["rm", link]);
+            assert!(matches!(v, Verdict::Allow), "rm {link}: {v:?}");
+            let with_slash = format!("{link}/");
+            let v = chk(&["rm", "-r", &with_slash]);
+            assert!(matches!(v, Verdict::Deny(_)), "rm -r {with_slash}: {v:?}");
+        }
+
+        // Case-variant and NFC/NFD paths: denied iff the filesystem resolves them to the same inode.
+        for (orig, variant, check_parent) in [
+            (home.clone(), tmp.join("HOME"), false),
+            (repo.clone(), tmp.join("REPO"), false),
+            (sys_exact.clone(), tmp.join("SYS_EXACT"), false),
+            (sys_exact_link.clone(), tmp.join("SYS_EXACT_LINK"), false),
+            (sys_prefix.clone(), tmp.join("SYS_PREFIX"), false),
+            (
+                sys_prefix.join("missing"),
+                tmp.join("SYS_PREFIX/missing"),
+                true,
+            ),
+            (trash.join("missing"), tmp.join("HOME/.TRASH/missing"), true),
+            (nfc_exact.clone(), nfd_exact, false),
+            (nfc_prefix.join("missing"), nfd_prefix.join("missing"), true),
+        ] {
+            let same_id = |a: &Path, b: &Path| {
+                file_id_nofollow(a).is_some() && file_id_nofollow(a) == file_id_nofollow(b)
+            };
+            let same_fs = if check_parent {
+                match (orig.parent(), variant.parent()) {
+                    (Some(oa), Some(va)) => same_id(oa, va),
+                    _ => false,
+                }
+            } else {
+                same_id(&orig, &variant)
+            };
+            let target = variant.to_string_lossy().into_owned();
+            let v = chk(&["rm", "-r", &target]);
+            if same_fs {
+                assert!(
+                    matches!(v, Verdict::Deny(_)),
+                    "expected Deny for same-identity {target}: {v:?}"
+                );
+            } else {
+                assert!(
+                    matches!(v, Verdict::Allow),
+                    "expected Allow for distinct-identity {target}: {v:?}"
+                );
+            }
+        }
+
+        // Distinct nonexistent sibling is always allowed.
+        assert!(matches!(
+            chk(&["rm", "-r", &tmp.join("UNRELATED/missing").to_string_lossy()]),
+            Verdict::Allow
+        ));
+
+        // Alternate path to the same inode (symlink to a protected dir's parent).
+        let alias = tmp.join("alias_root");
+        std::os::unix::fs::symlink(&tmp, &alias).unwrap();
+        for target in [
+            alias.join("home").to_string_lossy().into_owned(),
+            alias
+                .join("home/.Trash/missing")
+                .to_string_lossy()
+                .into_owned(),
+            alias.join("repo").to_string_lossy().into_owned(),
+            alias.join("sys_exact").to_string_lossy().into_owned(),
+            alias
+                .join("sys_prefix/missing")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let v = chk(&["rm", "-r", &target]);
+            assert!(matches!(v, Verdict::Deny(_)), "alias {target}: {v:?}");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
