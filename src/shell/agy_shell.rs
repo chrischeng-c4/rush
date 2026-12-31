@@ -8,18 +8,743 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::{hangar, Shell};
-use crate::ipc::Json;
 use crate::raw;
 
 const SHIM_CANDIDATES: [&str; 4] = ["zsh", "rush", "sh", "bash"];
 const DEFAULT_REAL_SHELL: &str = "/bin/zsh";
 const SETTINGS_INPUT_LIMIT: usize = 1024 * 1024;
+/// Matches `serde_json::Deserializer`'s default recursion limit of 128:
+/// `remaining_depth` starts at 128, decrements on entering each `{` or `[`,
+/// and errors when it reaches 0 (127 open containers allowed, 128 rejected).
+const MAX_JSON_DEPTH: usize = 127;
 
 /// Whether Rush keeps its shim folder on `PATH` for `agy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
     KeepRush,
     LeaveOutRush,
+}
+
+#[derive(Default)]
+enum Field<T> {
+    #[default]
+    Missing,
+    Valid(T),
+    Invalid,
+}
+
+#[derive(Clone, Copy)]
+enum RuleKind {
+    Allow,
+    Deny,
+    Ask,
+}
+
+#[derive(Default)]
+struct Permissions {
+    allow: Field<Vec<String>>,
+    deny: Field<Vec<String>>,
+    ask: Field<Vec<String>>,
+}
+
+impl Permissions {
+    fn set(&mut self, kind: RuleKind, field: Field<Vec<String>>) {
+        match kind {
+            RuleKind::Allow => self.allow = field,
+            RuleKind::Deny => self.deny = field,
+            RuleKind::Ask => self.ask = field,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Settings {
+    enable_terminal_sandbox: Field<bool>,
+    agent_mode: Field<String>,
+    permissions: Field<Permissions>,
+}
+
+#[derive(Clone, Copy)]
+enum ObjState {
+    KeyOrEnd,
+    Key,
+    CommaOrEnd,
+}
+
+#[derive(Clone, Copy)]
+enum ArrState {
+    ValueOrEnd,
+    Value,
+    CommaOrEnd,
+}
+
+#[derive(Clone, Copy)]
+enum RootTarget {
+    Sandbox,
+    AgentMode,
+    Permissions,
+    Ignore,
+}
+
+#[derive(Clone, Copy)]
+enum PermTarget {
+    Rule(RuleKind),
+    Ignore,
+}
+
+enum Frame {
+    Root(ObjState),
+    Permissions(ObjState),
+    RuleArray {
+        state: ArrState,
+        kind: RuleKind,
+        items: Option<Vec<String>>,
+    },
+    SkipObject(ObjState),
+    SkipArray(ArrState),
+}
+
+enum ValueSlot {
+    Root(RootTarget),
+    Perm(PermTarget),
+    RuleItem,
+    Ignore,
+}
+
+/// Non-recursive strict JSON parser scoped to `agy` settings, matching
+/// `serde_json` 1.0 default behavior (recursion limit 128, strict RFC 8259
+/// numbers/escapes/surrogates/control chars/whitespace, last duplicate key wins).
+struct SettingsParser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SettingsParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8]) -> Result<(), ()> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ()> {
+        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or(())?;
+        let mut val: u16 = 0;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(()),
+            };
+            val = (val << 4) | d;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string_into(&mut self, mut out: Option<&mut String>) -> Result<(), ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.peek().ok_or(())?;
+                self.pos += 1;
+                let ch = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\x08',
+                    b'f' => '\x0c',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let cp = self.parse_hex4()?;
+                        if (0xDC00..=0xDFFF).contains(&cp) {
+                            return Err(());
+                        }
+                        let codepoint = if (0xD800..=0xDBFF).contains(&cp) {
+                            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                return Err(());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                            0x10000 + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
+                        } else {
+                            cp as u32
+                        };
+                        char::from_u32(codepoint).ok_or(())?
+                    }
+                    _ => return Err(()),
+                };
+                if let Some(s) = out.as_deref_mut() {
+                    s.push(ch);
+                }
+            } else {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if matches!(c, b'"' | b'\\') {
+                        break;
+                    }
+                    if c < 0x20 {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                }
+                if let Some(s) = out.as_deref_mut() {
+                    s.push_str(&self.text[start..self.pos]);
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        let mut s = String::new();
+        self.parse_string_into(Some(&mut s))?;
+        Ok(s)
+    }
+
+    fn skip_string(&mut self) -> Result<(), ()> {
+        self.parse_string_into(None)
+    }
+
+    fn parse_number(&mut self) -> Result<(), ()> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let first = self.peek().ok_or(())?;
+        self.pos += 1;
+        let mut significand: u64;
+        let mut overflowed = false;
+        let mut exp_before_dot: i32 = 0;
+
+        match first {
+            b'0' => {
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(());
+                }
+                significand = 0;
+            }
+            b'1'..=b'9' => {
+                significand = (first - b'0') as u64;
+                while let Some(b) = self.peek() {
+                    if !b.is_ascii_digit() {
+                        break;
+                    }
+                    self.pos += 1;
+                    let digit = (b - b'0') as u64;
+                    if !overflowed {
+                        if let Some(next) = significand
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(digit))
+                        {
+                            significand = next;
+                        } else {
+                            overflowed = true;
+                            exp_before_dot = exp_before_dot.saturating_add(1);
+                        }
+                    } else {
+                        exp_before_dot = exp_before_dot.saturating_add(1);
+                    }
+                }
+            }
+            _ => return Err(()),
+        }
+
+        let mut exp_after_dot: i32 = 0;
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let mut has_digit = false;
+            while let Some(b) = self.peek() {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                has_digit = true;
+                self.pos += 1;
+                let digit = (b - b'0') as u64;
+                if !overflowed {
+                    if let Some(next) = significand
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(digit))
+                    {
+                        significand = next;
+                        exp_after_dot = exp_after_dot.saturating_sub(1);
+                    } else {
+                        overflowed = true;
+                    }
+                }
+            }
+            if !has_digit {
+                return Err(());
+            }
+        }
+
+        let mut final_exp = exp_before_dot.saturating_add(exp_after_dot);
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            let positive_exp = match self.peek() {
+                Some(b'+') => {
+                    self.pos += 1;
+                    true
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    false
+                }
+                _ => true,
+            };
+            let first_exp = self.peek().ok_or(())?;
+            if !first_exp.is_ascii_digit() {
+                return Err(());
+            }
+            self.pos += 1;
+            let mut exp = (first_exp - b'0') as i32;
+            while let Some(b) = self.peek() {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                self.pos += 1;
+                let digit = (b - b'0') as i32;
+                if let Some(next) = exp.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+                    exp = next;
+                } else {
+                    if significand != 0 && positive_exp {
+                        return Err(());
+                    }
+                    while self.peek().is_some_and(|d| d.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    return Ok(());
+                }
+            }
+            final_exp = if positive_exp {
+                final_exp.saturating_add(exp)
+            } else {
+                final_exp.saturating_sub(exp)
+            };
+        }
+
+        if significand == 0 || final_exp < 0 {
+            return Ok(());
+        }
+        if final_exp > 308 {
+            return Err(());
+        }
+        // Mirror serde_json's default `f64_from_parts`: multiply `significand as f64`
+        // by the exact IEEE-754 power of 10 (`POW10[final_exp]`) and reject infinity.
+        let pow: f64 = format!("1e{final_exp}").parse().map_err(|_| ())?;
+        if ((significand as f64) * pow).is_infinite() {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn parse_settings(&mut self) -> Result<Settings, ()> {
+        let mut settings = Settings::default();
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut stack = vec![Frame::Root(ObjState::KeyOrEnd)];
+
+        while let Some(frame) = stack.last_mut() {
+            self.skip_ws();
+            let slot = match frame {
+                Frame::Root(state) => match *state {
+                    ObjState::KeyOrEnd if self.peek() == Some(b'}') => {
+                        self.pos += 1;
+                        stack.pop();
+                        continue;
+                    }
+                    ObjState::KeyOrEnd | ObjState::Key => {
+                        let key = self.parse_string()?;
+                        self.skip_ws();
+                        if self.peek() != Some(b':') {
+                            return Err(());
+                        }
+                        self.pos += 1;
+                        *state = ObjState::CommaOrEnd;
+                        let target = match key.as_str() {
+                            "enableTerminalSandbox" => RootTarget::Sandbox,
+                            "agentMode" => RootTarget::AgentMode,
+                            "permissions" => RootTarget::Permissions,
+                            _ => RootTarget::Ignore,
+                        };
+                        ValueSlot::Root(target)
+                    }
+                    ObjState::CommaOrEnd => match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            *state = ObjState::Key;
+                            continue;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            stack.pop();
+                            continue;
+                        }
+                        _ => return Err(()),
+                    },
+                },
+                Frame::Permissions(state) => match *state {
+                    ObjState::KeyOrEnd if self.peek() == Some(b'}') => {
+                        self.pos += 1;
+                        stack.pop();
+                        continue;
+                    }
+                    ObjState::KeyOrEnd | ObjState::Key => {
+                        let key = self.parse_string()?;
+                        self.skip_ws();
+                        if self.peek() != Some(b':') {
+                            return Err(());
+                        }
+                        self.pos += 1;
+                        *state = ObjState::CommaOrEnd;
+                        let target = match key.as_str() {
+                            "allow" => PermTarget::Rule(RuleKind::Allow),
+                            "deny" => PermTarget::Rule(RuleKind::Deny),
+                            "ask" => PermTarget::Rule(RuleKind::Ask),
+                            _ => PermTarget::Ignore,
+                        };
+                        ValueSlot::Perm(target)
+                    }
+                    ObjState::CommaOrEnd => match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            *state = ObjState::Key;
+                            continue;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            stack.pop();
+                            continue;
+                        }
+                        _ => return Err(()),
+                    },
+                },
+                Frame::RuleArray { state, kind, items } => match *state {
+                    ArrState::ValueOrEnd if self.peek() == Some(b']') => {
+                        self.pos += 1;
+                        let finished_kind = *kind;
+                        let finished_items = items.take();
+                        stack.pop();
+                        if let Field::Valid(perms) = &mut settings.permissions {
+                            perms.set(
+                                finished_kind,
+                                finished_items.map_or(Field::Invalid, Field::Valid),
+                            );
+                        }
+                        continue;
+                    }
+                    ArrState::ValueOrEnd | ArrState::Value => {
+                        *state = ArrState::CommaOrEnd;
+                        ValueSlot::RuleItem
+                    }
+                    ArrState::CommaOrEnd => match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            *state = ArrState::Value;
+                            continue;
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            let finished_kind = *kind;
+                            let finished_items = items.take();
+                            stack.pop();
+                            if let Field::Valid(perms) = &mut settings.permissions {
+                                perms.set(
+                                    finished_kind,
+                                    finished_items.map_or(Field::Invalid, Field::Valid),
+                                );
+                            }
+                            continue;
+                        }
+                        _ => return Err(()),
+                    },
+                },
+                Frame::SkipObject(state) => match *state {
+                    ObjState::KeyOrEnd if self.peek() == Some(b'}') => {
+                        self.pos += 1;
+                        stack.pop();
+                        continue;
+                    }
+                    ObjState::KeyOrEnd | ObjState::Key => {
+                        self.skip_string()?;
+                        self.skip_ws();
+                        if self.peek() != Some(b':') {
+                            return Err(());
+                        }
+                        self.pos += 1;
+                        *state = ObjState::CommaOrEnd;
+                        ValueSlot::Ignore
+                    }
+                    ObjState::CommaOrEnd => match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            *state = ObjState::Key;
+                            continue;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            stack.pop();
+                            continue;
+                        }
+                        _ => return Err(()),
+                    },
+                },
+                Frame::SkipArray(state) => match *state {
+                    ArrState::ValueOrEnd if self.peek() == Some(b']') => {
+                        self.pos += 1;
+                        stack.pop();
+                        continue;
+                    }
+                    ArrState::ValueOrEnd | ArrState::Value => {
+                        *state = ArrState::CommaOrEnd;
+                        ValueSlot::Ignore
+                    }
+                    ArrState::CommaOrEnd => match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            *state = ArrState::Value;
+                            continue;
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            stack.pop();
+                            continue;
+                        }
+                        _ => return Err(()),
+                    },
+                },
+            };
+
+            self.skip_ws();
+            let b = self.peek().ok_or(())?;
+            match b {
+                b'{' => {
+                    if stack.len() >= MAX_JSON_DEPTH {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    match slot {
+                        ValueSlot::Root(RootTarget::Permissions) => {
+                            settings.permissions = Field::Valid(Permissions::default());
+                            stack.push(Frame::Permissions(ObjState::KeyOrEnd));
+                        }
+                        ValueSlot::Root(RootTarget::Sandbox) => {
+                            settings.enable_terminal_sandbox = Field::Invalid;
+                            stack.push(Frame::SkipObject(ObjState::KeyOrEnd));
+                        }
+                        ValueSlot::Root(RootTarget::AgentMode) => {
+                            settings.agent_mode = Field::Invalid;
+                            stack.push(Frame::SkipObject(ObjState::KeyOrEnd));
+                        }
+                        ValueSlot::Perm(PermTarget::Rule(kind)) => {
+                            if let Field::Valid(perms) = &mut settings.permissions {
+                                perms.set(kind, Field::Invalid);
+                            }
+                            stack.push(Frame::SkipObject(ObjState::KeyOrEnd));
+                        }
+                        ValueSlot::RuleItem => {
+                            if let Some(Frame::RuleArray { items, .. }) = stack.last_mut() {
+                                *items = None;
+                            }
+                            stack.push(Frame::SkipObject(ObjState::KeyOrEnd));
+                        }
+                        ValueSlot::Root(RootTarget::Ignore)
+                        | ValueSlot::Perm(PermTarget::Ignore)
+                        | ValueSlot::Ignore => {
+                            stack.push(Frame::SkipObject(ObjState::KeyOrEnd));
+                        }
+                    }
+                }
+                b'[' => {
+                    if stack.len() >= MAX_JSON_DEPTH {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    match slot {
+                        ValueSlot::Perm(PermTarget::Rule(kind)) => {
+                            stack.push(Frame::RuleArray {
+                                state: ArrState::ValueOrEnd,
+                                kind,
+                                items: Some(Vec::new()),
+                            });
+                        }
+                        ValueSlot::Root(RootTarget::Sandbox) => {
+                            settings.enable_terminal_sandbox = Field::Invalid;
+                            stack.push(Frame::SkipArray(ArrState::ValueOrEnd));
+                        }
+                        ValueSlot::Root(RootTarget::AgentMode) => {
+                            settings.agent_mode = Field::Invalid;
+                            stack.push(Frame::SkipArray(ArrState::ValueOrEnd));
+                        }
+                        ValueSlot::Root(RootTarget::Permissions) => {
+                            settings.permissions = Field::Invalid;
+                            stack.push(Frame::SkipArray(ArrState::ValueOrEnd));
+                        }
+                        ValueSlot::RuleItem => {
+                            if let Some(Frame::RuleArray { items, .. }) = stack.last_mut() {
+                                *items = None;
+                            }
+                            stack.push(Frame::SkipArray(ArrState::ValueOrEnd));
+                        }
+                        ValueSlot::Root(RootTarget::Ignore)
+                        | ValueSlot::Perm(PermTarget::Ignore)
+                        | ValueSlot::Ignore => {
+                            stack.push(Frame::SkipArray(ArrState::ValueOrEnd));
+                        }
+                    }
+                }
+                b'"' => match slot {
+                    ValueSlot::Root(RootTarget::AgentMode) => {
+                        settings.agent_mode = Field::Valid(self.parse_string()?);
+                    }
+                    ValueSlot::RuleItem => {
+                        let need_string =
+                            matches!(stack.last(), Some(Frame::RuleArray { items: Some(_), .. }));
+                        if need_string {
+                            let s = self.parse_string()?;
+                            if let Some(Frame::RuleArray {
+                                items: Some(list), ..
+                            }) = stack.last_mut()
+                            {
+                                list.push(s);
+                            }
+                        } else {
+                            self.skip_string()?;
+                        }
+                    }
+                    ValueSlot::Root(RootTarget::Sandbox) => {
+                        self.skip_string()?;
+                        settings.enable_terminal_sandbox = Field::Invalid;
+                    }
+                    ValueSlot::Root(RootTarget::Permissions) => {
+                        self.skip_string()?;
+                        settings.permissions = Field::Invalid;
+                    }
+                    ValueSlot::Perm(PermTarget::Rule(kind)) => {
+                        self.skip_string()?;
+                        if let Field::Valid(perms) = &mut settings.permissions {
+                            perms.set(kind, Field::Invalid);
+                        }
+                    }
+                    ValueSlot::Root(RootTarget::Ignore)
+                    | ValueSlot::Perm(PermTarget::Ignore)
+                    | ValueSlot::Ignore => {
+                        self.skip_string()?;
+                    }
+                },
+                b't' | b'f' => {
+                    let val = if b == b't' {
+                        self.expect_lit(b"true")?;
+                        true
+                    } else {
+                        self.expect_lit(b"false")?;
+                        false
+                    };
+                    match slot {
+                        ValueSlot::Root(RootTarget::Sandbox) => {
+                            settings.enable_terminal_sandbox = Field::Valid(val);
+                        }
+                        ValueSlot::Root(RootTarget::AgentMode) => {
+                            settings.agent_mode = Field::Invalid;
+                        }
+                        ValueSlot::Root(RootTarget::Permissions) => {
+                            settings.permissions = Field::Invalid;
+                        }
+                        ValueSlot::Perm(PermTarget::Rule(kind)) => {
+                            if let Field::Valid(perms) = &mut settings.permissions {
+                                perms.set(kind, Field::Invalid);
+                            }
+                        }
+                        ValueSlot::RuleItem => {
+                            if let Some(Frame::RuleArray { items, .. }) = stack.last_mut() {
+                                *items = None;
+                            }
+                        }
+                        ValueSlot::Root(RootTarget::Ignore)
+                        | ValueSlot::Perm(PermTarget::Ignore)
+                        | ValueSlot::Ignore => {}
+                    }
+                }
+                b'n' => {
+                    self.expect_lit(b"null")?;
+                    mark_invalid(&mut settings, &mut stack, slot);
+                }
+                b'-' | b'0'..=b'9' => {
+                    self.parse_number()?;
+                    mark_invalid(&mut settings, &mut stack, slot);
+                }
+                _ => return Err(()),
+            }
+        }
+
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(());
+        }
+        Ok(settings)
+    }
+}
+
+fn mark_invalid(settings: &mut Settings, stack: &mut [Frame], slot: ValueSlot) {
+    match slot {
+        ValueSlot::Root(RootTarget::Sandbox) => settings.enable_terminal_sandbox = Field::Invalid,
+        ValueSlot::Root(RootTarget::AgentMode) => settings.agent_mode = Field::Invalid,
+        ValueSlot::Root(RootTarget::Permissions) => settings.permissions = Field::Invalid,
+        ValueSlot::Perm(PermTarget::Rule(kind)) => {
+            if let Field::Valid(perms) = &mut settings.permissions {
+                perms.set(kind, Field::Invalid);
+            }
+        }
+        ValueSlot::RuleItem => {
+            if let Some(Frame::RuleArray { items, .. }) = stack.last_mut() {
+                *items = None;
+            }
+        }
+        ValueSlot::Root(RootTarget::Ignore)
+        | ValueSlot::Perm(PermTarget::Ignore)
+        | ValueSlot::Ignore => {}
+    }
 }
 
 fn parse_rule(rule: &str) -> Option<(&str, &str)> {
@@ -51,16 +776,12 @@ fn rule_blocks_folder(target: &str, folder: &Path) -> bool {
     folder.starts_with(rule_path) || rule_path.starts_with(folder)
 }
 
-fn string_array<'a>(obj: &'a [(String, Json)], key: &str) -> Result<Vec<&'a str>, ()> {
-    let Some(value) = get_field(obj, key) else {
-        return Ok(Vec::new());
-    };
-    let arr = value.as_array().ok_or(())?;
-    arr.iter().map(|v| v.as_str().ok_or(())).collect()
-}
-
-fn get_field<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    obj.iter().rfind(|(k, _)| k == key).map(|(_, v)| v)
+fn string_slice(field: &Field<Vec<String>>) -> Result<&[String], ()> {
+    match field {
+        Field::Missing => Ok(&[]),
+        Field::Valid(items) => Ok(items.as_slice()),
+        Field::Invalid => Err(()),
+    }
 }
 
 /// Decides from `agy`'s `settings.json` text, command-line arguments, the shim
@@ -86,53 +807,52 @@ pub(super) fn decide(
     let Some(text) = settings else {
         return Decision::LeaveOutRush;
     };
-    let Ok(Json::Object(root)) = Json::parse(text) else {
+    let Ok(parsed) = SettingsParser::new(text).parse_settings() else {
         return Decision::LeaveOutRush;
     };
 
-    let sandbox_off = match get_field(&root, "enableTerminalSandbox") {
-        None => false,
-        Some(Json::Bool(v)) => !v,
-        Some(_) => return Decision::LeaveOutRush,
+    let sandbox_off = match parsed.enable_terminal_sandbox {
+        Field::Missing => false,
+        Field::Valid(v) => !v,
+        Field::Invalid => return Decision::LeaveOutRush,
     };
-    let non_auto_mode = match get_field(&root, "agentMode") {
-        None => false,
-        Some(Json::Str(mode)) => mode != "auto",
-        Some(_) => return Decision::LeaveOutRush,
+    let non_auto_mode = match parsed.agent_mode {
+        Field::Missing => false,
+        Field::Valid(ref mode) => mode != "auto",
+        Field::Invalid => return Decision::LeaveOutRush,
     };
 
-    let mut allowed_by_rules = false;
-    if let Some(perms_val) = get_field(&root, "permissions") {
-        let Some(perms) = perms_val.as_object() else {
-            return Decision::LeaveOutRush;
-        };
-        let Ok(allow) = string_array(perms, "allow") else {
-            return Decision::LeaveOutRush;
-        };
-        let Ok(deny) = string_array(perms, "deny") else {
-            return Decision::LeaveOutRush;
-        };
-        let Ok(ask) = string_array(perms, "ask") else {
-            return Decision::LeaveOutRush;
-        };
-        let covers = |folder: &Path| {
-            allow.iter().any(|rule| {
-                parse_rule(rule).is_some_and(|(action, target)| {
-                    matches!(action, "read_file" | "write_file")
-                        && rule_allows_folder(target, folder)
+    let allowed_by_rules = match &parsed.permissions {
+        Field::Missing => false,
+        Field::Invalid => return Decision::LeaveOutRush,
+        Field::Valid(perms) => {
+            let Ok(allow) = string_slice(&perms.allow) else {
+                return Decision::LeaveOutRush;
+            };
+            let Ok(deny) = string_slice(&perms.deny) else {
+                return Decision::LeaveOutRush;
+            };
+            let Ok(ask) = string_slice(&perms.ask) else {
+                return Decision::LeaveOutRush;
+            };
+            let covers = |folder: &Path| {
+                allow.iter().any(|rule| {
+                    parse_rule(rule).is_some_and(|(action, target)| {
+                        matches!(action, "read_file" | "write_file")
+                            && rule_allows_folder(target, folder)
+                    })
                 })
-            })
-        };
-        let blocked = |folder: &Path| {
-            deny.iter().chain(ask.iter()).any(|rule| {
-                parse_rule(rule).is_some_and(|(action, target)| {
-                    action == "read_file" && rule_blocks_folder(target, folder)
+            };
+            let blocked = |folder: &Path| {
+                deny.iter().chain(ask.iter()).any(|rule| {
+                    parse_rule(rule).is_some_and(|(action, target)| {
+                        action == "read_file" && rule_blocks_folder(target, folder)
+                    })
                 })
-            })
-        };
-        allowed_by_rules =
-            covers(shims_dir) && covers(real_dir) && !blocked(shims_dir) && !blocked(real_dir);
-    }
+            };
+            covers(shims_dir) && covers(real_dir) && !blocked(shims_dir) && !blocked(real_dir)
+        }
+    };
 
     if allowed_by_rules || (sandbox_off && non_auto_mode && !has_sandbox_or_mode) {
         Decision::KeepRush
@@ -204,6 +924,11 @@ fn real_shim_dir(shims_dir: &Path) -> Option<PathBuf> {
 }
 
 fn same_dir(candidate: &Path, shims_dir: &Path, shims_canon: Option<&Path>) -> bool {
+    let candidate = if candidate.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        candidate
+    };
     if candidate == shims_dir {
         return true;
     }
@@ -298,13 +1023,15 @@ pub(super) fn env_overrides(
         return Vec::new();
     }
     let mut out = Vec::with_capacity(2);
-    let has_var = |name: &str| temp.iter().any(|(k, _)| k == name) || shell.vars.contains_key(name);
-    if has_var("PATH") {
+    let is_exported_or_temp = |name: &str| {
+        temp.iter().any(|(k, _)| k == name) || shell.vars.get(name).is_some_and(|v| v.exported)
+    };
+    if is_exported_or_temp("PATH") {
         let path_os = raw::os(value("PATH"));
         let stripped = strip_shims_from_path(path_os.as_ref(), shims_dir);
         out.push(("PATH".to_owned(), raw::string(stripped.as_bytes().to_vec())));
     }
-    if has_var("SHELL") {
+    if is_exported_or_temp("SHELL") {
         let shell_os = raw::os(value("SHELL"));
         let login_str = value("RUSH_LOGIN_SHELL");
         let login_os = if login_str.is_empty() {
@@ -1007,21 +1734,13 @@ mod tests {
         }
 
         // Objects count toward the same depth limit.
-        let ok_objs = format!(
-            "{}0{}",
-            r#"{"a":"#.repeat(126),
-            "}".repeat(126)
-        );
+        let ok_objs = format!("{}0{}", r#"{"a":"#.repeat(126), "}".repeat(126));
         assert_eq!(
             decide(Some(&allow_both_with_field(&ok_objs)), &[], shims, real),
             Decision::KeepRush,
             "126 nested objects inside root object (total 127)"
         );
-        let too_deep_objs = format!(
-            "{}0{}",
-            r#"{"a":"#.repeat(127),
-            "}".repeat(127)
-        );
+        let too_deep_objs = format!("{}0{}", r#"{"a":"#.repeat(127), "}".repeat(127));
         assert_eq!(
             decide(
                 Some(&allow_both_with_field(&too_deep_objs)),
@@ -1035,11 +1754,7 @@ mod tests {
 
         // Mixed arrays and objects: 63 pairs = 126 inner + 1 root = 127 (KeepRush);
         // 63 pairs + 1 extra array = 127 inner + 1 root = 128 (LeaveOutRush).
-        let mixed_ok = format!(
-            "{}0{}",
-            r#"[{"a":"#.repeat(63),
-            "}]".repeat(63)
-        );
+        let mixed_ok = format!("{}0{}", r#"[{"a":"#.repeat(63), "}]".repeat(63));
         assert_eq!(
             decide(Some(&allow_both_with_field(&mixed_ok)), &[], shims, real),
             Decision::KeepRush,
@@ -1159,6 +1874,10 @@ mod tests {
             ("NaN", "NaN"),
             ("Infinity", "Infinity"),
             ("neg Infinity", "-Infinity"),
+            (
+                "f64 overflow 1.7976931348623158e308",
+                "1.7976931348623158e308",
+            ),
             ("f64 overflow 1e309", "1e309"),
             ("neg f64 overflow -1e309", "-1e309"),
             ("huge exp overflow", "1e99999999999999999999"),
