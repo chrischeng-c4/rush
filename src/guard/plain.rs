@@ -6,33 +6,61 @@
 use std::iter::Peekable;
 use std::str::Chars;
 
-/// Words after which the next one can be a command too.
+/// Words after which the next one can be a command too, or shell builtins that define
+/// aliases, code arrays or evaluate strings.
 const BEFORE_A_COMMAND: &[&str] = &[
+    "alias",
     "always",
+    "autoload",
+    "bind",
+    "bindkey",
     "builtin",
     "case",
     "command",
+    "compgen",
+    "complete",
     "coproc",
+    "declare",
     "do",
     "done",
     "elif",
     "else",
+    "enable",
     "end",
     "esac",
     "exec",
+    "export",
     "fi",
     "for",
     "foreach",
     "function",
+    "hash",
     "if",
+    "let",
+    "local",
+    "mapfile",
     "nocorrect",
     "noglob",
+    "print",
+    "printf",
+    "read",
+    "readarray",
+    "readonly",
     "repeat",
     "select",
+    "set",
+    "setopt",
+    "shopt",
     "then",
     "time",
+    "typeset",
     "until",
+    "vared",
     "while",
+    "zformat",
+    "zparseopts",
+    "zregexparse",
+    "zstyle",
 ];
 
 /// The characters between the names that the rule looks for.
@@ -70,14 +98,20 @@ pub(super) fn dots_are_arguments(text: &str) -> bool {
                 if target || c == '<' && matches!(chars.peek(), Some('<' | '>')) {
                     return false;
                 }
-                chars.next_if(|n| c == '>' && *n == '>');
-                // after `>&`, only a number is read here
-                if chars.next_if_eq(&'&').is_some()
-                    && !chars.peek().is_some_and(char::is_ascii_digit)
-                {
-                    return false;
+                let append = chars.next_if(|n| c == '>' && *n == '>').is_some();
+                // after `>&` or `<&`, only a number is read here
+                if chars.next_if_eq(&'&').is_some() {
+                    let mut digits = false;
+                    while chars.next_if(char::is_ascii_digit).is_some() {
+                        digits = true;
+                    }
+                    if append || !digits || chars.peek().is_some_and(|c| !" \t\n;&|<>".contains(*c))
+                    {
+                        return false;
+                    }
+                } else {
+                    target = true;
                 }
-                target = true;
             }
             _ => {
                 let Some((word, quoted)) = word(&mut chars) else {
