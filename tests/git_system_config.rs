@@ -1349,3 +1349,267 @@ fn nosystem_i32_min_cross_version_falls_back_with_parity() {
         }
     }
 }
+
+#[test]
+fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip() {
+    let apple = find_apple_direct_git()
+        .map(|_| ("apple", "/usr/bin:/bin".to_string(), PathBuf::from("/usr/bin/git")));
+    let brew = find_homebrew_git().map(|p| {
+        let dir = p.parent().unwrap().to_string_lossy().into_owned();
+        ("homebrew", format!("{dir}:/usr/bin:/bin"), p)
+    });
+    if apple.is_none() {
+        skipped("Apple /usr/bin/git is not installed");
+    }
+    if brew.is_none() {
+        skipped("Homebrew git is not installed");
+    }
+
+    let cases: Vec<(&str, String, PathBuf)> = apple.into_iter().chain(brew).collect();
+    let count_objects = |root: &TempRoot, git_bin: &Path, bare: &Path| -> String {
+        root.git_ok(bare, git_bin, &["cat-file", "--batch-check", "--batch-all-objects"])
+    };
+
+    for (label, path_env, git_bin) in cases {
+        let root = TempRoot::new(&format!("sys-dotdot-{label}"));
+        let blocker = root.path.join("blocker");
+        fs::write(&blocker, "not a directory\n").unwrap();
+        let real_sub = root.path.join("real/sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let link_dir = root.path.join("link");
+        symlink(&real_sub, &link_dir).unwrap();
+
+        // 1. Positive control: truly missing file without `..` stays native under strict mode.
+        let repo = root.init_repo("repo", &git_bin);
+        let missing_plain = root.path.join("no-such-system-file");
+        let missing_plain_s = missing_plain.to_string_lossy().into_owned();
+        assert_strict_native_parity(
+            &root,
+            &repo,
+            "git rev-parse HEAD",
+            &path_env,
+            &[("GIT_CONFIG_SYSTEM", missing_plain_s.as_str())],
+        );
+
+        // 2. Output setting (`core.abbrev = 13`) across `missing/..`, `blocker/..`, and `link/..`.
+        let abbrev_sys = root.path.join("abbrev-sys");
+        fs::write(&abbrev_sys, "[core]\n\tabbrev = 13\n").unwrap();
+        let real_abbrev_sys = root.path.join("real/abbrev-sys");
+        fs::write(&real_abbrev_sys, "[core]\n\tabbrev = 11\n").unwrap();
+        let abbrev_paths = [
+            ("missing", format!("{}/missing/../abbrev-sys", root.path.display())),
+            ("blocker", format!("{}/../abbrev-sys", blocker.display())),
+            ("link", format!("{}/../abbrev-sys", link_dir.display())),
+        ];
+        for (kind, sys_val) in &abbrev_paths {
+            let env = [("GIT_CONFIG_SYSTEM", sys_val.as_str())];
+            let (got, _) =
+                assert_parity(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+            assert_eq!(
+                got.stdout.trim().len(),
+                13,
+                "{label}/{kind}: expected lexical system config abbrev=13, got {:?}",
+                got.stdout
+            );
+            assert_strict_fallback(&root, &repo, "git rev-parse HEAD", &path_env, &env);
+            assert_strict_fallback(&root, &repo, "git rev-parse --short HEAD", &path_env, &env);
+        }
+
+        // 3. Push rewrite rules (`insteadOf`, `pushInsteadOf`, `remote.origin.pushurl`, `include.path`).
+        let rewrite_modes = ["insteadOf", "pushInsteadOf", "pushurl", "include"];
+        let path_kinds = ["missing", "blocker"];
+        for mode in rewrite_modes {
+            for pkind in path_kinds {
+                let slot_base = format!("{mode}-{pkind}");
+                let (w_norm, a_norm, b_norm) =
+                    root.init_push_fixture(&format!("{slot_base}-norm"), &git_bin);
+                let (w_strict, a_strict, b_strict) =
+                    root.init_push_fixture(&format!("{slot_base}-strict"), &git_bin);
+
+                let sys_file = root.path.join(format!("sys-{slot_base}"));
+                let inc_file = root.path.join(format!("inc-{slot_base}"));
+                let write_rule = |orig: &Path, rew: &Path| {
+                    let orig_abs = fs::canonicalize(orig).unwrap();
+                    let rew_abs = fs::canonicalize(rew).unwrap();
+                    let rule = match mode {
+                        "insteadOf" => {
+                            format!("[url \"{}\"]\n\tinsteadOf = {}\n", rew_abs.display(), orig_abs.display())
+                        }
+                        "pushInsteadOf" => {
+                            format!("[url \"{}\"]\n\tpushInsteadOf = {}\n", rew_abs.display(), orig_abs.display())
+                        }
+                        "pushurl" => {
+                            format!("[remote \"origin\"]\n\tpushurl = {}\n", rew_abs.display())
+                        }
+                        "include" => {
+                            fs::write(
+                                &inc_file,
+                                format!("[url \"{}\"]\n\tinsteadOf = {}\n", rew_abs.display(), orig_abs.display()),
+                            )
+                            .unwrap();
+                            format!("[include]\n\tpath = {}\n", inc_file.display())
+                        }
+                        _ => unreachable!(),
+                    };
+                    fs::write(&sys_file, rule).unwrap();
+                };
+
+                let sys_val = if pkind == "missing" {
+                    format!("{}/missing/../sys-{slot_base}", root.path.display())
+                } else {
+                    format!("{}/../sys-{slot_base}", blocker.display())
+                };
+                let env = [("GIT_CONFIG_SYSTEM", sys_val.as_str())];
+
+                // Point origin at absolute A path so URL rewrite rules match.
+                let a_norm_abs = fs::canonicalize(&a_norm).unwrap();
+                let a_strict_abs = fs::canonicalize(&a_strict).unwrap();
+                root.git_ok(
+                    &w_norm,
+                    &git_bin,
+                    &["remote", "set-url", "origin", a_norm_abs.to_str().unwrap()],
+                );
+                root.git_ok(
+                    &w_strict,
+                    &git_bin,
+                    &["remote", "set-url", "origin", a_strict_abs.to_str().unwrap()],
+                );
+
+                // Normal mode: must rewrite to B only, matching official git.
+                let a_refs_before = root.git_ok(&a_norm, &git_bin, &["for-each-ref"]);
+                let a_objs_before = count_objects(&root, &git_bin, &a_norm);
+                write_rule(&a_norm, &b_norm);
+                let out = root.rush(&w_norm, "git push origin main", &path_env, &env);
+                assert_eq!(
+                    out.code, 0,
+                    "{label}/{slot_base}: normal push failed: stdout={:?} stderr={:?}",
+                    out.stdout, out.stderr
+                );
+                let local_head = root.git_ok(&w_norm, &git_bin, &["rev-parse", "HEAD"]);
+                assert_eq!(
+                    root.git_ok(&a_norm, &git_bin, &["for-each-ref"]),
+                    a_refs_before,
+                    "{label}/{slot_base}: normal push mutated repo A refs"
+                );
+                assert_eq!(
+                    count_objects(&root, &git_bin, &a_norm),
+                    a_objs_before,
+                    "{label}/{slot_base}: normal push mutated repo A objects"
+                );
+                assert_eq!(
+                    root.git_ok(&b_norm, &git_bin, &["rev-parse", "refs/heads/main"]),
+                    local_head,
+                    "{label}/{slot_base}: normal push did not update repo B"
+                );
+
+                // Strict mode: must exit 125 with zero writes to A or B.
+                let a_s_refs_before = root.git_ok(&a_strict, &git_bin, &["for-each-ref"]);
+                let a_s_objs_before = count_objects(&root, &git_bin, &a_strict);
+                let b_s_refs_before = root.git_ok(&b_strict, &git_bin, &["for-each-ref"]);
+                let b_s_objs_before = count_objects(&root, &git_bin, &b_strict);
+                write_rule(&a_strict, &b_strict);
+                assert_strict_fallback(&root, &w_strict, "git push origin main", &path_env, &env);
+                assert_eq!(
+                    root.git_ok(&a_strict, &git_bin, &["for-each-ref"]),
+                    a_s_refs_before,
+                    "{label}/{slot_base}: strict push mutated repo A refs"
+                );
+                assert_eq!(
+                    count_objects(&root, &git_bin, &a_strict),
+                    a_s_objs_before,
+                    "{label}/{slot_base}: strict push mutated repo A objects"
+                );
+                assert_eq!(
+                    root.git_ok(&b_strict, &git_bin, &["for-each-ref"]),
+                    b_s_refs_before,
+                    "{label}/{slot_base}: strict push mutated repo B refs"
+                );
+                assert_eq!(
+                    count_objects(&root, &git_bin, &b_strict),
+                    b_s_objs_before,
+                    "{label}/{slot_base}: strict push mutated repo B objects"
+                );
+            }
+        }
+
+        // 4. Rejecting `pre-push` hook configured via `core.hooksPath` in `missing/../sys`.
+        for pkind in ["missing", "blocker"] {
+            let (w_norm, a_norm, b_norm) =
+                root.init_push_fixture(&format!("hook-{pkind}-norm"), &git_bin);
+            let (w_strict, a_strict, b_strict) =
+                root.init_push_fixture(&format!("hook-{pkind}-strict"), &git_bin);
+            let hook_dir = root.path.join(format!("checks-{pkind}"));
+            fs::create_dir_all(&hook_dir).unwrap();
+            let count_file = root.path.join(format!("hook-count-{pkind}"));
+            let hook_script = hook_dir.join("pre-push");
+            fs::write(
+                &hook_script,
+                format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", count_file.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&hook_script, fs::Permissions::from_mode(0o755)).unwrap();
+            let sys_file = root.path.join(format!("sys-hook-{pkind}"));
+            fs::write(
+                &sys_file,
+                format!("[core]\n\thooksPath = {}\n", hook_dir.display()),
+            )
+            .unwrap();
+            let sys_val = if pkind == "missing" {
+                format!("{}/missing/../sys-hook-{pkind}", root.path.display())
+            } else {
+                format!("{}/../sys-hook-{pkind}", blocker.display())
+            };
+            let env = [("GIT_CONFIG_SYSTEM", sys_val.as_str())];
+
+            let a_refs_before = root.git_ok(&a_norm, &git_bin, &["for-each-ref"]);
+            let a_objs_before = count_objects(&root, &git_bin, &a_norm);
+            let out = root.rush(&w_norm, "git push origin main", &path_env, &env);
+            assert_eq!(
+                out.code, 1,
+                "{label}/hook-{pkind}: normal push should be rejected by pre-push hook, got code={} stdout={:?} stderr={:?}",
+                out.code, out.stdout, out.stderr
+            );
+            let count = fs::read_to_string(&count_file)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            assert_eq!(count, 1, "{label}/hook-{pkind}: hook must run exactly once");
+            assert_eq!(
+                root.git_ok(&a_norm, &git_bin, &["for-each-ref"]),
+                a_refs_before,
+                "{label}/hook-{pkind}: rejected push mutated repo A refs"
+            );
+            assert_eq!(
+                count_objects(&root, &git_bin, &a_norm),
+                a_objs_before,
+                "{label}/hook-{pkind}: rejected push mutated repo A objects"
+            );
+            assert_eq!(root.git_ok(&b_norm, &git_bin, &["for-each-ref"]), "");
+
+            let count_strict = root.path.join(format!("hook-count-{pkind}-strict"));
+            fs::write(
+                &hook_script,
+                format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", count_strict.display()),
+            )
+            .unwrap();
+            let a_s_refs_before = root.git_ok(&a_strict, &git_bin, &["for-each-ref"]);
+            let a_s_objs_before = count_objects(&root, &git_bin, &a_strict);
+            assert_strict_fallback(&root, &w_strict, "git push origin main", &path_env, &env);
+            assert!(
+                !count_strict.exists(),
+                "{label}/hook-{pkind}: strict fallback must not run hook"
+            );
+            assert_eq!(
+                root.git_ok(&a_strict, &git_bin, &["for-each-ref"]),
+                a_s_refs_before,
+                "{label}/hook-{pkind}: strict fallback mutated repo A refs"
+            );
+            assert_eq!(
+                count_objects(&root, &git_bin, &a_strict),
+                a_s_objs_before,
+                "{label}/hook-{pkind}: strict fallback mutated repo A objects"
+            );
+            assert_eq!(root.git_ok(&b_strict, &git_bin, &["for-each-ref"]), "");
+        }
+    }
+}
