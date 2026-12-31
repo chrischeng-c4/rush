@@ -140,6 +140,27 @@ Rusterm passes per-agent startup arguments (such as isolation flags and start ho
 - **Limits and errors:** at most 16 KiB total, 8 programs, 16 entries in `args`, `more.args` or `once_flags` (`args` and `more.args` entries at most 4 KiB, no NUL byte; `once_flags` entries must be standalone flags present in both `flags` and `args`), 64 entries in `flags`, `values` or `more.unless` (no empty string in `unless`), 8 commands, `words` in `0..=8`. Invalid UTF-8, invalid JSON (including non-standard numbers such as leading-zero `01`), duplicate keys anywhere, invalid names, limit breaches or wrong types ignore the whole variable silently.
 - **Per-program ignore:** a program that rush implements itself or guards (such as `git`, `gh`, `glab`, `rm`, `sudo`, builtins, in-process tools, shells, wrappers, `claude`), or an entry (or its `more` / `commands.<word>`) containing an unknown key, is ignored on its own without discarding other programs.
 
+### Leaving shims out of PATH for `agy`
+
+The macOS sandbox of `agy` 1.6.x does not allow executing Rush shims from `~/.<channel>/rush` unless the user's `~/.gemini/antigravity-cli/settings.json` allows reading both the shims folder and the real `rush` binary folder behind its symlinks ([#379](https://github.com/chrischeng-c4/rush/issues/379), matching Rusterm's rule for `wt exec`). Without those rules, `agy` picks up the `zsh` shim from `PATH` and commands fail with exit 71 (`sandbox-exec: execvp() … Operation not permitted`).
+
+- **When it applies:** only when an interactive Rush inside a new `RUSTERM_*` tab (`RUSTERM_SESSION_ID` is a whole number and `RUSTERM_SOCKET` is non-empty) starts the plain command name `agy` (after alias expansion) and `RUSH_SHIM_DIR` is non-empty. The settings file is read only when `agy` is actually being launched, and Rush never writes to it. Non-interactive paths (`rush -c`, scripts, `rush-agent`, `--agent-prefix`, shell shims) and legacy `HANGAR_*` tabs do nothing and do not read `agy`'s settings.
+- **Covered forms:** `agy`, `agy --conversation=…`, `agy --settings …`, `command agy`, temporary `PATH=… agy`, aliases expanding to `agy`, and functions invoking `agy` or `command agy`. Unlike `RUSTERM_AGENT_ARGS` injection, this check runs even when `RUSTERM_AGENT_ARGS` is absent or does not list `agy`, when `RUSTERM_AGENT_CONTEXT=0`, or when stdin/stdout are redirected or piped.
+- **Not covered forms:** paths containing `/` (such as `/opt/homebrew/bin/agy` or `./agy`), and `agy` started indirectly through another program (such as `env agy`, wrapper scripts, `sh -c agy`, or `xargs agy`).
+- **Decision rule (same as Rusterm):** Rush keeps `RUSH_SHIM_DIR` on `PATH` only when either:
+  1. `permissions.allow` covers both `RUSH_SHIM_DIR` and the real folder resolved from its symlinks (`zsh`, `rush`, `sh`, `bash`) via `read_file(...)` or `write_file(...)` (absolute path without `..`, or `*`, matched on path component boundaries), and no `permissions.deny` or `permissions.ask` `read_file(...)` rule matches or conservatively covers either folder (any `*`, `?`, `[`, `~`, relative path, or `..`); or
+  2. the sandbox is surely off (`enableTerminalSandbox: false`, `agentMode` present and not `"auto"`, and neither `--sandbox` nor `--mode` in the arguments before `--`).
+  Passing `--settings` or `--settings=` before `--`, a missing/unreadable/non-regular/oversized/non-UTF-8 settings file, invalid JSON, or unexpected field types all count as not allowed.
+- **Effect:** when not allowed, Rush removes every entry matching `RUSH_SHIM_DIR` (exact or canonical path) from `PATH` for that single `agy` process while preserving the order of all other entries, and if `SHELL` points into `RUSH_SHIM_DIR`, replaces it with `RUSH_LOGIN_SHELL` (when non-empty) or `/bin/zsh`. Rush itself, later commands, Claude Code, and Codex keep their `PATH` and `SHELL`.
+- **What is lost without the two rules:** when Rush leaves its shims out of `PATH`, commands run by `agy` do not go through Rush, so Rush's deletion guard does not apply to `agy`. To keep `agy` going through Rush inside its sandbox, add both rules to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` (example with a made-up home folder):
+
+  ```json
+  "read_file(/Users/alice/.rusterm/rush/shims)",
+  "read_file(/Users/alice/.rusterm/rush/bin)"
+  ```
+
+- **Differences from Rusterm:** Rush implements the rule locally with its own JSON parser (`crate::ipc::Json`) and `libc::open` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` plus `fstat` regular-file check) instead of depending on Rusterm crates or `serde_json`. The settings file size limit is 1 MiB. Rush checks the final `argv` after `#366` argument injection and honors command-scoped temporary assignments such as `PATH=… agy`.
+
 ## Import the state of an old installation
 
 ```sh
