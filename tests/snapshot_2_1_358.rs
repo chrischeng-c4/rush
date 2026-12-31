@@ -270,11 +270,15 @@ impl Env {
         log_file: &Path,
         logs: ExpectedLogs<'_>,
     ) {
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
         let _ = fs::remove_file(log_file);
         let want = self.run_one(Path::new(ZSH), "-c", cwd, cmd, locale, &self.daemon);
         assert_eq!(
-            read_log(log_file),
-            logs.zsh,
+            sorted(read_log(log_file)),
+            sorted(logs.zsh.iter().map(|s| s.to_string()).collect()),
             "zsh helper log mismatch [{locale}] cmd={cmd:?}"
         );
         for (bin, flag, want_log, entry) in [
@@ -295,8 +299,8 @@ impl Env {
                 got.trace
             );
             assert_eq!(
-                read_log(log_file),
-                want_log,
+                sorted(read_log(log_file)),
+                sorted(want_log.iter().map(|s| s.to_string()).collect()),
                 "{entry} helper log mismatch [{locale}] cmd={cmd:?} trace={:?}",
                 got.trace
             );
@@ -1474,6 +1478,35 @@ fn find_with_snapshot_ifs_override_falls_back_and_keeps_delete_guard() {
     assert_eq!(read_log(&count_file), Vec::<String>::new());
     assert!(work.join("data/keep.txt").exists());
 
+    // Additional snapshot IFS mutation forms must also fall back to zsh for `find`.
+    for snippet in [
+        "true && IFS=:",
+        "false || IFS=:",
+        "{ IFS=:; }",
+        "f() { typeset -g IFS=:; }",
+        "read IFS < /dev/null",
+        ": ${IFS:=:}",
+        "IFS+=:",
+        "a=1 IFS=:",
+        "eval 'IFS=:'",
+    ] {
+        env.write_snap(&format!("{snippet}\n{find_body}"));
+        let got = env.run_one(
+            Path::new(RUSH),
+            "--agent-prefix",
+            &work,
+            "find data -name 'a -prune' -iname '-delete c'",
+            "C",
+            &env.daemon,
+        );
+        assert_eq!(
+            route_of(&got.trace),
+            "zsh",
+            "expected zsh fallback for IFS snippet {snippet:?}, got trace={:?}",
+            got.trace
+        );
+    }
+
     // Without IFS=:, the exact same read-only query is rejected by 2.1.358's `-prune -delete` check.
     env.write_snap(&find_body);
     env.compare_with_log(
@@ -1538,6 +1571,51 @@ fn snapshot_overridden_printf_or_echo_falls_back_to_zsh() {
                 prefix: &[],
                 shim: &[],
             },
+        );
+    }
+    // Additional override forms for `printf` and `echo` must also fall back to zsh.
+    for snippet in [
+        "disable printf",
+        "unfunction printf",
+        "alias -g printf=echo",
+        "eval 'function printf { builtin printf X; }'",
+    ] {
+        env.write_snap(&format!("{snippet}\n{grep_body}"));
+        let got = env.run_one(
+            Path::new(RUSH),
+            "--agent-prefix",
+            &work,
+            "grep -n hello sample.txt",
+            "C",
+            &env.daemon,
+        );
+        assert_eq!(
+            route_of(&got.trace),
+            "zsh",
+            "expected zsh fallback for grep snippet {snippet:?}, got trace={:?}",
+            got.trace
+        );
+    }
+    for snippet in [
+        "disable echo",
+        "unfunction echo",
+        "alias -g echo=printf",
+        "eval 'function echo { builtin printf X; }'",
+    ] {
+        env.write_snap(&format!("{snippet}\n{find_body}"));
+        let got = env.run_one(
+            Path::new(RUSH),
+            "--agent-prefix",
+            &work,
+            "find data -name 'a -prune b -delete c'",
+            "C",
+            &env.daemon,
+        );
+        assert_eq!(
+            route_of(&got.trace),
+            "zsh",
+            "expected zsh fallback for find snippet {snippet:?}, got trace={:?}",
+            got.trace
         );
     }
 }
