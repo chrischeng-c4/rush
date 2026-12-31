@@ -2620,4 +2620,120 @@ bar
         );
         assert_eq!([missing, dangling], [(false, "config-file"); 2]);
     }
+
+    #[test]
+    fn system_config_no_system_files_exist_stays_native() {
+        use std::os::unix::fs::symlink;
+        let tmp = UnitTempDir::new("no-system-files");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::write(common.join("config"), "[user]\n\tname = Repo User\n").unwrap();
+
+        let global_cfg = tmp.path.join("global.cfg");
+        std::fs::write(&global_cfg, "[user]\n\temail = global@example.invalid\n").unwrap();
+        let missing_sys = tmp.path.join("no-such-system-gitconfig");
+
+        // 1. Homebrew synthetic prefix with missing <prefix>/etc/gitconfig.
+        let prefix = tmp.path.join("brew");
+        let cellar_git = prefix.join("Cellar/git/2.49.0/bin/git");
+        write_exec(&cellar_git);
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let brew_git = prefix.join("bin/git");
+        symlink("../Cellar/git/2.49.0/bin/git", &brew_git).unwrap();
+        let prefix_s = prefix.to_string_lossy().into_owned();
+        let prefixes = [prefix_s.as_str()];
+        let brew_ctx = SystemConfigContext {
+            is_macos: true,
+            xcode_select_link: &tmp.path.join("missing-link"),
+            apple_dev_roots: &[],
+            homebrew_prefixes: &prefixes,
+            allow_synthetic_apple: false,
+            ignore_process_env: true,
+        };
+        let brew_vars = [
+            (
+                "GIT_CONFIG_GLOBAL".to_string(),
+                global_cfg.to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+        ];
+        let brew_env = EnvView {
+            exported: &[],
+            temp: &brew_vars,
+            git_program: Some(&brew_git),
+        };
+        assert_eq!(
+            resolve_system_config_plan(&brew_git, &brew_env, &brew_ctx, false),
+            Ok(SystemConfigPlan {
+                builtin_layer: None,
+                default_system: prefix.join("etc/gitconfig"),
+            })
+        );
+        let brew_loaded = GitConfig::load_at_with_ctx(&common, &brew_env, None, Some(brew_ctx))
+            .expect("missing Homebrew system config must stay native");
+        assert_eq!(brew_loaded.get("user.name"), Some("Repo User"));
+        assert_eq!(brew_loaded.get("user.email"), Some("global@example.invalid"));
+
+        // 2. Apple synthetic developer dir with missing built-in gitconfig and missing main system file.
+        let dev = tmp.path.join("EmptyXcode.app/Contents/Developer");
+        write_exec(&dev.join("usr/bin/git"));
+        std::fs::write(
+            tmp.path.join("EmptyXcode.app/Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dev.join("Toolchains/XcodeDefault.xctoolchain")).unwrap();
+        std::fs::create_dir_all(dev.join("Platforms")).unwrap();
+        let xcode_link = tmp.path.join("xcode_select_link");
+        symlink(&dev, &xcode_link).unwrap();
+        let apple_ctx = SystemConfigContext {
+            is_macos: true,
+            xcode_select_link: &xcode_link,
+            apple_dev_roots: &[],
+            homebrew_prefixes: &[],
+            allow_synthetic_apple: false,
+            ignore_process_env: true,
+        };
+        let apple_vars = [
+            (
+                "GIT_CONFIG_GLOBAL".to_string(),
+                global_cfg.to_string_lossy().into_owned(),
+            ),
+            (
+                "GIT_CONFIG_SYSTEM".to_string(),
+                missing_sys.to_string_lossy().into_owned(),
+            ),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), String::new()),
+            ("DEVELOPER_DIR".to_string(), String::new()),
+            ("SDKROOT".to_string(), String::new()),
+        ];
+        let apple_env = EnvView {
+            exported: &[],
+            temp: &apple_vars,
+            git_program: Some(Path::new("/usr/bin/git")),
+        };
+        assert_eq!(
+            resolve_system_config_plan(Path::new("/usr/bin/git"), &apple_env, &apple_ctx, false),
+            Ok(SystemConfigPlan {
+                builtin_layer: Some(dev.join("usr/share/git-core/gitconfig")),
+                default_system: PathBuf::from("/etc/gitconfig"),
+            })
+        );
+        assert!(!dev.join("usr/share/git-core/gitconfig").exists());
+        assert!(!missing_sys.exists());
+        let apple_loaded = GitConfig::load_at_with_ctx(&common, &apple_env, None, Some(apple_ctx))
+            .expect("missing Apple built-in and main system config must stay native");
+        assert_eq!(apple_loaded.get("user.name"), Some("Repo User"));
+        assert_eq!(apple_loaded.get("user.email"), Some("global@example.invalid"));
+
+        // 3. Linux /usr/bin/git with missing main system config file.
+        let linux_ctx = SystemConfigContext {
+            is_macos: false,
+            ..apple_ctx
+        };
+        let linux_loaded = GitConfig::load_at_with_ctx(&common, &apple_env, None, Some(linux_ctx))
+            .expect("missing Linux system config must stay native");
+        assert_eq!(linux_loaded.get("user.name"), Some("Repo User"));
+        assert_eq!(linux_loaded.get("user.email"), Some("global@example.invalid"));
+    }
 }
