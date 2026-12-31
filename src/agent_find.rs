@@ -42,18 +42,13 @@ pub(crate) fn programs(text: &str, home: &str) -> Option<MatchedFind> {
     let executable = |word: &str| {
         let path = crate::agent::unquote_value(word)?;
         (path.starts_with('/')
-            && !path.contains(['\0', '\n', '\r', '@'])
+            && !path.contains(['\0', '\n', '\r'])
             && (word.starts_with('\'') || literal_path(word)))
         .then_some(path)
     };
     let paths = [executable(first)?, executable(second)?];
     for (template, reject_prune_delete) in [(TEMPLATE, false), (TEMPLATE_2_1_358, true)] {
-        let expected = template
-            .trim_end()
-            .replace("@HOME@", home)
-            .replace("@PARENT@", parent)
-            .replace("@CLAUDE1@", first)
-            .replace("@CLAUDE2@", second);
+        let expected = expand_template(template.trim_end(), home, parent, first, second);
         if body == expected || body == expected.replace(JOBS, "") {
             return Some(MatchedFind {
                 paths,
@@ -64,10 +59,38 @@ pub(crate) fn programs(text: &str, home: &str) -> Option<MatchedFind> {
     None
 }
 
+/// Single-pass template marker replacement so substituted values containing literal
+/// `@HOME@`, `@PARENT@`, `@CLAUDE1@`, or `@CLAUDE2@` are never re-scanned or double-replaced.
+fn expand_template(template: &str, home: &str, parent: &str, first: &str, second: &str) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(i) = rest.find('@') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let matched = [
+            ("@HOME@", home),
+            ("@PARENT@", parent),
+            ("@CLAUDE1@", first),
+            ("@CLAUDE2@", second),
+        ]
+        .into_iter()
+        .find_map(|(k, v)| after.strip_prefix(k).map(|r| (v, r)));
+        if let Some((v, r)) = matched {
+            out.push_str(v);
+            rest = r;
+        } else {
+            out.push('@');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn literal_path(s: &str) -> bool {
     s.starts_with('/')
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.-@".contains(&b))
 }
 
 /// Only literal roots and read-only predicates. Validate before any stage

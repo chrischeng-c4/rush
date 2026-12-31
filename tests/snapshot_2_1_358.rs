@@ -1853,14 +1853,17 @@ fn claude_version_path_with_at_and_marker_literals_in_find_and_grep() {
 
     for locale in LOCALES {
         env.compare(&work, "grep -c hello sample.txt", "rush", locale);
-        env.compare(&work, "find data -name 'a -prune b -delete c'", "rush", locale);
+        env.compare(
+            &work,
+            "find data -name 'a -prune b -delete c'",
+            "rush",
+            locale,
+        );
     }
 
     // Paths containing literal template markers `@HOME@` / `@CLAUDE2@` must NOT be
     // double-substituted during template expansion.
-    let marker_first = env
-        .home
-        .join("versions/2.1.358@HOME@and@CLAUDE2@/claude");
+    let marker_first = env.home.join("versions/2.1.358@HOME@and@CLAUDE2@/claude");
     let marker_second = env.home.join("versions/fallback@CLAUDE1@/claude");
     make_exec(&marker_first, &fake_multicall_script(Some(&count_file)));
     let m1 = marker_first.to_str().unwrap();
