@@ -27,11 +27,31 @@ const PRUNE_DELETE_ERR: &str =
 fn instantiate(tmpl: &str, home: &Path, claude1: &str, claude2: &str) -> String {
     let home_s = home.to_str().unwrap();
     let (parent, leaf) = home_s.rsplit_once('/').unwrap();
-    tmpl.replace("@HOME@", home_s)
-        .replace("@PARENT@", parent)
-        .replace("@BASE@", &format!("/{leaf}"))
-        .replace("@CLAUDE1@", claude1)
-        .replace("@CLAUDE2@", claude2)
+    let base = format!("/{leaf}");
+    let mut out = String::with_capacity(tmpl.len() + 256);
+    let mut rest = tmpl;
+    while let Some(i) = rest.find('@') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let matched = [
+            ("@HOME@", home_s),
+            ("@PARENT@", parent),
+            ("@BASE@", base.as_str()),
+            ("@CLAUDE1@", claude1),
+            ("@CLAUDE2@", claude2),
+        ]
+        .into_iter()
+        .find_map(|(k, v)| after.strip_prefix(k).map(|r| (v, r)));
+        if let Some((v, r)) = matched {
+            out.push_str(v);
+            rest = r;
+        } else {
+            out.push('@');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn quote(s: &str) -> String {
@@ -1808,6 +1828,82 @@ done"#,
         );
         assert!(!ft.contains("function not known"), "find trace={ft:?}");
     }
+}
+
+#[test]
+fn claude_version_path_with_at_and_marker_literals_in_find_and_grep() {
+    let env = Env::new("at-path-358");
+    let work = env.home.join("work");
+    fs::create_dir_all(work.join("data")).unwrap();
+    fs::write(work.join("sample.txt"), "hello\nworld\n").unwrap();
+    fs::write(work.join("data/one.txt"), "hello\n").unwrap();
+
+    // Realistic Claude Code 2.1.358 versioned bundle path containing `@`.
+    let helper_dir = env
+        .home
+        .join("versions/bundles/2.1.358@0123456789ab.cdef0123/claude.app/Contents/MacOS");
+    let helper = helper_dir.join("claude");
+    let count_file = env.tmp.join("helper-count");
+    make_exec(&helper, &fake_multicall_script(Some(&count_file)));
+    let helper_s = helper.to_str().unwrap();
+
+    let grep_body = instantiate(GREP_358, &env.home, helper_s, "/nonexistent/claude2");
+    let find_body = instantiate(FIND_358, &env.home, helper_s, "/nonexistent/claude2");
+    env.write_snap(&format!("{find_body}\n{grep_body}"));
+
+    for locale in LOCALES {
+        env.compare(&work, "grep -c hello sample.txt", "rush", locale);
+        env.compare(&work, "find data -name 'a -prune b -delete c'", "rush", locale);
+    }
+
+    // Paths containing literal template markers `@HOME@` / `@CLAUDE2@` must NOT be
+    // double-substituted during template expansion.
+    let marker_first = env
+        .home
+        .join("versions/2.1.358@HOME@and@CLAUDE2@/claude");
+    let marker_second = env.home.join("versions/fallback@CLAUDE1@/claude");
+    make_exec(&marker_first, &fake_multicall_script(Some(&count_file)));
+    let m1 = marker_first.to_str().unwrap();
+    let m2 = marker_second.to_str().unwrap();
+
+    // Real match where both `-x` and `exec` use the exact literal marker path.
+    let find_marker = instantiate(FIND_358, &env.home, m1, m2);
+    let grep_marker = instantiate(GREP_358, &env.home, m1, m2);
+    env.write_snap(&format!("{find_marker}\n{grep_marker}"));
+    env.compare(&work, "grep -c hello sample.txt", "rush", "C");
+    env.compare(&work, "find data -name 'a -prune b -delete c'", "rush", "C");
+
+    // Mutated body simulating double-substitution of `@CLAUDE2@` inside `first` must fall back.
+    let bad_find = find_marker.replacen(
+        &format!("exec -a bfs {m1}"),
+        &format!("exec -a bfs {}", m1.replace("@CLAUDE2@", m2)),
+        1,
+    );
+    assert_ne!(bad_find, find_marker);
+    env.write_snap(&bad_find);
+    let got_bad = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "find data -type f",
+        "C",
+        &env.daemon,
+    );
+    assert_eq!(route_of(&got_bad.trace), "zsh");
+
+    // Unquoted path containing a character requiring quoting (`;`) must still be rejected.
+    let bad_char = format!("{};evil", helper_s);
+    let bad_find_char = instantiate(FIND_358, &env.home, &bad_char, "/nonexistent/claude2");
+    env.write_snap(&bad_find_char);
+    let got_char = env.run_one(
+        Path::new(RUSH),
+        "--agent-prefix",
+        &work,
+        "find data -type f",
+        "C",
+        &env.daemon,
+    );
+    assert_eq!(route_of(&got_char.trace), "zsh");
 }
 
 #[test]
