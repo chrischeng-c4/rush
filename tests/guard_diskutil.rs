@@ -31,6 +31,10 @@ fn the_read_only_forms_run_with_their_arguments() {
                 "RAN diskutil info -plist /Volumes/rush-no-such\n",
             ),
             ("diskutil info -all", "RAN diskutil info -all\n"),
+            (
+                "diskutil info -plist -all",
+                "RAN diskutil info -plist -all\n",
+            ),
             ("diskutil apfs list", "RAN diskutil apfs list\n"),
             (
                 "diskutil apfs list -plist rush-no-such-disk",
@@ -94,6 +98,8 @@ fn every_other_form_stays_denied() {
         "diskutil -plist list",
         "diskutil apfs -plist list",
         "diskutil list -force",
+        "diskutil list --",
+        "diskutil info -",
         "diskutil info -force rush-no-such-disk",
         "diskutil apfs list -all",
         "diskutil list '' -x",
@@ -152,7 +158,11 @@ fn a_snapshot_with_aliases_is_no_reason() {
 #[test]
 fn a_text_that_runs_later_is_checked_when_it_runs() {
     let env = Env::new("diskutil-later");
-    env.denied(&["trap 'diskutil info \"-force\"' EXIT"]);
+    env.denied(&[
+        "trap 'diskutil info \"-force\"' EXIT",
+        "x=-force; trap 'diskutil info \"$x\"' EXIT",
+        "trap 'diskutil list' EXIT; typeset -i q=1",
+    ]);
     runs(
         &env,
         &ENTRIES,
@@ -184,8 +194,14 @@ fn a_command_string_is_denied() {
         "sh -c 'diskutil list'",
         "eval 'diskutil list'",
         "alias ll=ls; eval 'diskutil list'",
+        "alias -g list=eraseDisk; diskutil list rush-no-such-disk",
         "echo d | xargs -n1 sh -c 'diskutil list'",
         "env -S 'diskutil list'",
+        "sh <<EOF\ndiskutil list\nEOF",
+        "sh <<< 'diskutil list'",
+        "d=diskutil; $d eraseDisk rush-no-such-disk",
+        "d=diskutil; $d $(echo eraseDisk)",
+        "a=(1 2); d=diskutil; v=list; $d $v",
     ]);
 }
 
