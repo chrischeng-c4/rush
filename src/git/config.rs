@@ -2480,6 +2480,116 @@ bar
     }
 
     #[test]
+    fn system_config_homebrew_rejects_redirected_cellar_and_double_redirect() {
+        use std::os::unix::fs::symlink;
+        let tmp = UnitTempDir::new("brew-cellar-redirect");
+        let common = tmp.path.join("repo/.git");
+        std::fs::create_dir_all(&common).unwrap();
+
+        let q = tmp.path.join("q");
+        write_exec(&q.join("Cellar/git/2.49/bin/git"));
+        std::fs::create_dir_all(q.join("bin")).unwrap();
+        symlink("../Cellar/git/2.49/bin/git", q.join("bin/git")).unwrap();
+        std::fs::create_dir_all(q.join("etc")).unwrap();
+        std::fs::write(q.join("etc/gitconfig"), "[user]\n\tname = Q Brew\n").unwrap();
+
+        let check = |label: &str, p: &Path| {
+            let p_s = p.to_string_lossy().into_owned();
+            let prefixes = [p_s.as_str()];
+            let ctx = SystemConfigContext {
+                is_macos: true,
+                xcode_select_link: Path::new("/no/such/xcode_select_link"),
+                apple_dev_roots: &[],
+                homebrew_prefixes: &prefixes,
+                allow_synthetic_apple: false,
+                ignore_process_env: true,
+            };
+            let git_prog = p.join("bin/git");
+            for no_system in [false, true] {
+                let vars = [
+                    ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
+                    (
+                        "GIT_CONFIG_NOSYSTEM".to_string(),
+                        if no_system { "1" } else { "" }.to_string(),
+                    ),
+                ];
+                let env = EnvView {
+                    exported: &[],
+                    temp: &vars,
+                    git_program: Some(&git_prog),
+                };
+                assert_eq!(
+                    resolve_system_config_plan(&git_prog, &env, &ctx, no_system),
+                    Err("config-file"),
+                    "{label} (no_system={no_system}) must be rejected"
+                );
+                stage("command");
+                assert!(
+                    GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx)).is_none(),
+                    "{label} (no_system={no_system}) must fall back"
+                );
+                assert_eq!(crate::git::fallback::reason(), "config-file");
+            }
+        };
+
+        // 1. Double redirect: `P/bin -> Q/bin` AND `P/Cellar -> Q/Cellar`.
+        let p_double = tmp.path.join("p-double");
+        std::fs::create_dir_all(p_double.join("etc")).unwrap();
+        std::fs::write(p_double.join("etc/gitconfig"), "[user]\n\tname = Wrong P\n").unwrap();
+        symlink(q.join("bin"), p_double.join("bin")).unwrap();
+        symlink(q.join("Cellar"), p_double.join("Cellar")).unwrap();
+        check("double-redirect", &p_double);
+
+        // 2. Cellar-only redirect: real `P/bin`, `P/bin/git -> ../Cellar/git/2.49/bin/git`,
+        //    `P/Cellar -> Q/Cellar`.
+        let p_cellar = tmp.path.join("p-cellar");
+        std::fs::create_dir_all(p_cellar.join("bin")).unwrap();
+        std::fs::create_dir_all(p_cellar.join("etc")).unwrap();
+        std::fs::write(p_cellar.join("etc/gitconfig"), "[user]\n\tname = Wrong P\n").unwrap();
+        symlink("../Cellar/git/2.49/bin/git", p_cellar.join("bin/git")).unwrap();
+        symlink(q.join("Cellar"), p_cellar.join("Cellar")).unwrap();
+        check("cellar-redirect", &p_cellar);
+
+        // 3. `P/Cellar/git -> Q/Cellar/git`.
+        let p_cellar_git = tmp.path.join("p-cellar-git");
+        std::fs::create_dir_all(p_cellar_git.join("bin")).unwrap();
+        std::fs::create_dir_all(p_cellar_git.join("Cellar")).unwrap();
+        std::fs::create_dir_all(p_cellar_git.join("etc")).unwrap();
+        std::fs::write(
+            p_cellar_git.join("etc/gitconfig"),
+            "[user]\n\tname = Wrong P\n",
+        )
+        .unwrap();
+        symlink("../Cellar/git/2.49/bin/git", p_cellar_git.join("bin/git")).unwrap();
+        symlink(q.join("Cellar/git"), p_cellar_git.join("Cellar/git")).unwrap();
+        check("cellar-git-redirect", &p_cellar_git);
+
+        // 4. `P/Cellar/git/2.49 -> Q/Cellar/git/2.49`.
+        let p_ver = tmp.path.join("p-ver");
+        std::fs::create_dir_all(p_ver.join("bin")).unwrap();
+        std::fs::create_dir_all(p_ver.join("Cellar/git")).unwrap();
+        std::fs::create_dir_all(p_ver.join("etc")).unwrap();
+        std::fs::write(p_ver.join("etc/gitconfig"), "[user]\n\tname = Wrong P\n").unwrap();
+        symlink("../Cellar/git/2.49/bin/git", p_ver.join("bin/git")).unwrap();
+        symlink(q.join("Cellar/git/2.49"), p_ver.join("Cellar/git/2.49")).unwrap();
+        check("cellar-version-redirect", &p_ver);
+
+        // 5. `P/Cellar/git/2.49/bin/git -> Q/Cellar/git/2.49/bin/git`.
+        let p_leaf = tmp.path.join("p-leaf");
+        std::fs::create_dir_all(p_leaf.join("bin")).unwrap();
+        std::fs::create_dir_all(p_leaf.join("Cellar/git/2.49/bin")).unwrap();
+        std::fs::create_dir_all(p_leaf.join("etc")).unwrap();
+        std::fs::write(p_leaf.join("etc/gitconfig"), "[user]\n\tname = Wrong P\n").unwrap();
+        symlink("../Cellar/git/2.49/bin/git", p_leaf.join("bin/git")).unwrap();
+        symlink(
+            q.join("Cellar/git/2.49/bin/git"),
+            p_leaf.join("Cellar/git/2.49/bin/git"),
+        )
+        .unwrap();
+        check("cellar-leaf-redirect", &p_leaf);
+    }
+
+    #[test]
     fn system_config_nosystem_still_checks_homebrew_installation() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let tmp = UnitTempDir::new("brew-nosystem");
