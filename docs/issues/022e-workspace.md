@@ -10,9 +10,9 @@ gws 0.22.5 的 Discovery API 與 helper。
 
 ## 進度與限制
 
-所有服務與別名的指令樹由 Discovery 文件產生；所有 `GET` 方法、help、參數錯誤、`--params`、四種 `--format`、`--page-all`、`--output` 下載、`gws schema`、`gws generate-skills` 與 `sheets +read` 由 Rush 原生處理（[024 階段 c](024-gws-native.md#階段-c-的實作40)，與原版的差異也列在那裡）。access token 可用呼叫端的 `GOOGLE_WORKSPACE_CLI_TOKEN`；macOS 上沒有設定時，Rush 依原版順序讀取憑證並自行更新 token（[024 階段 a](024-gws-native.md)）。`gws auth` 的各子指令也由 Rush 處理。非 `GET` 方法、`--json`、`--upload`、清理設定、其他 helper 和 workflow 在 `PATH` 有原版時交回原 CLI；`PATH` 沒有原版時於 stderr 指出不支援的部分與需要原版 `gws` 並以 exit 3 結束（不回報 `command not found` / 127）。
+所有服務與別名的指令樹由 Discovery 文件產生；所有 Discovery 讀取與寫入方法（`GET`/`POST`/`PUT`/`PATCH`/`DELETE`，含 `--json`、`--dry-run`）、help、參數錯誤、`--params`、四種 `--format`、`--page-all`、`--output` 下載、`gws schema`、`gws generate-skills` 與 `sheets +read` 由 Rush 原生處理（[024 階段 c、d](024-gws-native.md#階段-d-的實作41)，與原版的差異也列在那裡）。access token 可用呼叫端的 `GOOGLE_WORKSPACE_CLI_TOKEN`；macOS 上沒有設定時，Rush 依原版順序讀取憑證並自行更新 token（[024 階段 a](024-gws-native.md)）。`gws auth` 的各子指令也由 Rush 處理。`--upload`、`--sanitize`（階段 d 第二批）與其他 helper 和 workflow（階段 e）在 `PATH` 有原版時交回原 CLI；`PATH` 沒有原版時於 stderr 指出不支援的部分與需要原版 `gws` 並以 exit 3 結束（不回報 `command not found` / 127）。
 
-寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。
+寫入送出後絕不自動重送，也不再交回原版 `gws` 重做。Rush 在自己處理的指令上遇到解不開的憑證時保留該檔案並報錯（exit 2）。
 
 原版 0.22.5 啟動時會載入從目前目錄往上找到的第一個 `.env`。Rush 不解析它：若內容出現 `GOOGLE_`、`GWS_`、proxy 或 CA／TLS 變數名稱（不分大小寫），或檔案無法讀取、不是一般檔案、超過 1 MiB，整個 `gws` 指令交回原 CLI。
 

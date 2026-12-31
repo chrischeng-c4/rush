@@ -227,12 +227,16 @@ mod imp {
                                 curl_client = CurlClient::new().ok();
                             }
                             let op = req.get_str("op").unwrap_or("");
-                            let resp = if matches!(op, "gws_read" | "kubectl_read" | "gcloud_read")
-                                && !crate::google::daemon_transport_supported()
+                            let resp = if matches!(
+                                op,
+                                "gws_read" | "gws_write" | "kubectl_read" | "gcloud_read"
+                            ) && !crate::google::daemon_transport_supported()
                             {
                                 crate::google::http::fallback()
                             } else if matches!(op, "gws_read" | "kubectl_read") {
                                 crate::google::handle_read(&req, curl_client.as_mut())
+                            } else if op == "gws_write" {
+                                crate::google::handle_write(&req, curl_client.as_mut())
                             } else if op == "gcloud_read" {
                                 gcloud::handle_gcloud_read(
                                     &req,
@@ -265,6 +269,16 @@ mod imp {
                                     1,
                                     String::new(),
                                     "rush: API result exceeds daemon response limit\n".into(),
+                                )
+                                .to_json_string();
+                            }
+                            // A write already ran: never return fallback; report status 0 so
+                            // the client does not retry or hand back to the original.
+                            if line.len() > ipc::RPC_LIMIT && op == "gws_write" {
+                                line = crate::google::http::result(
+                                    0,
+                                    String::new(),
+                                    "API result exceeds daemon response limit".into(),
                                 )
                                 .to_json_string();
                             }
@@ -1246,7 +1260,7 @@ mod imp {
                     false
                 }
                 "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
-                | "kubectl_read" | "gws_read" => {
+                | "kubectl_read" | "gws_read" | "gws_write" => {
                     // Detach fd from kqueue and hand off to worker pool so HTTP never blocks kqueue
                     kq_del_read(kq, fd);
                     self.clients.remove(&fd);
@@ -1389,7 +1403,7 @@ mod imp {
                     }
                 }
                 "gh_read" | "gh_write" | "gcloud_read" | "glab_read" | "glab_write"
-                | "kubectl_read" | "gws_read" => {
+                | "kubectl_read" | "gws_read" | "gws_write" => {
                     let reply_path = self.dir.join(reply_name);
                     self.gh_pool.submit(ReplyTarget::Fifo(reply_path), req);
                 }

@@ -533,9 +533,9 @@ fn workspace_methods_parameters_and_identity() {
         };
         assert_eq!(m.run(cmd).0, expected, "{cmd}")
     }
-    // A document which names another host, or no GET, sends nothing.
+    // A document which names another host, or an unsupported HTTP method, sends nothing.
     for (bad_doc, expected) in [
-        (doc.replace("GET", "POST"), 125),
+        (doc.replace("GET", "TRACE"), 5),
         (doc.replace("www.googleapis.com", "example.invalid"), 4),
     ] {
         fs::write(cache.join("drive_v3.json"), bad_doc).unwrap();

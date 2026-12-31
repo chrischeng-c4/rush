@@ -8,9 +8,9 @@
 
 這是「不為內建率重寫整套 CLI」的例外，只適用 `gws`。其他 CLI 仍依 [022](022-google-cli.md)。
 
-本文件是設計與計畫。階段 a（[#38](https://github.com/chrischeng-c4/rush/issues/38)，[PR #72](https://github.com/chrischeng-c4/rush/pull/72)）與階段 b（[#39](https://github.com/chrischeng-c4/rush/issues/39)，[PR #79](https://github.com/chrischeng-c4/rush/pull/79)）已完成；階段 c（[#40](https://github.com/chrischeng-c4/rush/issues/40)）的範圍見下方；階段 d 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
+本文件是設計與計畫。階段 a（[#38](https://github.com/chrischeng-c4/rush/issues/38)，[PR #72](https://github.com/chrischeng-c4/rush/pull/72)）、階段 b（[#39](https://github.com/chrischeng-c4/rush/issues/39)，[PR #79](https://github.com/chrischeng-c4/rush/pull/79)）與階段 c（[#40](https://github.com/chrischeng-c4/rush/issues/40)）已完成；階段 d（[#41](https://github.com/chrischeng-c4/rush/issues/41)）的設計與切分見下方；階段 e 之後尚未實作。指令的支援範圍以 [022e](022e-workspace.md) 為準。
 
-寫入類指令目前仍交給原版 `gws`；原版遇到解不開的憑證時可能把它刪掉。Rush 只在自己處理的指令上保留該檔案。這項限制持續到寫入改為原生處理（階段 d，[#41](https://github.com/chrischeng-c4/rush/issues/41)）。
+原版 `gws` 遇到解不開的憑證時可能把它刪掉；Rush 在自己處理的指令上保留該檔案並報錯（exit 2）。隨著階段 d 接手所有 Discovery 寫入方法，只有尚未實作的 helper／workflow（階段 e，[#42](https://github.com/chrischeng-c4/rush/issues/42)）與例外環境（proxy、自訂 CA、`.env`、`GOOGLE_WORKSPACE_CLI_LOG*`）仍交給原版。
 
 ## 階段
 
@@ -188,6 +188,37 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 | `generate-skills` 的 skill 目錄、`SKILL.md` 或索引是符號連結，或名稱含路徑分隔 | 照寫，可能落在目前目錄外 | 拒絕（exit 3） |
 | `--page-all` 第二頁以後大到無法轉成表格或 CSV | 照轉 | 保留前幾頁，回報錯誤（exit 5） |
 
+## 階段 d 的實作（#41）
+
+所有 Discovery 寫入方法（`POST`、`PUT`、`PATCH`、`DELETE`，含寄信與分享類方法）、`--json`、`--dry-run`、multipart 串流上傳（`--upload`、`--upload-content-type`）、串流下載（`--output`／`alt=media`）與 Model Armor 全域回應清理（`--sanitize` 與環境變數）由 Rush 原生處理。helpers 與 workflows 留給階段 e（[#42](https://github.com/chrischeng-c4/rush/issues/42)）。
+
+### 切分計畫
+
+階段 d 切為兩個各自可獨立審查的 PR，依賴前置錯誤訊息 PR（#387，Refs #43）：
+
+1. **d-1（核心寫入與單次送出保證）**：`--json` 解析與 Discovery schema 驗證、`POST`/`PUT`/`PATCH`/`DELETE`（含寄信 `gmail.users.messages.send`／`drafts`、分享 `drive.permissions.*` 等）、`--dry-run`、獨立 daemon RPC `gws_write`（不重試）、送出後不再回退原版、guard 可見性與 `RUSH_AGENT_COMPARE` 不重跑寫入測試。
+2. **d-2（串流上傳下載與 Model Armor）**：用戶端行程串流 multipart 上傳（`--upload`、`--upload-content-type`，O(64 KiB) 記憶體支援大於 16 MiB 檔案）、用戶端行程串流下載（解除 256 MiB 記憶體上限）、Model Armor 全域 `--sanitize`（`warn`／`block` 模式）。
+
+### 設計重點
+
+- **請求驗證與 `--dry-run`。** `--json` 解析為 JSON 後，依 Discovery 文件 `method.request.$ref` 對 `schemas` 驗證必填欄位、未知欄位、型別、陣列元素、巢狀物件、`$ref` 與 `enum`（對照 gws 0.22.5 `executor.rs`）；驗證失敗回 exit 3 且不送出任何 HTTP 請求。`--dry-run` 在本地完成 `--params`、`--json`、`--upload` 路徑與 URL 組裝後，輸出含 `body`、`dry_run`、`is_multipart_upload`、`method`、`query_params`、`url` 的結果（支援四種 `--format`），不送出 API 寫入。
+- **獨立寫入 RPC（`gws_write`）與單次送出保證。**
+  - 一般寫入（無 `--upload`、無 `--output` 且請求體不超過 `RPC_LIMIT / 2`）透過獨立 RPC `op: "gws_write"` 經 daemon 連線池發送；daemon 未啟動或 body 過大時改於用戶端行程單次送出。
+  - `curl_ffi` 對非 `GET`/`HEAD` 請求一律設定 `CURLOPT_FRESH_CONNECT = 1`（避免 libcurl 在過期 keep-alive 連線上自動重送）與 `CURLOPT_FOLLOWLOCATION = 0`（絕不跟隨重新導向）。
+  - **絕不自動重送**：遇到 `429`、`5xx`、逾時、斷線、daemon 回覆遺失或任何錯誤皆不自動重送；一旦開始送出，即使發生傳輸錯誤、逾時或回應過大無法轉表／CSV，也絕不回傳 `fallback` 或交回原版 `gws` 重做。結果不明（逾時、斷線、daemon 回覆遺失）時回報 exit 5 並於 stderr 附上 `WRITE_MAY_HAVE_HAPPENED` 提示。
+- **主機與憑證安全。** 沿用階段 c 的主機白名單：最終請求網址（含上傳的 `mediaUpload.protocols.simple.path` 與 Model Armor 的 `https://modelarmor.{location}.rep.googleapis.com/v1/...`）必須通過 `discovery::allowed`（限 `https://*.googleapis.com`，無使用者資訊與自訂埠號），否則在取得 token 前即停止（exit 4）。daemon 收到 `gws_write` 時再次驗證主機與 HTTP 動詞。token 與敏感欄位在錯誤訊息、daemon stats 與 debug log 一律遮蔽。
+- **上傳與下載在用戶端行程串流執行。**
+  - `--upload` 與 `--output` 皆以 `inside_cwd` 驗證路徑不得逸出目前目錄（含拒絕控制字元、危險 Unicode 與指向目錄外的符號連結）。
+  - multipart 上傳使用 `multipart/related; boundary=gws_boundary_<16 hex>`，依序串流 JSON metadata 與檔案內容並預先計算精確 `Content-Length`，經 libcurl `CURLOPT_READFUNCTION` 分塊讀取（O(64 KiB) 記憶體，可處理大於 16 MiB 的檔案）。MIME 優先序比照 gws 0.22.5：`--upload-content-type` > 檔名副檔名推斷 > metadata 的 `mimeType` > `application/octet-stream`（清掉控制字元防標頭注入）。
+  - 媒體下載改為邊收邊寫入目標檔（`O_NOFOLLOW`、`0600`、僅限一般檔案），不再受 256 MiB 記憶體緩衝上限限制。
+- **Model Armor（`--sanitize`）。** 支援 `--sanitize <TEMPLATE>` 與環境變數 `GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE`、`GOOGLE_WORKSPACE_CLI_SANITIZE_MODE`（`warn` 預設／`block`）。從 template 擷取 `location`（僅允許安全主機字元）並以 `https://www.googleapis.com/auth/cloud-platform` scope 的 token 呼叫 `POST https://modelarmor.{location}.rep.googleapis.com/v1/{template}:sanitizeUserPrompt`。`MATCH_FOUND` 且 `warn` 時於 stderr 印出警告並於 JSON 回應加入 `_sanitization`；`MATCH_FOUND` 且 `block` 時輸出 `{"error": "Content blocked by Model Armor", "sanitizationResult": ...}` 並以 exit 5 結束。依 2026-12-31 使用者決定，Model Armor API 失敗或缺少 token 時比照原版 0.22.5（fail-open：於 stderr 印出清理過的警告並保留原始回應）。
+- **guard 與 `RUSH_AGENT_COMPARE`。** 所有 `gws` 寫入路徑（直接執行、`--agent-prefix`、`zsh`/`bash`/`sh` shim、管線、命令替換）都經過 `guard::check` 與 `guard::deny_argv`（不繞過 guard）。依 2026-12-31 使用者決定，本階段先不在 `src/guard.rs` 新增 `gws` 專屬阻擋規則（避免與未合併 PR #375 衝突，若需要刪除阻擋規則另開後續 PR）。`RUSH_AGENT_COMPARE=1` 依 `rollout::is_strictly_readonly_program` 不包含 `gws`，絕不重跑寫入。
+- **與原版刻意不同或已知限制（階段 d）**：
+  - 測試環境未安裝原版 `gws`，階段 d 依 Apache-2.0 授權的 `googleworkspace/cli` v0.22.5 原始碼實作並以本機假服務驗證；錄製 golden 樣本待有原版環境時補齊。
+  - 上傳副檔名 MIME 推斷使用內建常見副檔名對照表（不新增第三方 crate），未列出的副檔名退回 metadata `mimeType` 或 `application/octet-stream`。
+  - Model Armor `location` 額外限制必須構成合法 `https://*.googleapis.com` 主機名稱，防止非預期字元導向其他主機。
+  - 寫入若因傳輸中斷或逾時導致結果不明，於 stderr 附加 Rush 的不確定狀態提示，且不自動重送。
+
 ## 威脅模型（概要）
 
 | 保護對象 | 要求 |
@@ -245,6 +276,11 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 1. **加密相依。** 為 `gws` 加入經審查的 Rust 加密 crate，放寬「唯一相依 `libc`」。理由：macOS 據目前所知沒有公開的 C API 可做 AES-256-GCM，不自行實作加密。
 2. **keychain 存取。** 與原版一樣讀 keychain，使用者授權一次。重新建置後可能再次詢問，階段 a 先用暫存 keychain 實測。
 3. **解不開的憑證。** Rush 保留檔案並報錯，不照原版刪除。理由：避免 Rush 自身的解密缺陷刪掉使用者的登入。這是刻意的差異。
+
+2026-12-31 使用者決定（階段 d，[#41](https://github.com/chrischeng-c4/rush/issues/41)）：
+
+4. **guard 與 `gws` 寫入。** 階段 d 先不在 `src/guard.rs` 新增 `gws` 專屬阻擋規則，避免與未合併 PR #375 衝突；確保所有 `gws` 寫入路徑經過既有 guard 檢查並補測試驗證，若需要 `gws` 刪除阻擋規則另開後續 PR。
+5. **Model Armor 失敗行為。** `--sanitize` 在 Model Armor API 失敗或無 token 時比照原版 0.22.5（fail-open：於 stderr 印出警告並保留原始回應），僅在 `MATCH_FOUND` 且 `mode=block` 時阻擋並回 exit 5。
 
 ## 待使用者決定
 
