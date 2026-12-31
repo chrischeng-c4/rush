@@ -4874,6 +4874,52 @@ mod tests {
     }
 
     #[test]
+    fn remove_resolves_symlinks_before_dotdot_and_denies_unresolvable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = remove_layout("sym-dotdot");
+        let repo = tmp.join("repo");
+        let outside_deep = tmp.join("outside/a/b");
+        let unreadable = tmp.join("unreadable");
+        std::fs::create_dir_all(&outside_deep).unwrap();
+        std::fs::create_dir_all(&unreadable).unwrap();
+        std::fs::write(unreadable.join("inner"), "keep").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        std::os::unix::fs::symlink(&outside_deep, repo.join("deep")).unwrap();
+        std::os::unix::fs::symlink(repo.join("loop_b"), repo.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink(repo.join("loop_a"), repo.join("loop_b")).unwrap();
+        std::os::unix::fs::symlink(&unreadable, repo.join("unreadable_link")).unwrap();
+
+        // Actual resolution: deep -> outside/a/b, ../../../repo -> Git root (Deny).
+        let v = remove_verdict(&repo, &["rm", "-r", "deep/../../../repo"]);
+        assert!(matches!(v, Verdict::Deny(_)), "deep/../../../repo: {v:?}");
+
+        // Symlink loop followed by slash, child, or `..` must be denied.
+        for target in ["loop_a/", "loop_a/foo", "loop_a/../foo"] {
+            let v = remove_verdict(&repo, &["rm", "-r", target]);
+            assert!(matches!(v, Verdict::Deny(_)), "{target}: {v:?}");
+        }
+        // Unfollowed loop link itself removes only the link.
+        assert!(matches!(
+            remove_verdict(&repo, &["rm", "loop_a"]),
+            Verdict::Allow
+        ));
+
+        // Unreadable directory (or symlink to it) must be denied.
+        for target in [
+            unreadable.join("inner").to_string_lossy().into_owned(),
+            "unreadable_link/inner".to_string(),
+            "unreadable_link/../foo".to_string(),
+        ] {
+            let v = remove_verdict(&repo, &["rm", "-r", &target]);
+            assert!(matches!(v, Verdict::Deny(_)), "{target}: {v:?}");
+        }
+
+        let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn remove_treats_dash_words_after_an_operand_as_paths() {
         let tmp = remove_layout("dash");
         let repo = tmp.join("repo");
