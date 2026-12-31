@@ -182,7 +182,7 @@ token 快取已用原版 0.22.5 的樣本確認（`tests/fixtures/google/gws-aut
 | 網路或 Discovery 連線失敗 | 訊息含 Rust HTTP 函式庫的錯誤鏈 | exit code 相同，訊息是 Rush 的文字 |
 | Discovery 指向非 Google 主機 | 照送 | 停止（exit 4） |
 | stdout 是終端機（資料、`schema`、help） | 原樣輸出控制字元與雙向控制符號 | 移除 |
-| `--output`／預設下載檔 | 整個檔案串流，沒有大小與時間上限 | 先讀進記憶體，上限 256 MiB、30 秒（`curl_ffi` 目前的限制）；超過交回原版 |
+| `--output`／預設下載檔 | 整個檔案串流，沒有大小與時間上限 | 階段 d 改為用戶端行程串流寫入（不再有 256 MiB／30 秒上限） |
 | 下載檔權限 | 新檔依 `umask`，既有檔案不變 | 一律 0600；目的地不是一般檔案時拒絕 |
 | 下載目的地是符號連結 | 寫到連結目標 | 拒絕（exit 3） |
 | `generate-skills` 的 skill 目錄、`SKILL.md` 或索引是符號連結，或名稱含路徑分隔 | 照寫，可能落在目前目錄外 | 拒絕（exit 3） |
