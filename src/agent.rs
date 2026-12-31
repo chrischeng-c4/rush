@@ -994,10 +994,22 @@ fn build_index(text: &str, home: &str) -> Index {
     let count = |name: &str| idx.names.split('\n').filter(|n| *n == name).count();
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
+    let raw_grep = known_grep_function(text, home);
+    let raw_find = if idx.has_func("find") && count("find") == 1 {
+        crate::agent_find::programs(text, home)
+    } else {
+        None
+    };
+    let skip_grep = raw_grep.is_some();
+    let skip_find = raw_find.is_some();
+    let mentions_printf = snapshot_mentions_word(text, "printf", skip_grep, skip_find);
+    let mentions_echo = snapshot_mentions_word(text, "echo", skip_grep, skip_find);
+    let mentions_ifs = snapshot_mentions_word(text, "IFS", skip_grep, skip_find);
     // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then.
-    // `function grep` calls `printf` for guard/skip messages, so fall back if it is overridden.
-    let matched_grep = known_grep_function(text, home).filter(|_| {
-        aliases <= 1 && count("grep") == aliases + 1 && count("printf") == 0 && !sets_pipefail(text)
+    // `function grep` calls `printf` for guard/skip messages, so fall back if `printf`
+    // is overridden or manipulated anywhere outside the known functions.
+    let matched_grep = raw_grep.filter(|_| {
+        aliases <= 1 && count("grep") == aliases + 1 && !mentions_printf && !sets_pipefail(text)
     });
     let mut programs = matched_grep.as_ref().map(|(p, _)| p.clone());
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
@@ -1013,13 +1025,8 @@ fn build_index(text: &str, home: &str) -> Index {
     }
     let mut find_reject_prune_delete = false;
     // `function find` calls `echo` / `printf` for messages and joins `$*` using `IFS`.
-    if idx.has_func("find")
-        && count("find") == 1
-        && count("echo") == 0
-        && count("printf") == 0
-        && !sets_ifs(text)
-    {
-        if let Some(matched) = crate::agent_find::programs(text, home) {
+    if !mentions_echo && !mentions_printf && !mentions_ifs {
+        if let Some(matched) = raw_find {
             if programs.as_ref().is_none_or(|p| p == &matched.paths) {
                 programs = Some(matched.paths);
                 find_reject_prune_delete = matched.reject_prune_delete;
@@ -1121,7 +1128,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 14 {} {} {} {} {} {home}",
+        "rush-agent-index 15 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -2454,32 +2461,43 @@ fn sets_pipefail(text: &str) -> bool {
         })
 }
 
-/// Conservatively detect snapshots that assign, export, declare, or unset `IFS`,
-/// so `find`'s `$*`-based `-prune`/`-delete` check falls back to zsh.
-fn sets_ifs(text: &str) -> bool {
-    text.lines().any(|line| {
+/// Conservatively detect whether a standalone identifier (`word`) appears anywhere
+/// in the snapshot outside comment lines and verified `function grep` / `function find`
+/// blocks. Used to fall back to zsh whenever `IFS`, `printf`, or `echo` may be altered
+/// by assignments, `typeset -g`, `read`, `${IFS:=...}`, `&&`/`||`, `alias -g`,
+/// `disable`, `unfunction`, `eval`, etc.
+fn snapshot_mentions_word(text: &str, word: &str, skip_grep: bool, skip_find: bool) -> bool {
+    let mut in_known = false;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let w = word.as_bytes();
+    for line in text.lines() {
+        if in_known {
+            if line == "}" {
+                in_known = false;
+            }
+            continue;
+        }
+        if (skip_grep && line == "function grep {") || (skip_find && line == "function find {") {
+            in_known = true;
+            continue;
+        }
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            return false;
+            continue;
         }
-        for seg in trimmed.split(';') {
-            let mut toks = seg.split_whitespace();
-            let Some(first) = toks.next() else {
-                continue;
-            };
-            if first.starts_with("IFS=") {
-                return true;
-            }
-            if matches!(
-                first,
-                "export" | "typeset" | "declare" | "local" | "readonly" | "unset"
-            ) && toks.any(|t| t == "IFS" || t.starts_with("IFS="))
-            {
-                return true;
-            }
+        let bytes = line.as_bytes();
+        if bytes.len() >= w.len()
+            && line.match_indices(word).any(|(i, _)| {
+                let before_ok = i == 0 || !is_ident(bytes[i - 1]);
+                let after = i + w.len();
+                let after_ok = after == bytes.len() || !is_ident(bytes[after]);
+                before_ok && after_ok
+            })
+        {
+            return true;
         }
-        false
-    })
+    }
+    false
 }
 
 /// `set` with these arguments can turn on `pipefail`: the name is there, or an argument
