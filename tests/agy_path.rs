@@ -1040,3 +1040,113 @@ fn settings_file_is_never_written_and_unreadable_leaves_out_rush() {
         stripped_path
     );
 }
+
+#[test]
+fn settings_symlink_is_followed_for_allow_and_rejected_when_non_regular() {
+    let d = TempDir::new("settings-symlink");
+    let (rush_root, shims, _alias, _real) = d.setup_shims();
+    d.add_env_recorder("bin", "agy");
+    let bin = d.path.join("bin");
+    let local_bin = d.path.join(".local/bin");
+    let full_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let stripped_path = format!("{}:/usr/bin:/bin:{}", bin.display(), local_bin.display());
+    let shims_str = shims.to_str().unwrap();
+    let vars = [
+        &NEW_TAB[..],
+        &[("PATH", full_path.as_str()), ("RUSH_SHIM_DIR", shims_str)],
+    ]
+    .concat();
+
+    let settings = d.path.join(".gemini/antigravity-cli/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let target = d.path.join("real-settings.json");
+    let allow_both = format!(
+        r#"{{"permissions":{{"allow":["read_file({})"]}}}}"#,
+        rush_root.display()
+    );
+    fs::write(&target, &allow_both).unwrap();
+    symlink(&target, &settings).unwrap();
+
+    let calls1 = run_interactive(&d, &vars, &["agy"]);
+    assert_eq!(
+        parse_path_from_line(calls1.lines().last().unwrap()),
+        full_path,
+        "symlink to allowing settings must keep shims so deletion guard stays active"
+    );
+
+    fs::write(&target, "{}").unwrap();
+    let calls2 = run_interactive(&d, &vars, &["agy"]);
+    assert_eq!(
+        parse_path_from_line(calls2.lines().last().unwrap()),
+        stripped_path,
+        "symlink to empty settings must leave out shims"
+    );
+
+    fs::remove_file(&settings).unwrap();
+    symlink(d.path.join("missing.json"), &settings).unwrap();
+    let calls3 = run_interactive(&d, &vars, &["agy"]);
+    assert_eq!(
+        parse_path_from_line(calls3.lines().last().unwrap()),
+        stripped_path,
+        "broken symlink must leave out shims"
+    );
+}
+
+#[test]
+fn forked_subshells_from_interactive_shell_strip_shims() {
+    let d = TempDir::new("subshells");
+    let (_root, shims, _alias, _real) = d.setup_shims();
+    d.add_env_recorder("bin", "agy");
+    let bin = d.path.join("bin");
+    let local_bin = d.path.join(".local/bin");
+    let full_path = format!(
+        "{}:{}:/usr/bin:/bin:{}",
+        shims.display(),
+        bin.display(),
+        local_bin.display()
+    );
+    let stripped_path = format!("{}:/usr/bin:/bin:{}", bin.display(), local_bin.display());
+    let shims_str = shims.to_str().unwrap();
+    let vars = [
+        &NEW_TAB[..],
+        &[("PATH", full_path.as_str()), ("RUSH_SHIM_DIR", shims_str)],
+    ]
+    .concat();
+
+    let calls = run_interactive(
+        &d,
+        &vars,
+        &[
+            "agy &",
+            "wait",
+            "(agy)",
+            "(cd . && agy)",
+            "{ agy; } | cat",
+            "f() { agy; }",
+            "f | cat",
+            "echo before_extra",
+            "/usr/bin/time agy",
+        ],
+    );
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 6, "calls={calls:?}");
+    for (i, label) in [
+        "agy &",
+        "(agy)",
+        "(cd . && agy)",
+        "{ agy; } | cat",
+        "f | cat",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(parse_path_from_line(lines[i]), stripped_path, "{label}");
+    }
+    // `/usr/bin/time agy` is an indirect launch through an external binary.
+    assert_eq!(parse_path_from_line(lines[5]), full_path, "/usr/bin/time agy");
+}

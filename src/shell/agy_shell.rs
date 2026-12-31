@@ -811,7 +811,132 @@ mod tests {
         let made = Command::new("/usr/bin/mkfifo").arg(&file).status().unwrap();
         assert!(made.success());
         assert_eq!(read_settings(&home), None);
+
+        fs::remove_file(&file).unwrap();
+        let target_allow = home.join("allow-settings.json");
+        let allow_json = format!(r#"{{"permissions":{{"allow":["read_file({SHIMS})","read_file({REAL})"]}}}}"#);
+        fs::write(&target_allow, &allow_json).unwrap();
+        symlink(&target_allow, &file).unwrap();
+        assert_eq!(read_settings(&home).as_deref(), Some(allow_json.as_str()));
+        assert_eq!(
+            decide(read_settings(&home).as_deref(), &[], Path::new(SHIMS), Path::new(REAL)),
+            Decision::KeepRush
+        );
+
+        fs::remove_file(&file).unwrap();
+        let target_deny = home.join("deny-settings.json");
+        fs::write(&target_deny, "{}").unwrap();
+        symlink(&target_deny, &file).unwrap();
+        assert_eq!(read_settings(&home).as_deref(), Some("{}"));
+        assert_eq!(
+            decide(read_settings(&home).as_deref(), &[], Path::new(SHIMS), Path::new(REAL)),
+            Decision::LeaveOutRush
+        );
+
+        fs::remove_file(&file).unwrap();
+        symlink(home.join("does-not-exist.json"), &file).unwrap();
+        assert_eq!(read_settings(&home), None);
+
+        fs::remove_file(&file).unwrap();
+        let fifo_target = home.join("settings-target.fifo");
+        let made = Command::new("/usr/bin/mkfifo").arg(&fifo_target).status().unwrap();
+        assert!(made.success());
+        symlink(&fifo_target, &file).unwrap();
+        assert_eq!(read_settings(&home), None);
+
+        fs::remove_file(&file).unwrap();
+        let dir_target = home.join("settings-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        symlink(&dir_target, &file).unwrap();
+        assert_eq!(read_settings(&home), None);
+
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn duplicate_keys_use_last_value_at_every_level() {
+        let shims = Path::new(SHIMS);
+        let real = Path::new(REAL);
+        let cases: Vec<(&str, &str, Decision)> = vec![
+            (
+                "enableTerminalSandbox false then true",
+                r#"{"enableTerminalSandbox":false,"agentMode":"plan","enableTerminalSandbox":true}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "enableTerminalSandbox true then false",
+                r#"{"enableTerminalSandbox":true,"agentMode":"plan","enableTerminalSandbox":false}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "agentMode auto then plan",
+                r#"{"enableTerminalSandbox":false,"agentMode":"auto","agentMode":"plan"}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "agentMode plan then auto",
+                r#"{"enableTerminalSandbox":false,"agentMode":"plan","agentMode":"auto"}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "permissions deny then allow both",
+                r#"{"permissions":{},"permissions":{"allow":["read_file(*)"]}}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "permissions allow both then empty",
+                r#"{"permissions":{"allow":["read_file(*)"]},"permissions":{}}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "permissions wrong type then valid",
+                r#"{"permissions":"bad","permissions":{"allow":["read_file(*)"]}}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "permissions valid then wrong type",
+                r#"{"permissions":{"allow":["read_file(*)"]},"permissions":"bad"}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "allow empty then wildcard",
+                r#"{"permissions":{"allow":[],"allow":["read_file(*)"]}}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "allow wildcard then empty",
+                r#"{"permissions":{"allow":["read_file(*)"],"allow":[]}}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "deny blocking then empty",
+                r#"{"permissions":{"allow":["read_file(*)"],"deny":["read_file(*)"],"deny":[]}}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "deny empty then blocking",
+                r#"{"permissions":{"allow":["read_file(*)"],"deny":[],"deny":["read_file(*)"]}}"#,
+                Decision::LeaveOutRush,
+            ),
+            (
+                "ask blocking then empty",
+                r#"{"permissions":{"allow":["read_file(*)"],"ask":["read_file(*)"],"ask":[]}}"#,
+                Decision::KeepRush,
+            ),
+            (
+                "ask empty then blocking",
+                r#"{"permissions":{"allow":["read_file(*)"],"ask":[],"ask":["read_file(*)"]}}"#,
+                Decision::LeaveOutRush,
+            ),
+        ];
+
+        for (label, settings, expected) in cases {
+            assert_eq!(
+                decide(Some(settings), &[], shims, real),
+                expected,
+                "case: {label}"
+            );
+        }
     }
 
     #[test]
