@@ -52,8 +52,10 @@ struct MatrixEnv {
 impl MatrixEnv {
     fn new(tag: &str) -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let raw_root =
-            std::env::temp_dir().join(format!("rush-guard-matrix-{}-{tag}-{n}", std::process::id()));
+        let raw_root = std::env::temp_dir().join(format!(
+            "rush-guard-matrix-{}-{tag}-{n}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&raw_root);
         std::fs::create_dir_all(&raw_root).unwrap();
         let root = std::fs::canonicalize(&raw_root).unwrap();
@@ -191,13 +193,7 @@ impl MatrixEnv {
         s.lines().map(|l| l.to_string()).collect()
     }
 
-    fn run(
-        &self,
-        entry: Entry,
-        cwd: &Path,
-        home: &Path,
-        cmd: &str,
-    ) -> (i32, String, Vec<String>) {
+    fn run(&self, entry: Entry, cwd: &Path, home: &Path, cmd: &str) -> (i32, String, Vec<String>) {
         self.clear_log();
         let bin_path = rush_bin();
         let mut c = common::command(&bin_path);
@@ -667,28 +663,44 @@ fn guard_path_resolution_matrix() {
             name: "missing_tail_in_trash",
             cwd: env.repo.clone(),
             home: env.home.clone(),
-            target: env.trash.join("no_such_dir/no_such_file").display().to_string(),
+            target: env
+                .trash
+                .join("no_such_dir/no_such_file")
+                .display()
+                .to_string(),
             expect: Expect::Deny,
         },
         Case {
             name: "missing_tail_in_outside",
             cwd: env.repo.clone(),
             home: env.home.clone(),
-            target: env.outside.join("no_such_dir/no_such_file").display().to_string(),
+            target: env
+                .outside
+                .join("no_such_dir/no_such_file")
+                .display()
+                .to_string(),
             expect: Expect::Allow,
         },
         Case {
             name: "raw_home_missing_trash_canon_target",
             cwd: env.repo.clone(),
             home: env.raw_home_no_trash.clone(),
-            target: env.home_no_trash.join(".Trash/missing").display().to_string(),
+            target: env
+                .home_no_trash
+                .join(".Trash/missing")
+                .display()
+                .to_string(),
             expect: Expect::Deny,
         },
         Case {
             name: "canon_home_missing_trash_raw_target",
             cwd: env.repo.clone(),
             home: env.home_no_trash.clone(),
-            target: env.raw_home_no_trash.join(".Trash/missing").display().to_string(),
+            target: env
+                .raw_home_no_trash
+                .join(".Trash/missing")
+                .display()
+                .to_string(),
             expect: Expect::Deny,
         },
         Case {
