@@ -961,7 +961,7 @@ pub fn run_single_buffer(args: &GrepArgs, name: &str, data: &[u8]) -> Result<i32
 
 /// Runs the search and returns its status, or the reason why zsh runs it. Nothing is
 /// written before a reason is returned.
-pub fn run(args: &GrepArgs, child: &mut Child) -> Result<i32, Zsh> {
+pub fn run(args: &GrepArgs, opt_guard: bool, child: &mut Child) -> Result<i32, Zsh> {
     let stdout = output_file(1)?;
     output_file(2)?;
     let query = Query::new(args)?;
@@ -995,7 +995,7 @@ pub fn run(args: &GrepArgs, child: &mut Child) -> Result<i32, Zsh> {
         written: false,
     };
     let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        search(&printer, &walk, stdout, &mut out, child)
+        search(&printer, &walk, stdout, opt_guard, &mut out, child)
     }));
     let status = status.unwrap_or_else(|panic| {
         if !out.written {
@@ -1013,9 +1013,20 @@ fn search(
     printer: &Printer,
     walk: &Walk,
     stdout: Option<(u64, u64)>,
+    opt_guard: bool,
     out: &mut Output,
     child: &mut Child,
 ) -> Result<i32, Zsh> {
+    // Under Claude Code 2.1.358's option guard, verify before writing any output
+    // that single-file delegation flags (e.g. added `-H`, `-h`, `-c`) will not
+    // collide with files in `.`. If they could, let zsh run the original command.
+    if opt_guard {
+        let call = printer.child_args("x");
+        let refs: Vec<&str> = call[..call.len() - 1].iter().map(String::as_str).collect();
+        if crate::agent::grep_opt_guard_collision(&refs).is_some() {
+            return Err("a generated flag collides with a file name");
+        }
+    }
     let args = printer.args;
     let mode = printer.mode;
     // no messages about files with -q and -s

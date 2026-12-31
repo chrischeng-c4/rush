@@ -994,9 +994,11 @@ fn build_index(text: &str, home: &str) -> Index {
     let count = |name: &str| idx.names.split('\n').filter(|n| *n == name).count();
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
-    // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then
-    let matched_grep = known_grep_function(text, home)
-        .filter(|_| aliases <= 1 && count("grep") == aliases + 1 && !sets_pipefail(text));
+    // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then.
+    // `function grep` calls `printf` for guard/skip messages, so fall back if it is overridden.
+    let matched_grep = known_grep_function(text, home).filter(|_| {
+        aliases <= 1 && count("grep") == aliases + 1 && count("printf") == 0 && !sets_pipefail(text)
+    });
     let mut programs = matched_grep.as_ref().map(|(p, _)| p.clone());
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
     if let Some((_, ver)) = matched_grep {
@@ -1010,7 +1012,13 @@ fn build_index(text: &str, home: &str) -> Index {
         }
     }
     let mut find_reject_prune_delete = false;
-    if idx.has_func("find") && count("find") == 1 {
+    // `function find` calls `echo` / `printf` for messages and joins `$*` using `IFS`.
+    if idx.has_func("find")
+        && count("find") == 1
+        && count("echo") == 0
+        && count("printf") == 0
+        && !sets_ifs(text)
+    {
         if let Some(matched) = crate::agent_find::programs(text, home) {
             if programs.as_ref().is_none_or(|p| p == &matched.paths) {
                 programs = Some(matched.paths);
@@ -1113,7 +1121,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 13 {} {} {} {} {} {home}",
+        "rush-agent-index 14 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -1284,18 +1292,45 @@ fn lookup_grep_version(hash: u64) -> Option<&'static KnownGrepVersion> {
 
 /// The hash of the lines of the function, from `function grep {` to `}`. The path of the
 /// `claude` program and the home directory are not part of it.
+///
+/// Only the exact tested program word from each `-x` branch may be normalized on the
+/// corresponding `ugrep` lines; any extra option, reordered flag, swapped program, or
+/// extra `-x` branch fails verification and returns `None`.
 fn grep_function_hash(body: &[&str], home: &str) -> Option<u64> {
     let cut = home.rfind('/').filter(|i| *i > 0 && *i + 1 < home.len())?;
     let (parent, base) = (&home[..cut], format!("{}/", &home[cut..]));
+    let mut tested: [Option<&str>; 2] = [None, None];
+    let mut branch: Option<usize> = None;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for line in body {
-        let norm = if (line.starts_with("  if [[ -x ") || line.starts_with("  elif [[ -x "))
-            && line.ends_with(" ]]; then")
-        {
+        let norm = if let Some(rest) = line.strip_prefix("  if [[ -x ") {
+            let word = rest.strip_suffix(" ]]; then")?;
+            if tested[0].is_some() || tested[1].is_some() {
+                return None;
+            }
+            if !unquote_value(word).is_some_and(|p| p.starts_with('/')) {
+                return None;
+            }
+            tested[0] = Some(word);
+            branch = Some(0);
+            "X".to_string()
+        } else if let Some(rest) = line.strip_prefix("  elif [[ -x ") {
+            let word = rest.strip_suffix(" ]]; then")?;
+            if tested[0].is_none() || tested[1].is_some() {
+                return None;
+            }
+            if !unquote_value(word).is_some_and(|p| p.starts_with('/')) {
+                return None;
+            }
+            tested[1] = Some(word);
+            branch = Some(1);
             "X".to_string()
         } else if let Some(u) = line.find("ugrep ") {
+            let expected = tested[branch?]?;
             match line.find(UGREP_FLAGS) {
-                Some(f) if f > u => format!("{}@{}", &line[..u + 6], &line[f..]),
+                Some(f) if f > u + 6 && &line[u + 6..f] == expected => {
+                    format!("{}@{}", &line[..u + 6], &line[f..])
+                }
                 _ => return None,
             }
         } else if line.contains("ugrep") {
@@ -1308,6 +1343,9 @@ fn grep_function_hash(body: &[&str], home: &str) -> Option<u64> {
         for b in norm.bytes().chain(std::iter::once(b'\n')) {
             h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
         }
+    }
+    if tested[0].is_none() || tested[1].is_none() {
+        return None;
     }
     Some(h)
 }
@@ -2161,7 +2199,9 @@ pub fn grep_run(
     if std::env::var_os("GREP_OPTIONS").is_some() {
         return zsh("GREP_OPTIONS");
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent_grep::run(&a, child))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        agent_grep::run(&a, opt_guard, child)
+    })) {
         Ok(Ok(status)) => GrepRun::Ran(status),
         Ok(Err(why)) => zsh(why),
         Err(_) => zsh("internal panic in agent_grep"),
@@ -2412,6 +2452,34 @@ fn sets_pipefail(text: &str) -> bool {
             l.split(|c: char| c.is_whitespace() || c == ';')
                 .any(is_pipefail)
         })
+}
+
+/// Conservatively detect snapshots that assign, export, declare, or unset `IFS`,
+/// so `find`'s `$*`-based `-prune`/`-delete` check falls back to zsh.
+fn sets_ifs(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        for seg in trimmed.split(';') {
+            let mut toks = seg.split_whitespace();
+            let Some(first) = toks.next() else {
+                continue;
+            };
+            if first.starts_with("IFS=") {
+                return true;
+            }
+            if matches!(
+                first,
+                "export" | "typeset" | "declare" | "local" | "readonly" | "unset"
+            ) && toks.any(|t| t == "IFS" || t.starts_with("IFS="))
+            {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// `set` with these arguments can turn on `pipefail`: the name is there, or an argument

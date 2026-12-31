@@ -468,21 +468,27 @@ fn grep_2_1_358_option_filename_collision_parity_and_old_regression() {
     let fuse_dirty = env.tmp.join("fuse-dirty");
     for (dir, fuse_file) in [(&clean, &fuse_clean), (&dirty, &fuse_dirty)] {
         let _ = fs::remove_file(fuse_file);
-        let out = common::command(RUSH)
-            .args([
-                "--agent-prefix",
-                "-c",
-                &format!(
-                    "source {} 2>/dev/null; eval 'cat sample.txt | grep -n hello'",
-                    quote(env.snap.to_str().unwrap())
-                ),
-            ])
+        let inv = format!(
+            "source {} 2>/dev/null || true && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL \
+             NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true && \
+             eval 'cat sample.txt | grep -n hello' < /dev/null && pwd -P >| {}",
+            quote(env.snap.to_str().unwrap()),
+            quote(env.cwd_file.to_str().unwrap())
+        );
+        let out = common::isolated(&mut common::command(RUSH))
+            .args(["--agent-prefix", &inv])
             .current_dir(dir)
+            .env("PATH", "/usr/bin:/bin")
             .env("HOME", &env.home)
+            .env("ZDOTDIR", &env.home)
             .env("TMPDIR", &env.tmp)
+            .env("PWD", dir)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("RUSH_TRASH_DIR", &env.trash)
             .env("RUSH_DAEMON_DIR", &env.daemon)
             .env("RUSH_FUSE_TRACE", fuse_file)
-            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
             .output()
             .unwrap();
         let want = env.run_one(
@@ -1302,8 +1308,10 @@ exit 93
         .unwrap();
     let hash_s = String::from_utf8_lossy(&out.stdout);
     assert!(
-        hash_s.contains("unknown"),
-        "expected mutated 2.1.358 line 87 to be unknown, got: {hash_s:?}"
+        (out.status.code() == Some(1) || hash_s.contains("not known"))
+            && !hash_s.contains("known ("),
+        "expected mutated 2.1.358 line 87 to be unknown, got status={:?} stdout={hash_s:?}",
+        out.status.code()
     );
     env.write_snap(&mut_358_once);
     for locale in LOCALES {
@@ -1392,7 +1400,7 @@ exit 93
                 .unwrap();
             let s = String::from_utf8_lossy(&o.stdout);
             assert!(
-                s.contains("unknown"),
+                (o.status.code() == Some(1) || s.contains("not known")) && !s.contains("known ("),
                 "{label}/{mname} should be unknown, got stdout={s:?} status={:?}",
                 o.status.code()
             );
