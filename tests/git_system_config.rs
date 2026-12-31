@@ -687,13 +687,98 @@ fn apple_entry_points_and_temp_path_selection() {
     assert_eq!(lines[0].len(), 12);
     assert_eq!(lines[1].len(), 9);
 
+    // Explicitly distinguish native (in-process) vs external paths:
+    // - `bin_a` matches `RUSH_TEST_STANDARD_DIR`, so `try_run_git_with_program` loads `cfg_a`
+    //   (`core.abbrev=12`) and strict mode exits 125 for `rev-parse --short HEAD` (and 0 for
+    //   `rev-parse HEAD`).
+    // - `bin_b` does not match `env_a`'s `RUSH_TEST_STANDARD_DIR`, so `Shell::git_program`
+    //   returns `None` and Rush runs external `git` directly (exit 0, len 9 even under strict mode).
+    assert_strict_native_parity(
+        &root,
+        &repo,
+        &format!("PATH='{path_a}' git rev-parse HEAD"),
+        "/usr/bin:/bin",
+        &env_a,
+    );
+    assert_strict_fallback(
+        &root,
+        &repo,
+        &format!("PATH='{path_a}' git rev-parse --short HEAD"),
+        "/usr/bin:/bin",
+        &env_a,
+    );
+    let b_under_a = root.rush(
+        &repo,
+        &format!("PATH='{path_b}' git rev-parse --short HEAD"),
+        "/usr/bin:/bin",
+        &[env_a[0], env_a[1], ("RUSH_TOOL_STRICT", "1")],
+    );
+    assert_eq!(
+        b_under_a.code, 0,
+        "code={} stdout={:?} stderr={:?}",
+        b_under_a.code, b_under_a.stdout, b_under_a.stderr
+    );
+    assert_eq!(
+        b_under_a.stdout.trim().len(),
+        9,
+        "code={} stdout={:?} stderr={:?}",
+        b_under_a.code,
+        b_under_a.stdout,
+        b_under_a.stderr
+    );
+    assert_eq!(
+        b_under_a.stderr, "",
+        "code={} stdout={:?} stderr={:?}",
+        b_under_a.code, b_under_a.stdout, b_under_a.stderr
+    );
+
     let explicit_a = format!("'{git_a_s}' rev-parse --short HEAD");
     let (got, _) = assert_parity(&root, &repo, &explicit_a, "/usr/bin:/bin", &env_a);
     assert_eq!(got.stdout.trim().len(), 12);
+    assert_strict_native_parity(
+        &root,
+        &repo,
+        &format!("'{git_a_s}' rev-parse HEAD"),
+        "/usr/bin:/bin",
+        &env_a,
+    );
+    assert_strict_fallback(&root, &repo, &explicit_a, "/usr/bin:/bin", &env_a);
 
     let explicit_b = format!("'{git_b_s}' rev-parse --short HEAD");
     let (got, _) = assert_parity(&root, &repo, &explicit_b, &path_a, &env_b);
     assert_eq!(got.stdout.trim().len(), 9);
+    assert_strict_native_parity(
+        &root,
+        &repo,
+        &format!("'{git_b_s}' rev-parse HEAD"),
+        &path_a,
+        &env_b,
+    );
+    assert_strict_fallback(&root, &repo, &explicit_b, &path_a, &env_b);
+    let exp_b_under_a = root.rush(
+        &repo,
+        &explicit_b,
+        &path_a,
+        &[env_a[0], env_a[1], ("RUSH_TOOL_STRICT", "1")],
+    );
+    assert_eq!(
+        exp_b_under_a.code, 0,
+        "code={} stdout={:?} stderr={:?}",
+        exp_b_under_a.code, exp_b_under_a.stdout, exp_b_under_a.stderr
+    );
+    assert_eq!(
+        exp_b_under_a.stdout.trim().len(),
+        9,
+        "code={} stdout={:?} stderr={:?}",
+        exp_b_under_a.code,
+        exp_b_under_a.stdout,
+        exp_b_under_a.stderr
+    );
+    assert_eq!(
+        exp_b_under_a.stderr, "",
+        "code={} stdout={:?} stderr={:?}",
+        exp_b_under_a.code, exp_b_under_a.stdout, exp_b_under_a.stderr
+    );
 
     assert_parity(
         &root,
@@ -1352,8 +1437,13 @@ fn nosystem_i32_min_cross_version_falls_back_with_parity() {
 
 #[test]
 fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip() {
-    let apple = find_apple_direct_git()
-        .map(|_| ("apple", "/usr/bin:/bin".to_string(), PathBuf::from("/usr/bin/git")));
+    let apple = find_apple_direct_git().map(|_| {
+        (
+            "apple",
+            "/usr/bin:/bin".to_string(),
+            PathBuf::from("/usr/bin/git"),
+        )
+    });
     let brew = find_homebrew_git().map(|p| {
         let dir = p.parent().unwrap().to_string_lossy().into_owned();
         ("homebrew", format!("{dir}:/usr/bin:/bin"), p)
@@ -1367,7 +1457,11 @@ fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip
 
     let cases: Vec<(&str, String, PathBuf)> = apple.into_iter().chain(brew).collect();
     let count_objects = |root: &TempRoot, git_bin: &Path, bare: &Path| -> String {
-        root.git_ok(bare, git_bin, &["cat-file", "--batch-check", "--batch-all-objects"])
+        root.git_ok(
+            bare,
+            git_bin,
+            &["cat-file", "--batch-check", "--batch-all-objects"],
+        )
     };
 
     for (label, path_env, git_bin) in cases {
@@ -1397,7 +1491,10 @@ fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip
         let real_abbrev_sys = root.path.join("real/abbrev-sys");
         fs::write(&real_abbrev_sys, "[core]\n\tabbrev = 11\n").unwrap();
         let abbrev_paths = [
-            ("missing", format!("{}/missing/../abbrev-sys", root.path.display())),
+            (
+                "missing",
+                format!("{}/missing/../abbrev-sys", root.path.display()),
+            ),
             ("blocker", format!("{}/../abbrev-sys", blocker.display())),
             ("link", format!("{}/../abbrev-sys", link_dir.display())),
         ];
@@ -1433,10 +1530,18 @@ fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip
                     let rew_abs = fs::canonicalize(rew).unwrap();
                     let rule = match mode {
                         "insteadOf" => {
-                            format!("[url \"{}\"]\n\tinsteadOf = {}\n", rew_abs.display(), orig_abs.display())
+                            format!(
+                                "[url \"{}\"]\n\tinsteadOf = {}\n",
+                                rew_abs.display(),
+                                orig_abs.display()
+                            )
                         }
                         "pushInsteadOf" => {
-                            format!("[url \"{}\"]\n\tpushInsteadOf = {}\n", rew_abs.display(), orig_abs.display())
+                            format!(
+                                "[url \"{}\"]\n\tpushInsteadOf = {}\n",
+                                rew_abs.display(),
+                                orig_abs.display()
+                            )
                         }
                         "pushurl" => {
                             format!("[remote \"origin\"]\n\tpushurl = {}\n", rew_abs.display())
@@ -1444,7 +1549,11 @@ fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip
                         "include" => {
                             fs::write(
                                 &inc_file,
-                                format!("[url \"{}\"]\n\tinsteadOf = {}\n", rew_abs.display(), orig_abs.display()),
+                                format!(
+                                    "[url \"{}\"]\n\tinsteadOf = {}\n",
+                                    rew_abs.display(),
+                                    orig_abs.display()
+                                ),
                             )
                             .unwrap();
                             format!("[include]\n\tpath = {}\n", inc_file.display())
@@ -1472,7 +1581,12 @@ fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip
                 root.git_ok(
                     &w_strict,
                     &git_bin,
-                    &["remote", "set-url", "origin", a_strict_abs.to_str().unwrap()],
+                    &[
+                        "remote",
+                        "set-url",
+                        "origin",
+                        a_strict_abs.to_str().unwrap(),
+                    ],
                 );
 
                 // Normal mode: must rewrite to B only, matching official git.
@@ -1589,7 +1703,10 @@ fn system_config_parent_dir_traversal_falls_back_without_wrong_push_or_hook_skip
             let count_strict = root.path.join(format!("hook-count-{pkind}-strict"));
             fs::write(
                 &hook_script,
-                format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", count_strict.display()),
+                format!(
+                    "#!/bin/sh\necho x >> '{}'\nexit 1\n",
+                    count_strict.display()
+                ),
             )
             .unwrap();
             let a_s_refs_before = root.git_ok(&a_strict, &git_bin, &["for-each-ref"]);
