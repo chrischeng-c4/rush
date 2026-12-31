@@ -1088,30 +1088,61 @@ fn has_cellar_shape(rel: &Path) -> bool {
     )
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_dir())
+}
+
+fn is_real_executable_file(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::lstat(c.as_ptr(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && libc::access(c.as_ptr(), libc::X_OK) == 0
+    }
+}
+
 fn is_confirmed_homebrew_git(program: &Path, prefix: &Path) -> bool {
     if program.strip_prefix(prefix).ok() != Some(Path::new("bin/git")) {
         return false;
     }
-    if !std::fs::symlink_metadata(program)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
+    // Reject redirected prefix, `bin`, `Cellar`, or `Cellar/git` directories before following
+    // any symlink so double redirects (`P/bin -> Q/bin` and `P/Cellar -> Q/Cellar`) cannot
+    // appear to belong to `prefix`. This also avoids two `canonicalize` walks on normal installs.
+    let bin_dir = prefix.join("bin");
+    let cellar = prefix.join("Cellar");
+    let cellar_git = cellar.join("git");
+    if !is_real_dir(prefix)
+        || !is_real_dir(&bin_dir)
+        || !is_real_dir(&cellar)
+        || !is_real_dir(&cellar_git)
     {
         return false;
     }
-    if !is_executable_regular_file(program) {
-        return false;
-    }
-    let cellar_git = prefix.join("Cellar/git");
-    let (Ok(canon_prog), Ok(canon_cellar)) = (
-        std::fs::canonicalize(program),
-        std::fs::canonicalize(&cellar_git),
-    ) else {
+    let Ok(target) = std::fs::read_link(program) else {
         return false;
     };
-    canon_prog
-        .strip_prefix(&canon_cellar)
-        .ok()
-        .is_some_and(has_cellar_shape)
+    let rel = if let Ok(r) = target.strip_prefix("../Cellar/git") {
+        r
+    } else if let Ok(r) = target.strip_prefix(&cellar_git) {
+        r
+    } else {
+        return false;
+    };
+    if !has_cellar_shape(rel) {
+        return false;
+    }
+    let Some(Component::Normal(ver)) = rel.components().next() else {
+        return false;
+    };
+    let ver_dir = cellar_git.join(ver);
+    let ver_bin = ver_dir.join("bin");
+    let real_git = ver_bin.join("git");
+    is_real_dir(&ver_dir) && is_real_dir(&ver_bin) && is_real_executable_file(&real_git)
 }
 
 fn resolve_synthetic_apple_direct(program: &Path) -> Option<SystemConfigPlan> {
