@@ -26,7 +26,11 @@
 
 - **方案 A（特徵片段／關鍵字比對，如只認 `ARGV0=ugrep` 或 `ARGV0=bfs`）**：**不採用**。2.1.358 的改動本身就是反例——若只認核心執行行，Rush 會靜默略過新增的選項撞檔名拒絕、`-Y` 空匹配與 `-prune -delete` 拒絕，違反「執行時從不猜測」的 P0 正確性原則。
 - **方案 B（完整 zsh AST 語意等價分析）**：**不採用**。需要驗證任意參數展開、glob、子 shell 與 `set --` 變動，工程與誤判風險遠高於維護版本化 fixture 與比對測試。
-- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：只正規化已核對位置的執行檔路徑（`grep` 嚴格比對兩個 `-x` 分支與對應 `ugrep` 行上的程式字詞完全一致，拒絕任何多出選項、空白變動、對調程式或順序與額外分支；`find` 亦核對完整範本與兩種 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh。在已驗證的 `function grep` / `function find` 區塊與註解行之外，只要 snapshot 出現獨立字詞 `printf`（`grep`／`find` 依賴）、`echo`（`find` 依賴）或 `IFS`（`find` 的 `$*` 判斷依賴），無論來自指派、`&&`/`||`、`typeset -g`、`read`、`${IFS:=...}`、`alias -g`、`disable`、`unfunction` 或 `eval`，皆保守退回 zsh（真正的刪除動作仍由 guard 攔截）。在 2.1.358 `opt_guard` 下，多檔 `grep` 送出任何結果前會先檢查單檔委派時產生的參數（如 `-H`/`-h`/`-c`）是否撞到 `.` 內同名檔案，可能撞名時先交給 zsh，避免部分輸出後漏檔。若在檢查之後、單檔委派之前才出現同名檔案（TOCTOU），子 zsh 函式會回傳狀態 2，`src/agent_grep.rs` 會將其視為失敗（輸出 `rush: grep: <file>: not searched (the function of zsh failed), the result is incomplete` 並回傳狀態 2），絕不會漏檔又回報成功。
+- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：只正規化已核對位置的執行檔路徑（`grep` 嚴格比對兩個 `-x` 分支與對應 `ugrep` 行上的程式字詞完全一致，拒絕任何多出選項、空白變動、對調程式或順序與額外分支；`find` 亦核對完整範本與兩種 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh。載入 snapshot 時函式內容不會執行，故 `check_snapshot_env` 區分函式範圍與最外層命令（追蹤巢狀 `{}`、引號、註解、here-document、單行函式與 `guard::encoded_function`）：
+  1. 名稱被重新定義才回退：定義了名為 `printf`（`grep`、`find`）或 `echo`（`find`）的函式，或同名別名（不含別名的值，例如 `alias -- grt='cd "$(git rev-parse --show-toplevel || echo .)"'`）；`alias -g`／`alias -s` 亦回退。
+  2. 最外層命令（不在任何函式內）若出現獨立字詞 `IFS`（`find`）、或呼叫 `disable`/`unfunction`/`enable`/`zmodload`/`eval`/`source`/`.`（兩者），或函式範圍無法確定（未閉合大括號／引號／here-document），保守退回 zsh（真正的刪除動作仍由 guard 攔截）。
+  3. 其他使用者函式內容裡出現 `echo`、`printf`、`IFS`、`read`、`eval` 等，一律不算覆寫。
+  在 2.1.358 `opt_guard` 下，多檔 `grep` 送出任何結果前會先檢查單檔委派時產生的參數（如 `-H`/`-h`/`-c`）是否撞到 `.` 內同名檔案，可能撞名時先交給 zsh，避免部分輸出後漏檔。若在檢查之後、單檔委派之前才出現同名檔案（TOCTOU），子 zsh 函式會回傳狀態 2，`src/agent_grep.rs` 會將其視為失敗（輸出 `rush: grep: <file>: not searched (the function of zsh failed), the result is incomplete` 並回傳狀態 2），絕不會漏檔又回報成功。
 
 ### 效能證據（release 新舊交錯量測與彙總樣本）
 

@@ -1712,11 +1712,18 @@ fn realistic_user_snapshot_with_30_plus_functions_keeps_rush_routing() {
 
     for locale in LOCALES {
         env.compare(&work, "grep -c hello sample.txt", "rush", locale);
-        env.compare(&work, "find data -name 'a -prune b -delete c'", "rush", locale);
+        env.compare(
+            &work,
+            "find data -name 'a -prune b -delete c'",
+            "rush",
+            locale,
+        );
     }
 
     // Unclosed brace makes function boundaries uncertain -> conservatively fall back to zsh.
-    env.write_snap(&format!("broken_fn () {{\n  echo oops\n{grep_body}\n{find_body}"));
+    env.write_snap(&format!(
+        "{grep_body}\n{find_body}\nbroken_fn () {{\n  echo oops\n"
+    ));
     let got_g = env.run_one(
         Path::new(RUSH),
         "--agent-prefix",
@@ -1729,7 +1736,7 @@ fn realistic_user_snapshot_with_30_plus_functions_keeps_rush_routing() {
         Path::new(RUSH),
         "--agent-prefix",
         &work,
-        "find data -name 'a -prune b -delete c'",
+        "find data -type f",
         "C",
         &env.daemon,
     );

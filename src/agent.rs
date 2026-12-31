@@ -1000,16 +1000,15 @@ fn build_index(text: &str, home: &str) -> Index {
     } else {
         None
     };
-    let skip_grep = raw_grep.is_some();
-    let skip_find = raw_find.is_some();
-    let mentions_printf = snapshot_mentions_word(text, "printf", skip_grep, skip_find);
-    let mentions_echo = snapshot_mentions_word(text, "echo", skip_grep, skip_find);
-    let mentions_ifs = snapshot_mentions_word(text, "IFS", skip_grep, skip_find);
+    let env_check = check_snapshot_env(text);
     // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then.
     // `function grep` calls `printf` for guard/skip messages, so fall back if `printf`
-    // is overridden or manipulated anywhere outside the known functions.
+    // is redefined or an unsafe top-level command / uncertain function boundary exists.
     let matched_grep = raw_grep.filter(|_| {
-        aliases <= 1 && count("grep") == aliases + 1 && !mentions_printf && !sets_pipefail(text)
+        aliases <= 1
+            && count("grep") == aliases + 1
+            && !env_check.grep_unsafe
+            && !sets_pipefail(text)
     });
     let mut programs = matched_grep.as_ref().map(|(p, _)| p.clone());
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
@@ -1025,7 +1024,7 @@ fn build_index(text: &str, home: &str) -> Index {
     }
     let mut find_reject_prune_delete = false;
     // `function find` calls `echo` / `printf` for messages and joins `$*` using `IFS`.
-    if !mentions_echo && !mentions_printf && !mentions_ifs {
+    if !env_check.find_unsafe {
         if let Some(matched) = raw_find {
             if programs.as_ref().is_none_or(|p| p == &matched.paths) {
                 programs = Some(matched.paths);
@@ -1128,7 +1127,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 15 {} {} {} {} {} {home}",
+        "rush-agent-index 16 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -2461,43 +2460,356 @@ fn sets_pipefail(text: &str) -> bool {
         })
 }
 
-/// Conservatively detect whether a standalone identifier (`word`) appears anywhere
-/// in the snapshot outside comment lines and verified `function grep` / `function find`
-/// blocks. Used to fall back to zsh whenever `IFS`, `printf`, or `echo` may be altered
-/// by assignments, `typeset -g`, `read`, `${IFS:=...}`, `&&`/`||`, `alias -g`,
-/// `disable`, `unfunction`, `eval`, etc.
-fn snapshot_mentions_word(text: &str, word: &str, skip_grep: bool, skip_find: bool) -> bool {
-    let mut in_known = false;
+#[derive(Default)]
+struct SnapshotEnvCheck {
+    grep_unsafe: bool,
+    find_unsafe: bool,
+}
+
+fn contains_standalone_word(line: &str, word: &str) -> bool {
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = line.as_bytes();
     let w = word.as_bytes();
+    bytes.len() >= w.len()
+        && line.match_indices(word).any(|(i, _)| {
+            let before_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let after = i + w.len();
+            let after_ok = after == bytes.len() || !is_ident(bytes[after]);
+            before_ok && after_ok
+        })
+}
+
+/// Extract the name from a top-level function header and the byte offset of its `{` if present.
+fn parse_func_header(trimmed: &str) -> Option<(&str, Option<usize>)> {
+    if let Some(rest) = trimmed.strip_prefix("function ") {
+        let rest = rest.trim_start();
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '(' | '{'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if name.is_empty() || name.contains(['\'', '"', '$', '=']) {
+            return None;
+        }
+        let brace = rest[name_end..].find('{').map(|i| {
+            let base = trimmed.len() - rest.len();
+            base + name_end + i
+        });
+        return Some((name, brace));
+    }
+    if let Some(paren) = trimmed.find("()") {
+        let before = trimmed[..paren].trim_end();
+        if !before.is_empty()
+            && !before.contains(|c: char| {
+                c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '=' | ';' | '|' | '&' | '#')
+            })
+        {
+            let after = trimmed[paren + 2..].trim_start();
+            if after.is_empty() {
+                return Some((before, None));
+            }
+            if after.starts_with('{') {
+                let brace = trimmed[paren + 2..].find('{').map(|i| paren + 2 + i);
+                return Some((before, brace));
+            }
+        }
+    }
+    None
+}
+
+/// Extract a heredoc delimiter after `<<` (excluding `<<<`). Returns `None` if dynamic/uncertain.
+fn parse_heredoc_delim(rest: &[u8]) -> Option<(String, bool, usize)> {
+    let mut i = 0;
+    let mut strip_tabs = false;
+    if i < rest.len() && rest[i] == b'-' {
+        strip_tabs = true;
+        i += 1;
+    }
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= rest.len() {
+        return None;
+    }
+    let delim = if rest[i] == b'\'' || rest[i] == b'"' {
+        let q = rest[i];
+        i += 1;
+        let start = i;
+        while i < rest.len() && rest[i] != q {
+            i += 1;
+        }
+        if i >= rest.len() {
+            return None;
+        }
+        let d = String::from_utf8(rest[start..i].to_vec()).ok()?;
+        i += 1;
+        d
+    } else {
+        let start = i;
+        while i < rest.len() && !matches!(rest[i], b' ' | b'\t' | b';' | b'&' | b'|' | b')' | b'>')
+        {
+            i += 1;
+        }
+        let d = String::from_utf8(rest[start..i].to_vec()).ok()?;
+        if d.contains(['$', '`', '\\']) {
+            return None;
+        }
+        d
+    };
+    if delim.is_empty() {
+        return None;
+    }
+    Some((delim, strip_tabs, i))
+}
+
+/// Scan braces, quotes, escapes, comments, and here-doc starts on one line.
+/// Returns `false` if a here-doc delimiter cannot be determined statically.
+fn scan_code_line(
+    line: &str,
+    depth: &mut usize,
+    quote: &mut Option<u8>,
+    heredocs: &mut Vec<(String, bool)>,
+) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut word_start = true;
+    while i < b.len() {
+        let c = b[i];
+        match *quote {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    *quote = None;
+                }
+                i += 1;
+            }
+            Some(b'"') => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    *quote = None;
+                }
+                i += 1;
+            }
+            _ => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    word_start = false;
+                    continue;
+                }
+                if c == b'\'' || c == b'"' {
+                    *quote = Some(c);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'#' && word_start {
+                    break;
+                } else if c == b'<' && i + 1 < b.len() && b[i + 1] == b'<' {
+                    // Skip here-string `<<<`
+                    if i + 2 < b.len() && b[i + 2] == b'<' {
+                        i += 3;
+                        word_start = false;
+                        continue;
+                    }
+                    let Some((delim, strip_tabs, used)) = parse_heredoc_delim(&b[i + 2..]) else {
+                        return false;
+                    };
+                    heredocs.push((delim, strip_tabs));
+                    i += 2 + used;
+                    word_start = false;
+                } else if c == b'{' {
+                    *depth += 1;
+                    i += 1;
+                    word_start = true;
+                } else if c == b'}' {
+                    if *depth == 0 {
+                        return false;
+                    }
+                    *depth -= 1;
+                    i += 1;
+                    word_start = true;
+                } else {
+                    word_start = matches!(c, b' ' | b'\t' | b';' | b'|' | b'&' | b'(' | b')');
+                    i += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_unsafe_top_level_cmd(line: &str) -> bool {
+    let mut in_quote: Option<u8> = None;
+    let b = line.as_bytes();
+    let mut seg_start = 0;
+    let check_seg = |seg: &str| {
+        for tok in seg.split_whitespace() {
+            if tok.contains('=') && !tok.starts_with('-') {
+                continue;
+            }
+            let cmd = tok.strip_prefix('\\').unwrap_or(tok);
+            return matches!(
+                cmd,
+                "disable" | "unfunction" | "enable" | "zmodload" | "eval" | "source" | "."
+            );
+        }
+        false
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match in_quote {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    in_quote = None;
+                }
+            }
+            Some(b'"') => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                } else if c == b'"' {
+                    in_quote = None;
+                }
+            }
+            _ => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                } else if c == b'\'' || c == b'"' {
+                    in_quote = Some(c);
+                } else if matches!(c, b';' | b'|' | b'&' | b'{' | b'}' | b'(' | b')') {
+                    if check_seg(&line[seg_start..i]) {
+                        return true;
+                    }
+                    seg_start = i + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    check_seg(&line[seg_start..])
+}
+
+/// Inspect the snapshot according to zsh sourcing semantics:
+/// - Function bodies do NOT execute during `source`, so `echo`/`printf`/`IFS` inside them
+///   are ignored. Function boundaries are tracked across nested braces, quotes, comments,
+///   here-documents, single-line functions, and `guard::encoded_function` lines.
+/// - Alias definitions only inspect the alias name (not its value); `alias -g` / `alias -s`
+///   conservatively fall back.
+/// - Top-level commands touching `IFS` fall back for `find`; top-level commands invoking
+///   `disable`/`unfunction`/`enable`/`zmodload`/`eval`/`source`/`.` fall back for both.
+fn check_snapshot_env(text: &str) -> SnapshotEnvCheck {
+    let mut redefines_printf = false;
+    let mut redefines_echo = false;
+    let mut top_level_ifs = false;
+    let mut top_level_unsafe = false;
+    let mut uncertain = false;
+
+    let mut depth: usize = 0;
+    let mut waiting_brace = false;
+    let mut quote: Option<u8> = None;
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+
     for line in text.lines() {
-        if in_known {
-            if line == "}" {
-                in_known = false;
+        if let Some((delim, strip_tabs)) = heredocs.first() {
+            let cmp = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if cmp == delim {
+                heredocs.remove(0);
             }
             continue;
         }
-        if (skip_grep && line == "function grep {") || (skip_find && line == "function find {") {
-            in_known = true;
+        if depth > 0 {
+            if !scan_code_line(line, &mut depth, &mut quote, &mut heredocs) {
+                uncertain = true;
+                break;
+            }
             continue;
         }
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let bytes = line.as_bytes();
-        if bytes.len() >= w.len()
-            && line.match_indices(word).any(|(i, _)| {
-                let before_ok = i == 0 || !is_ident(bytes[i - 1]);
-                let after = i + w.len();
-                let after_ok = after == bytes.len() || !is_ident(bytes[after]);
-                before_ok && after_ok
-            })
-        {
-            return true;
+        if waiting_brace {
+            if trimmed.starts_with('{') {
+                waiting_brace = false;
+                if !scan_code_line(trimmed, &mut depth, &mut quote, &mut heredocs) {
+                    uncertain = true;
+                    break;
+                }
+                continue;
+            }
+            uncertain = true;
+            break;
+        }
+        if let Some((name, _)) = guard::encoded_function(trimmed) {
+            if name == "printf" {
+                redefines_printf = true;
+            } else if name == "echo" {
+                redefines_echo = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("alias ") {
+            if trimmed.starts_with("alias -g ") || trimmed.starts_with("alias -s ") {
+                top_level_unsafe = true;
+                continue;
+            }
+            let rest = trimmed
+                .strip_prefix("alias -- ")
+                .or_else(|| trimmed.strip_prefix("alias "))
+                .unwrap_or("");
+            if let Some(eq) = rest.find('=') {
+                let name = rest[..eq].trim();
+                if name == "printf" {
+                    redefines_printf = true;
+                } else if name == "echo" {
+                    redefines_echo = true;
+                }
+            }
+            continue;
+        }
+        if let Some((name, brace_pos)) = parse_func_header(trimmed) {
+            if name == "printf" {
+                redefines_printf = true;
+            } else if name == "echo" {
+                redefines_echo = true;
+            }
+            if let Some(pos) = brace_pos {
+                if !scan_code_line(&trimmed[pos..], &mut depth, &mut quote, &mut heredocs) {
+                    uncertain = true;
+                    break;
+                }
+            } else {
+                waiting_brace = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("function ") {
+            uncertain = true;
+            break;
+        }
+        if contains_standalone_word(trimmed, "IFS") {
+            top_level_ifs = true;
+        }
+        if is_unsafe_top_level_cmd(trimmed) {
+            top_level_unsafe = true;
         }
     }
-    false
+
+    if depth != 0 || waiting_brace || quote.is_some() || !heredocs.is_empty() {
+        uncertain = true;
+    }
+
+    SnapshotEnvCheck {
+        grep_unsafe: uncertain || redefines_printf || top_level_unsafe,
+        find_unsafe: uncertain
+            || redefines_printf
+            || redefines_echo
+            || top_level_ifs
+            || top_level_unsafe,
+    }
 }
 
 /// `set` with these arguments can turn on `pipefail`: the name is there, or an argument
