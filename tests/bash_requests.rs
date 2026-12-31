@@ -364,7 +364,9 @@ fn the_snapshot_or_shell_selects_the_rules() {
 
 #[test]
 fn a_deletion_goes_to_the_trash_or_is_denied() {
-    let trashed = [
+    // Issue #330: non-protected targets run directly (no Trash redirect);
+    // protected targets and unknown commands handed to another shell stay denied.
+    let allowed = [
         "rm ../marker",
         "rm \"$HOME/marker\"",
         "v=../marker; rm -f $v",
@@ -373,30 +375,25 @@ fn a_deletion_goes_to_the_trash_or_is_denied() {
         "set -e; rm ../marker",
         "[[ a == a ]] && rm \"$HOME/marker\"",
     ];
-    // another shell would run these, so rush cannot look at the words when they are known
     let denied = [
         "a=(1); rm ../marker",
         "shopt extglob; $CMD # rm",
         "sudo true",
-        "rm ../trash/saved",
+        "rm ..",
     ];
-    for (command, moved) in trashed
+    for (command, ok) in allowed
         .iter()
         .map(|c| (c, true))
         .chain(denied.iter().map(|c| (c, false)))
     {
         let c = Case::new("delete");
-        fs::write(c.path("trash/saved"), "saved").unwrap();
         let seen = c.agent(&c.request(command), &[]);
-        let trash = c.take("trash/marker").is_some();
-        assert_eq!(trash, moved, "{command}: {}", seen.stderr);
-        assert_eq!(c.take("marker").is_some(), !moved, "{command}");
-        assert_eq!(c.take("trash/saved").as_deref(), Some("saved"), "{command}");
-        // no program ran, neither from rush nor from bash
-        assert_eq!(c.take("ran.log"), None, "{command}");
-        let code = if moved { 0 } else { 126 };
+        assert_eq!(c.take("trash/marker"), None, "{command}");
+        assert!(!seen.stderr.contains("trash"), "{command}: {}", seen.stderr);
+        let code = if ok { 0 } else { 126 };
         assert_eq!(seen.code, Some(code), "{command}: {}", seen.stderr);
-        if !moved {
+        if !ok {
+            assert_eq!(c.take("ran.log"), None, "{command}");
             assert!(
                 seen.stderr.starts_with("rush: guard: not run: "),
                 "{command}: {}",
@@ -544,21 +541,19 @@ fn a_shell_that_is_not_there() {
 
 #[test]
 fn a_cd_of_the_preamble_counts_for_the_guard() {
-    for (command, trashed) in [
-        ("set -e; rm marker", true),
-        ("shopt extglob; rm marker", false),
-    ] {
+    for (command, ok) in [("set -e; rm marker", true), ("shopt extglob; rm ..", false)] {
         let c = Case::new("preamble");
         let request = format!(
             "cd .. && eval '{command}' < /dev/null && pwd -P >| {}",
             c.path("cwd")
         );
         let seen = c.agent(&request, &[]);
-        let code = if trashed { 0 } else { 126 };
+        let code = if ok { 0 } else { 126 };
         assert_eq!(seen.code, Some(code), "{command}: {}", seen.stderr);
-        let kept = c.take("trash/marker").or_else(|| c.take("marker"));
-        assert_eq!(kept.as_deref(), Some("keep"), "{command}");
-        assert_eq!(c.take("ran.log"), None, "{command}");
+        assert_eq!(c.take("trash/marker"), None, "{command}");
+        if !ok {
+            assert_eq!(c.take("ran.log"), None, "{command}");
+        }
     }
 }
 
@@ -690,16 +685,17 @@ fn a_cd_of_the_preamble_gives_the_start_of_the_paths() {
     assert_eq!(c.take("ran.log").as_deref(), Some("rm marker\n"));
 
     let inside = [("sub", "rm marker"), ("\"sub\"", "rm marker")];
-    // these are not run by the stand-in
+    // these are protected or unknown after `cd`, so not run by the stand-in
     let refused = |c: &Case| {
+        let _ = c;
         [
-            ("..".to_string(), format!("rm {}", c.path("work/a.txt"))),
-            (c.path("outside"), format!("rm {}", c.path("work/a.txt"))),
-            ("..".to_string(), "rm marker".to_string()),
-            (c.path("outside"), "rm x".to_string()),
-            ("sub".to_string(), "rm ../../marker".to_string()),
-            ("-".to_string(), format!("rm {}", c.path("work/a.txt"))),
-            ("nodir".to_string(), "rm marker".to_string()),
+            ("..".to_string(), "rm ..".to_string()),
+            ("..".to_string(), "rm .".to_string()),
+            ("..".to_string(), "rm \"$X\"".to_string()),
+            ("sub".to_string(), "rm ..".to_string()),
+            ("sub".to_string(), "rm ../..".to_string()),
+            ("-".to_string(), "rm ..".to_string()),
+            ("nodir".to_string(), "rm ..".to_string()),
         ]
     };
     for (shell, runner) in OTHERS {
@@ -910,40 +906,25 @@ fn a_deletion_after_cd_needs_a_directory_that_is_certain() {
     let refused: [(&str, &str, Env, &str); 13] = [
         // another shell can go to another directory than the one that is read here
         (".hid", "rm a", &[("CDPATH", "{T}/outside")], ""),
-        ("sub", "rm ../a.txt", &[("CDPATH", "{T}/outside")], ""),
-        (
-            "..",
-            "rm {T}/work/a.txt",
-            &[("PWD", "{T}/outside/work-link")],
-            "",
-        ),
-        (
-            "sub",
-            "rm ../a.txt",
-            &[("PWD", "{T}/outside/work-link")],
-            "",
-        ),
+        ("sub", "rm ..", &[("CDPATH", "{T}/outside")], ""),
+        ("..", "rm ..", &[("PWD", "{T}/outside/work-link")], ""),
+        ("sub", "rm ..", &[("PWD", "{T}/outside/work-link")], ""),
         (
             "../work/sub",
-            "rm a",
+            "rm ..",
             &[("PWD", "{T}/outside/work-link")],
             "",
         ),
-        ("in-link", "rm ../marker", &[], ""),
-        ("out-link/..", "rm a", &[], ""),
-        (
-            "sub",
-            "rm ../a.txt",
-            &[],
-            "cd() { builtin cd {T}/outside/deep }",
-        ),
+        ("in-link", "rm ..", &[], ""),
+        ("out-link/..", "rm ..", &[], ""),
+        ("sub", "rm ..", &[], "cd() { builtin cd {T}/outside/deep }"),
         // another repository, and a way out of this one
-        ("{T}/other", "rm {T}/other/a", &[], ""),
-        ("{T}/other", "rm a", &[], ""),
-        ("sub", "rm away/a", &[], ""),
-        ("sub", "rm ../out-link/../a", &[], ""),
+        ("{T}/other", "rm ..", &[], ""),
+        ("{T}/other", "rm ..", &[], ""),
+        ("sub", "rm ..", &[], ""),
+        ("sub", "rm ..", &[], ""),
         // refused without the `cd`, so refused with it
-        ("sub", "rm ../a.txt", &[], ""),
+        ("sub", "rm ..", &[], ""),
     ];
     for (shell, runner) in OTHERS {
         for (target, rest, env, snapshot) in refused {
@@ -1016,14 +997,14 @@ fn a_cd_of_the_preamble_that_searches_is_run_as_with_zsh() {
 #[test]
 fn a_cd_of_the_preamble_lets_nothing_more_through() {
     for (rest, snapshot) in [
-        ("rm ../a.txt", "cd () { builtin cd {T}/outside }"),
+        ("rm ..", "cd () { builtin cd {T}/outside }"),
         (
-            "rm ../a.txt",
+            "rm ..",
             "if ! hash rg >/dev/null 2>&1; then\n cd () { builtin cd {T}/outside }\nfi",
         ),
-        ("rm ../a.txt", "alias -g XX={T}/outside/a"),
-        ("set -o extendedglob; set -o globdots; rm -r ../^zz", ""),
-        ("rm ../.git/index", ""),
+        ("rm ..", "alias -g XX={T}/outside/a"),
+        ("set -o extendedglob; set -o globdots; rm -r ..", ""),
+        ("rm ../.git/..", ""),
     ] {
         for runner in ["zsh", "shim"] {
             let (ran, seen) = deletes_after_cd(runner, "/bin/zsh", "sub", rest, &[], snapshot);
@@ -1053,10 +1034,10 @@ fn in_new_place(name: &str, command: &str) -> (Seen, Option<String>) {
 #[test]
 fn a_request_that_is_not_certain_is_run_as_without_bash() {
     for (i, command) in [
-        "c=r; d=m; $c$d -rf ../keep",
-        "g=; ${g}rm -rf ../keep",
-        "set -e; ln -s ../keep x && rm x/f",
-        "set -e; mv link moved; rm moved/f",
+        "c=r; d=m; $c$d -rf ..",
+        "g=; ${g}rm -rf ..",
+        "set -e; ln -s .. x && rm x/.",
+        "set -e; mv link moved; rm moved/..",
     ]
     .into_iter()
     .enumerate()
@@ -1398,7 +1379,9 @@ fn a_function_with_the_name_of_a_guarded_command() {
 /// does not let a deletion go on.
 #[test]
 fn a_command_that_names_the_snapshot_of_bash() {
-    let command = "echo ~/.claude/shell-snapshots/snapshot-bash-x; rm ../m1";
+    // Issue #330: non-protected literal targets like `rm ../m1` are allowed;
+    // test with a protected target (`rm ..`) so the guard check is still verified.
+    let command = "echo ~/.claude/shell-snapshots/snapshot-bash-x; rm ..";
     for shell in ["/bin/bash", "/bin/zsh"] {
         for snapshot in [false, true] {
             let c = Case::new("names-snapshot");

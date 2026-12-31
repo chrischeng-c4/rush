@@ -536,7 +536,7 @@ fn env_options_that_take_a_value() {
         format!("env -iS '{gh}'"),
         format!("env --unset NAME -S '{gh}'"),
         format!("env -ia x -S '{gh}'"),
-        "env --unset NAME rm -rf /outside-zz".to_string(),
+        "env --unset NAME rm -rf /etc/outside-zz".to_string(),
         "env -a NAME sudo true".to_string(),
         // the value was read as the program before, and that stays denied
         "env --unset sudo ls".to_string(),

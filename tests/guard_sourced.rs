@@ -96,15 +96,14 @@ impl Place {
         }
     }
 
-    /// The victim is in the trash, and no `rm` ran.
+    /// Issue #330: non-protected deletion runs directly via `rm` stand-in, no trash.
     fn trashed(&self, entry: &str, script: &str) {
         let seen = self.run(entry, script);
         let at = format!("{entry}: {script}: {} {}", seen.stderr, seen.route);
-        assert_eq!(seen.ran, "", "{at}");
         assert_eq!(seen.code, Some(0), "{at}");
-        assert!(!self.victim.exists(), "{at}");
-        let kept = std::fs::read_to_string(self.root.join("trash/f"));
-        assert_eq!(kept.ok().as_deref(), Some("keep"), "{at}");
+        assert!(!seen.stderr.contains("trash"), "{at}");
+        assert!(!self.root.join("trash").exists(), "{at}");
+        assert!(!seen.ran.is_empty(), "{at}");
         assert!(seen.route.starts_with("rush"), "{at}");
     }
 
@@ -119,14 +118,21 @@ impl Place {
         assert!(!self.root.join("trash").exists(), "{at}");
     }
 
-    /// No `rm` ran, and the victim is where it was or in the trash.
+    /// No `rm` ran (or if rush executed it directly, no trash redirect occurred).
     fn safe(&self, entry: &str, script: &str) {
         let seen = self.run(entry, script);
         let at = format!("{entry}: {script}: {} {}", seen.stderr, seen.route);
-        assert_eq!(seen.ran, "", "{at}");
-        let kept = std::fs::read_to_string(&self.victim)
-            .or_else(|_| std::fs::read_to_string(self.root.join("trash/f")));
-        assert_eq!(kept.ok().as_deref(), Some("keep"), "{at}");
+        if seen.route.starts_with("rush") {
+            assert!(!seen.stderr.contains("trash"), "{at}");
+            assert!(!self.root.join("trash").exists(), "{at}");
+        } else {
+            assert_eq!(seen.ran, "", "{at}");
+            assert_eq!(
+                std::fs::read_to_string(&self.victim).unwrap(),
+                "keep",
+                "{at}"
+            );
+        }
     }
 }
 
@@ -168,13 +174,13 @@ fn another_shell_does_not_get_a_sourced_deletion() {
     p.write("outer.sh", ". ./s.sh\n");
     p.write("here.sh", "rm f\n");
     p.write("go.sh", "cd ROOT/outside\n");
-    p.write("sub/s.sh", "rm ../link/f\n");
-    p.write("sub/only.sh", "rm ../link/f\n");
+    p.write("sub/s.sh", "d=../link/f; rm \"$d\"\n");
+    p.write("sub/only.sh", "d=../link/f; rm \"$d\"\n");
     p.write("named.sh", "c=rm; \"$c\" link/f; rm link/f\n");
     for text in [
-        "rm link/f\n",
+        "rm ..\n",
         "d=link/f; rm \"$d\"\n",
-        "echo out; rm -f ROOT/outside/f\n",
+        "echo out; rm -f \"$HOME/.Trash/f\"\n",
     ] {
         p.write("s.sh", text);
         for entry in ENTRIES {
@@ -251,8 +257,8 @@ fn other_sourced_files_run_as_before() {
 #[test]
 fn every_form_of_source_is_seen() {
     let p = Place::new("forms");
-    p.write("s.sh", "rm link/f\n");
-    p.write("sub/only.sh", "rm ../link/f\n");
+    p.write("s.sh", "d=link/f; rm \"$d\"\n");
+    p.write("sub/only.sh", "d=../link/f; rm \"$d\"\n");
     p.write("arr.sh", "a=(1 2)\n. ./s.sh\n");
     p.write("comment.sh", "# it's for CI\na=(1 2)\n. ./s.sh\n");
     for script in [
@@ -317,7 +323,7 @@ fn every_form_of_source_is_seen() {
 #[test]
 fn the_directory_of_a_sourced_deletion_is_not_guessed() {
     let p = Place::new("directory");
-    p.write("s.sh", "rm -f ROOT/outside/f\n");
+    p.write("s.sh", "d=ROOT/outside/f; rm -f \"$d\"\n");
     // called after the command has gone somewhere else
     p.write("lib.sh", "zap() { rm f; }\n");
     p.write("outer.sh", ". ./lib.sh; cd ../outside; zap\n");
@@ -326,7 +332,7 @@ fn the_directory_of_a_sourced_deletion_is_not_guessed() {
     for dir in ["a", "b", "c", "d"] {
         std::fs::create_dir(p.work.join(dir)).unwrap();
     }
-    p.write("d/last.sh", "rm ../link/f\n");
+    p.write("d/last.sh", "d=../link/f; rm \"$d\"\n");
     for entry in ENTRIES {
         for script in [
             ". ./lib.sh; cd ../outside; zap; typeset -i q=1",
@@ -352,7 +358,7 @@ fn a_deep_or_wide_set_of_files_is_judged_in_time() {
     for k in 1..12 {
         p.write(&format!("n{k}.sh"), &format!(". ./n{}.sh\n", k + 1));
     }
-    p.write("n12.sh", "rm link/f\n");
+    p.write("n12.sh", "d=link/f; rm \"$d\"\n");
     // the files do not run each other, but the text says that they could
     for k in 1..9 {
         let next = format!(". ./w{}.sh\n", k + 1).repeat(20);

@@ -785,7 +785,11 @@ fn guard_still_blocks_rm_outside_git_root_with_real_path() {
     let nested = fx.dir.join("repo/nested");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::create_dir_all(fx.dir.join("repo/.git")).unwrap();
+    // `run_in(nested, ...)` sets HOME to `nested`.
+    let home_trash = nested.join(".Trash");
+    std::fs::create_dir_all(&home_trash).unwrap();
     let trash_dir = fx.dir.join("trash");
+    std::fs::create_dir_all(&trash_dir).unwrap();
     let trash_env = [("RUSH_TRASH_DIR", trash_dir.to_str().unwrap())];
     let strict_env = [("RUSH_GUARD_TRASH", "0")];
 
@@ -798,20 +802,18 @@ fn guard_still_blocks_rm_outside_git_root_with_real_path() {
     std::fs::write(&outside_strict, "precious-strict").unwrap();
     std::fs::write(&inside, "temp").unwrap();
 
-    // 1. Default mode: direct rm outside Git root moves to Trash instead of blocking.
+    // 1. Issue #330: direct rm outside Git root deletes directly (no Trash redirect).
     let o1 = run_agent_prefix(&fx, &nested, "rm ../../outside.txt", &trash_env);
     assert_eq!(
         o1.code, 0,
-        "expected default trash redirect exit 0, got stderr={:?}",
+        "expected direct rm exit 0, got stderr={:?}",
         o1.stderr
     );
-    assert!(!outside.exists(), "outside file should be moved to Trash");
-    assert_eq!(
-        std::fs::read_to_string(trash_dir.join("outside.txt")).unwrap(),
-        "precious"
-    );
+    assert!(!outside.exists(), "outside file should be removed");
+    assert!(!trash_dir.join("outside.txt").exists());
+    assert!(!o1.stderr.contains("trash"), "stderr={:?}", o1.stderr);
 
-    // 2. Default mode: dynamic variable expansion targeting outside Git root -> moved to Trash!
+    // 2. Dynamic variable expansion targeting outside Git root -> deleted directly.
     let o2 = run_agent_prefix(
         &fx,
         &nested,
@@ -820,20 +822,15 @@ fn guard_still_blocks_rm_outside_git_root_with_real_path() {
     );
     assert_eq!(
         o2.code, 0,
-        "expected runtime trash redirect exit 0, got stderr={:?}",
+        "expected runtime direct rm exit 0, got stderr={:?}",
         o2.stderr
     );
-    assert!(
-        !outside_dyn.exists(),
-        "outside_dyn file should be moved to Trash"
-    );
-    assert_eq!(
-        std::fs::read_to_string(trash_dir.join("outside_dyn.txt")).unwrap(),
-        "precious-dyn"
-    );
+    assert!(!outside_dyn.exists(), "outside_dyn file should be removed");
+    assert!(!trash_dir.join("outside_dyn.txt").exists());
 
-    // 3. Attempting to delete inside Trash itself -> still hard-blocked (exit 126)!
-    let trash_target = trash_dir.join("outside.txt");
+    // 3. Attempting to delete inside ~/.Trash itself -> still hard-blocked (exit 126)!
+    let trash_target = home_trash.join("outside.txt");
+    std::fs::write(&trash_target, "keep").unwrap();
     let o_trash = run_agent_prefix(
         &fx,
         &nested,
@@ -845,19 +842,16 @@ fn guard_still_blocks_rm_outside_git_root_with_real_path() {
         "expected deleting inside Trash to be blocked with 126, got stderr={:?}",
         o_trash.stderr
     );
-    assert!(trash_target.exists(), "file in Trash must be protected");
+    assert!(trash_target.exists(), "file in ~/.Trash must be protected");
 
-    // 4. Strict mode (`RUSH_GUARD_TRASH=0`): rm outside Git root -> blocked (exit 126).
+    // 4. RUSH_GUARD_TRASH=0 no longer has any effect: outside target is deleted directly.
     let o3 = run_agent_prefix(&fx, &nested, "rm -f ../../outside_strict.txt", &strict_env);
     assert_eq!(
-        o3.code, 126,
-        "expected strict guard deny 126, got stderr={:?}",
+        o3.code, 0,
+        "expected RUSH_GUARD_TRASH=0 to have no effect, got stderr={:?}",
         o3.stderr
     );
-    assert!(
-        outside_strict.exists(),
-        "outside_strict must not be deleted"
-    );
+    assert!(!outside_strict.exists(), "outside_strict should be removed");
 
     // 5. rm inside Git root -> allowed AND runs in-process under RUSH_TOOL_STRICT=1!
     let o4 = run_agent_prefix(&fx, &nested, "rm inside.txt", &[("RUSH_TOOL_STRICT", "1")]);

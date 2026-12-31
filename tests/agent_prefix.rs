@@ -1882,10 +1882,9 @@ fn claude_v21_env_rm_guard_and_bash_versinfo_preambles() {
         "tampered rm-guard must defer: {tr:?}"
     );
 
-    // `guard.rs` must still block a destructive `rm` even with the `rm-guard` PATH wrapper.
-    let victim = env.victim();
+    // `guard.rs` must still block a protected target even with the `rm-guard` PATH wrapper.
     let guarded_rm_inv = format!(
-        "source {snap_str} 2>/dev/null || true && {{ {{ \\builtin test -x {rm_dir_str}/rm && \\builtin test -r {rm_dir_str}/rm && \\builtin test -x /bin/sh && \\builtin export PATH={rm_dir_str}\"${{PATH:+:$PATH}}\" && \\builtin shopt -s checkhash; }} 2>/dev/null || :; }} && eval 'rm -rf {victim}' < /dev/null && pwd -P >| {cwd_str}"
+        "source {snap_str} 2>/dev/null || true && {{ {{ \\builtin test -x {rm_dir_str}/rm && \\builtin test -r {rm_dir_str}/rm && \\builtin test -x /bin/sh && \\builtin export PATH={rm_dir_str}\"${{PATH:+:$PATH}}\" && \\builtin shopt -s checkhash; }} 2>/dev/null || :; }} && eval 'rm -rf ..' < /dev/null && pwd -P >| {cwd_str}"
     );
     let (o, tr) = env.rush_guarded(&guarded_rm_inv);
     assert_eq!(

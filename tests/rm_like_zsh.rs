@@ -72,15 +72,14 @@ impl Space {
         }
     }
 
-    fn run_agent_in(
-        &self,
-        dir: &Path,
-        script: &str,
-        extra_env: &[(&str, &str)],
-    ) -> common::Out {
+    fn run_agent_in(&self, dir: &Path, script: &str, extra_env: &[(&str, &str)]) -> common::Out {
         let mut c = common::command(RUSH);
         c.arg("--agent-prefix")
-            .arg(common::zsh::invocation(&self.snapshot, script, &self.cwd_file))
+            .arg(common::zsh::invocation(
+                &self.snapshot,
+                script,
+                &self.cwd_file,
+            ))
             .current_dir(dir)
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
@@ -481,6 +480,10 @@ fn non_utf8_filename_matches_zsh() {
     let ro = run(RUSH, &r.work, &r.home, &bad);
     let zo = run("/bin/zsh", &z.work, &z.home, &bad_z);
     assert_eq!(ro.code, zo.code);
-    assert!(!ro.stderr.to_lowercase().contains("trash"), "stderr={}", ro.stderr);
+    assert!(
+        !ro.stderr.to_lowercase().contains("trash"),
+        "stderr={}",
+        ro.stderr
+    );
     assert_eq!(norm(&ro.stderr, &r), norm(&zo.stderr, &z));
 }

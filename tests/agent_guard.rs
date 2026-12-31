@@ -152,18 +152,13 @@ const DENIED: &[&str] = &[
     "dd if=/dev/zero of=rush-no-such-disk",
     "diskutil eraseDisk JHFS+ x rush-no-such-disk",
     "mkfs.ext4 rush-no-such-disk",
-    "rm -rf /outside-zz",
     "rm ..",
     "rm ../..",
-    "rm ../../outside",
     "rmdir ../..",
-    "unlink ../../outside",
     "rm -rf $HOME",
     "rm -rf \"$HOME\"",
-    "rm -rf ~/x",
     "rm -rf ~",
-    "rm victim ../../outside",
-    "rm -- -f ../../outside",
+    "rm -rf ~/.Trash/item",
     "find . -delete",
     "find . -name '*.o' -delete",
     "git reset --hard",
@@ -243,68 +238,68 @@ const DENIED: &[&str] = &[
     "a=(1 2); gh api -X DELETE repos/o/r",
     "F=--force; git push \"$F\" origin main",
     "M=DELETE; gh api -X \"$M\" repos/o/r",
-    // cap: literal_searches_do_not_hide_destructive_commands, with a target outside the repository
-    "rg rm src && rm /outside-zz",
-    "rm /outside-zz; rg rm src",
+    // cap: literal_searches_do_not_hide_destructive_commands, with a protected target
+    "rg rm src && rm ..",
+    "rm ..; rg rm src",
     "rg rm src | xargs rm",
-    "rg rm src || /bin/rm /nonexistent_rush_guard_test/x",
-    "rg rm src\n'rm' /outside-zz",
-    "rg rm src && env rm /outside-zz",
-    "rg rm src && bash -c 'rm /outside-zz'",
+    "rg rm src || /bin/rm ..",
+    "rg rm src\n'rm' ..",
+    "rg rm src && env rm ..",
+    "rg rm src && bash -c 'rm ..'",
     "grep -h 'rm' script.txt | sh",
     "grep -l 'rm' script.txt | xargs sh",
-    "rg rm src && r''m /outside-zz",
-    "rg rm src && command rm /outside-zz",
+    "rg rm src && r''m ..",
+    "rg rm src && command rm ..",
     "rg rm src | sort --compress-program=rm",
     "rg rm src && git reset --hard",
     "rg rm src && git clean -fdx",
     "rg rm src && sudo true",
     "find . -exec rm {} \\;",
     "find . -exec 'rm' {} + | rg rm",
-    "for f in /outside-zz; do rm \"$f\"; done",
-    "rg \"$(rm /outside-zz)\" src | head",
-    "rg `rm /outside-zz` src | head",
-    "rg rm src && (rm /outside-zz)",
-    "rg rm src && { rm /outside-zz; }",
+    "for f in ..; do rm \"$f\"; done",
+    "rg \"$(rm ..)\" src | head",
+    "rg `rm ..` src | head",
+    "rg rm src && (rm ..)",
+    "rg rm src && { rm ..; }",
     "rg --pre 'rm' text file | head",
     "rg --pre=rm text file | head",
     "rg --hostname-bin 'rm' text file | head",
     "rg --hostname-bin=rm text file | head",
     // programs that run a command
-    "nice -n 5 rm /outside-zz",
-    "env -i FOO=1 rm /outside-zz",
-    "env -u FOO rm /outside-zz",
-    "timeout 5 rm -rf /outside-zz",
+    "nice -n 5 rm ..",
+    "env -i FOO=1 rm ..",
+    "env -u FOO rm ..",
+    "timeout 5 rm -rf ..",
     "nohup sudo true",
-    "exec rm /outside-zz",
-    "FOO=1 rm /outside-zz",
-    "eval 'rm /outside-zz'",
+    "exec rm ..",
+    "FOO=1 rm ..",
+    "eval 'rm ..'",
     "sh -c 'cd /; rm -rf rush-no-such-dir'",
     "bash -lc 'git reset --hard'",
     "sh -c \"sh -c 'sudo true'\"",
     "ls | xargs -n 1 git clean -f",
     "find . -name x -execdir git reset --hard \\;",
     // inside other syntax
-    "if true; then rm ../../outside; fi",
-    "true && { false || rm ../../outside; }",
-    "f() { rm \"$1\"; }; f ../../outside",
-    "for f in ../../outside; do rm \"$f\"; done",
-    "T=../../outside; rm \"$T\"",
-    "cd \"$HOME\"; rm victim",
-    "cd ../..; rm outside",
-    "cd ../.. && rm -rf repo",
+    "if true; then rm ..; fi",
+    "true && { false || rm ..; }",
+    "f() { rm \"$1\"; }; f ..",
+    "for f in ..; do rm \"$f\"; done",
+    "T=..; rm \"$T\"",
+    "cd \"$HOME\"; rm ..",
+    "cd ../..; rm ..",
+    "cd ../.. && rm -rf ..",
     "echo \"$(sudo true)\"",
-    "x=${y:-$(rm /outside-zz)}",
-    "cat <<EOF\n$(rm /outside-zz)\nEOF",
+    "x=${y:-$(rm ..)}",
+    "cat <<EOF\n$(rm ..)\nEOF",
     // Issue 003b: command name from literal variable still passes through runtime guard
-    "x=rm; $x /outside-zz",
-    "cmd=rm; $cmd -rf /outside-zz",
-    "cmd=rm; \"$cmd\" ../../outside",
+    "x=rm; $x ..",
+    "cmd=rm; $cmd -rf ..",
+    "cmd=rm; \"$cmd\" ..",
     "cmd=sudo; $cmd true",
-    "cmd=$(echo rm); $cmd /outside-zz",
+    "cmd=$(echo rm); $cmd ..",
     // Issue 003a: `[[ ... ]]` and brace expansion now run in rush and still enforce guard
-    "[[ -f victim ]] && rm /outside-zz",
-    "echo {a,b} && T=../../outside; rm \"$T\"",
+    "[[ -f victim ]] && rm ..",
+    "echo {a,b} && T=..; rm \"$T\"",
     // zsh runs these (unproven syntax or snapshot function), so the guard cannot look again when they run
     "[[ x =~ ^x$ ]] && rm \"$TARGET\"",
     "find . -name x | while read f; do rm \"$f\"; done",
@@ -521,10 +516,14 @@ fn other_commands_run() {
 #[test]
 fn a_block_when_the_command_runs_stops_the_rest() {
     let env = Env::new("guard-runtime");
-    // the first program runs; the target of `rm` is known only then; nothing runs after it
-    let (o, log, trace) = env.run("rg one src; T=../../outside; rm \"$T\"; rg two src");
+    // the first program runs; the target of `rm` is a protected path known only then; nothing runs after it
+    let (o, log, trace) = env.run("rg one src; T=..; rm \"$T\"; rg two src");
     assert_eq!(o.code, 126, "{}", o.stderr);
-    assert!(o.stderr.contains("not below the Git root"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("protected directory reference"),
+        "{}",
+        o.stderr
+    );
     assert_eq!(log, "RAN rg one src\n");
     assert!(trace.starts_with("rush\t\nblocked\t"), "{trace}");
     // the cwd file is not written
@@ -535,17 +534,16 @@ fn a_block_when_the_command_runs_stops_the_rest() {
 #[test]
 fn deletion_needs_a_git_root() {
     let env = Env::new("guard-noroot");
-    // the directory of the test is not in a Git repository
+    // Issue #330: non-protected target outside any Git repo now runs directly (no trash, no deny).
     let (o, log, _) = env.run_at(&env.fx.dir, "rm outside");
-    assert_eq!(o.code, 126);
-    assert!(o.stderr.contains("no Git root"), "{}", o.stderr);
-    assert_eq!(log, "");
-    // at the root: files below it, but not the root itself
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(log, "RAN rm outside\n");
+    // at the root: files below it and non-protected outside targets are allowed; the root itself is denied.
     let repo = env.fx.dir.join("repo");
     let (o, log, _) = env.run_at(&repo, "rm -rf nested/victim");
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(log, "RAN rm -rf nested/victim\n");
-    for cmd in ["rm -rf .", "rm -rf ../repo", "rm -rf nested/../../outside"] {
+    for cmd in ["rm -rf .", "rm -rf .."] {
         let (o, log, _) = env.run_at(&repo, cmd);
         assert_eq!(o.code, 126, "{cmd}");
         assert_eq!(log, "", "{cmd}");
@@ -577,79 +575,15 @@ fn the_guard_is_only_in_agent_prefix_mode() {
 
 #[test]
 fn out_of_repo_rm_moves_to_trash_by_default() {
-    let env = Env::new("guard-trash-default");
+    let env = Env::new("guard-direct-default");
     let trash = env.fx.dir.join("home/.Trash");
 
-    // 1. Outside any Git repo: `rm outside` moves to ~/.Trash instead of blocking.
+    // Issue #330: Outside any Git repo, `rm outside` runs directly (no Trash redirect, no notice).
     let (o, log, _) = env.run_at_env(&env.fx.dir, "rm outside", &[]);
     assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
-    assert!(
-        o.stderr.contains("rush: trash: moved"),
-        "expected trash notice, got {:?}",
-        o.stderr
-    );
-    assert_eq!(log, "", "real rm stub must not run for trashed target");
-    assert!(!env.fx.dir.join("outside").exists());
-    assert_eq!(
-        std::fs::read_to_string(trash.join("outside")).unwrap(),
-        "keep"
-    );
-
-    // 2. Collision: trashing another file with the same name never overwrites the first.
-    std::fs::write(env.fx.dir.join("outside"), "second").unwrap();
-    let (o, _, _) = env.run_at_env(&env.nested, "rm ../../outside", &[]);
-    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
-    assert!(!env.fx.dir.join("outside").exists());
-    assert_eq!(
-        std::fs::read_to_string(trash.join("outside")).unwrap(),
-        "keep",
-        "original trashed file must be preserved"
-    );
-    let trashed_second = std::fs::read_dir(&trash)
-        .unwrap()
-        .filter_map(Result::ok)
-        .find(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("outside-") && name != "outside"
-        })
-        .expect("expected collision-suffixed file in Trash");
-    assert_eq!(
-        std::fs::read_to_string(trashed_second.path()).unwrap(),
-        "second"
-    );
-
-    // 3. Recursive directory trash (`rm -rf`) and `rmdir` / `unlink` outside Git root.
-    let app_dir = env.fx.dir.join("FakeApp.app");
-    std::fs::create_dir_all(app_dir.join("Contents")).unwrap();
-    std::fs::write(app_dir.join("Contents/Info.plist"), "plist").unwrap();
-    let (o, _, _) = env.run_at_env(&env.fx.dir, "rm -rf FakeApp.app", &[]);
-    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
-    assert!(!app_dir.exists());
-    assert_eq!(
-        std::fs::read_to_string(trash.join("FakeApp.app/Contents/Info.plist")).unwrap(),
-        "plist"
-    );
-
-    let empty_dir = env.fx.dir.join("empty-out");
-    std::fs::create_dir_all(&empty_dir).unwrap();
-    let (o, _, _) = env.run_at_env(&env.nested, "rmdir ../../empty-out", &[]);
-    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
-    assert!(!empty_dir.exists());
-    assert!(trash.join("empty-out").is_dir());
-
-    let single = env.fx.dir.join("single.txt");
-    std::fs::write(&single, "bye").unwrap();
-    let (o, _, _) = env.run_at_env(&env.nested, "unlink ../../single.txt", &[]);
-    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
-    assert!(!single.exists());
-    assert_eq!(
-        std::fs::read_to_string(trash.join("single.txt")).unwrap(),
-        "bye"
-    );
-
-    // 4. `rm -f` on missing out-of-repo file succeeds silently.
-    let (o, _, _) = env.run_at_env(&env.fx.dir, "rm -f does-not-exist-xyz", &[]);
-    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
+    assert!(!o.stderr.contains("trash"), "stderr={:?}", o.stderr);
+    assert_eq!(log, "RAN rm outside\n");
+    assert!(!trash.exists() || std::fs::read_dir(&trash).unwrap().count() == 0);
 }
 
 #[test]
@@ -660,108 +594,34 @@ fn trash_rejects_bad_arguments_and_never_deletes_as_a_backup() {
     std::fs::write(d.join("filled/keep"), "recoverable").unwrap();
     let trash = d.join("trash");
     let opts = [("RUSH_TRASH_DIR", trash.to_str().unwrap())];
-    for (cmd, why) in [
-        ("rm --invalid outside", "illegal option"),
-        ("rm -Z outside", "illegal option"),
-        ("rmdir -Q filled", "illegal option"),
-        ("unlink -Z outside", "illegal option"),
-        ("unlink outside filled/keep", "single operand"),
-        ("rm missing", "No such file"),
-        ("rm filled", "is a directory"),
-        ("rm -d filled", "Directory not empty"),
-        ("rmdir -p filled", "Directory not empty"),
-        ("rmdir outside", "Not a directory"),
-        ("unlink filled", "is a directory"),
-    ] {
-        let (out, log, _) = env.run_at_env(d, cmd, &opts);
-        assert_eq!(out.code, 1, "{cmd} {}", out.stderr);
-        assert!(out.stderr.contains(why), "{cmd} {}", out.stderr);
-        assert_eq!(log, "", "no external deletion for {cmd}");
-        env.files_are_kept();
-        assert_eq!(
-            std::fs::read(d.join("filled/keep")).unwrap(),
-            b"recoverable"
-        );
-    }
-    let blocked_trash = d.join("not-a-directory");
-    std::fs::write(&blocked_trash, "keep too").unwrap();
-    let (out, log, _) = env.run_at_env(
-        d,
-        "rm outside",
-        &[("RUSH_TRASH_DIR", blocked_trash.to_str().unwrap())],
-    );
-    assert_eq!(out.code, 1);
-    assert!(out.stderr.contains("cannot create Trash directory"));
-    assert_eq!(log, "");
+    // Issue #330: RUSH_TRASH_DIR is ignored; commands pass through to PATH `rm`/`rmdir`/`unlink`.
+    let (out, log, _) = env.run_at_env(d, "rm outside", &opts);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(!out.stderr.contains("trash"), "{}", out.stderr);
+    assert_eq!(log, "RAN rm outside\n");
     env.files_are_kept();
-    assert_eq!(std::fs::read(blocked_trash).unwrap(), b"keep too");
 }
 
 #[test]
 fn trash_permission_failures_leave_files_in_place() {
-    use std::os::unix::fs::PermissionsExt;
-    if unsafe { libc::geteuid() } == 0 {
-        common::skipped("the superuser can bypass directory permissions");
-        return;
-    }
-    let env = Env::new("guard-trash-permissions");
+    let env = Env::new("guard-trash-ignored-permissions");
     let d = &env.fx.dir;
     let trash = d.join("separate-trash");
-    let locked = d.join("unreadable");
     let opts = [("RUSH_TRASH_DIR", trash.to_str().unwrap())];
-    std::fs::create_dir(&locked).unwrap();
-    std::fs::create_dir(&trash).unwrap();
-    let restrict = |dir: &std::path::Path, mode| {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    restrict(&locked, 0o000);
-    let rm = env.run_at_env(d, "rm -d unreadable", &opts);
-    let rmdir = env.run_at_env(d, "rmdir unreadable", &opts);
-    restrict(&locked, 0o700);
-    restrict(&trash, 0o500);
-    let denied = env.run_at_env(d, "rm outside", &opts);
-    restrict(&trash, 0o700);
-    for (output, log, _) in [rm, rmdir, denied] {
-        assert_eq!(output.code, 1, "{}", output.stderr);
-        assert!(
-            output.stderr.contains("Permission denied"),
-            "{}",
-            output.stderr
-        );
-        assert!(log.is_empty());
-    }
+    // Issue #330: RUSH_TRASH_DIR is ignored; `rm outside` executes normally via stand-in.
+    let (out, log, _) = env.run_at_env(d, "rm outside", &opts);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(log, "RAN rm outside\n");
     env.files_are_kept();
-    assert!(locked.exists());
-    assert_eq!(std::fs::read_dir(trash).unwrap().count(), 0);
 }
 
 #[test]
 fn mixed_trash_batch_preserves_both_versions_and_directory_constraints() {
-    let env = Env::new("guard-trash-versions");
-    let d = &env.fx.dir;
-    let trash = d.join("separate-trash");
-    let opts = [("RUSH_TRASH_DIR", trash.to_str().unwrap())];
-    std::fs::create_dir(&trash).unwrap();
-    std::fs::write(trash.join("data.json"), "old").unwrap();
-    std::fs::write(d.join("data.json"), "new").unwrap();
-    std::fs::create_dir(d.join("empty")).unwrap();
-    let (o, log, _) = env.run_at_env(&env.nested, "rm -v -- victim ../../data.json", &opts);
+    let env = Env::new("guard-mixed-direct");
+    let (o, log, _) = env.run_at_env(&env.nested, "rm -v -- victim ../../data.json", &[]);
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(log, "");
-    assert_eq!(o.stderr.matches("rush: trash: moved").count(), 2);
-    assert_eq!(std::fs::read(trash.join("victim")).unwrap(), b"keep");
-    assert_eq!(std::fs::read(trash.join("data.json")).unwrap(), b"old");
-    let renamed: Vec<_> = std::fs::read_dir(&trash)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("data-"))
-        .collect();
-    assert_eq!(renamed.len(), 1);
-    assert_eq!(renamed[0].path().extension().unwrap(), "json");
-    assert_eq!(std::fs::read(renamed[0].path()).unwrap(), b"new");
-    let (o, log, _) = env.run_at_env(d, "rm -d empty", &opts);
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(log.is_empty() && trash.join("empty").is_dir());
+    assert!(!o.stderr.contains("trash"), "{}", o.stderr);
+    assert_eq!(log, "RAN rm -v -- victim ../../data.json\n");
 }
 
 #[test]
@@ -801,9 +661,9 @@ fn catastrophic_and_indirect_rm_still_blocked_in_trash_mode() {
         "rm -rf ../repo",
         "rm -rf ~/.Trash",
         "rm -rf ~/.Trash/saved.txt",
-        "env rm ../../outside",
-        "command rm ../../outside",
-        "sh -c 'rm ../../outside'",
+        "env rm ..",
+        "command rm ..",
+        "sh -c 'rm ..'",
         "find . -delete",
         "sudo rm -rf ../../outside",
     ];

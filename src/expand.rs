@@ -1036,12 +1036,8 @@ impl Shell {
             };
             if self.opts.guard {
                 use crate::guard::{check_argv, ArgvAction};
-                match check_argv(&argv) {
-                    ArgvAction::Deny(reason) => crate::agent::blocked_at_run(&reason),
-                    // A direct tool call would unlink the file. Leave the
-                    // entire operation to run_simple's normal Trash path.
-                    ArgvAction::Trash => return Ok(None),
-                    ArgvAction::Allow => {}
+                if let ArgvAction::Deny(reason) = check_argv(&argv) {
+                    crate::agent::blocked_at_run(&reason);
                 }
             }
             let mut io = Io::capture();

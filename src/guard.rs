@@ -51,8 +51,7 @@ pub enum Verdict {
     /// A command name that is not literal: the guard cannot tell what runs.
     Opaque,
     /// Not decided before the run: the words of a guarded command are not literal, or
-    /// the current directory changes first, or a direct `rm`/`rmdir`/`unlink` outside
-    /// a Git repository will be redirected to Trash by rush at runtime.
+    /// the current directory changes first.
     Runtime(String),
     Deny(String),
 }
@@ -61,31 +60,11 @@ pub enum Verdict {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArgvAction {
     Allow,
-    /// Redirect direct `rm`/`rmdir`/`unlink` outside a Git repository to Trash.
-    Trash,
     Deny(String),
 }
 
-/// Whether out-of-repo `rm`/`rmdir`/`unlink` redirects to Trash instead of blocking.
-/// Enabled by default; set `RUSH_GUARD_TRASH=0` (or `false`) to restore strict blocking.
-pub fn trash_mode_enabled() -> bool {
-    match std::env::var("RUSH_GUARD_TRASH") {
-        Ok(v) => !matches!(
-            v.trim(),
-            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
-        ),
-        Err(_) => true,
-    }
-}
-
-/// Resolve the Trash directory (`RUSH_TRASH_DIR` if set, otherwise `$HOME/.Trash`).
+/// Resolve the default Trash directory (`$HOME/.Trash`) so targets inside it remain protected.
 pub fn trash_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("RUSH_TRASH_DIR") {
-        if !dir.trim().is_empty() {
-            let p = PathBuf::from(dir);
-            return Some(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_normalize(&p)));
-        }
-    }
     let home = std::env::var("HOME").ok()?;
     if home.trim().is_empty() {
         return None;
@@ -764,9 +743,6 @@ struct Guard<'a> {
     /// The standard input of the commands, also in a block or a string.
     input: RefCell<Input>,
     depth: u32,
-    /// The commands are not in a string that another shell or `eval` runs, so rush can
-    /// move the targets of an `rm` to the Trash.
-    direct: bool,
     /// The commands are the action of a `trap`: what is known only when they run is no
     /// reason to deny them.
     trap: bool,
@@ -824,7 +800,6 @@ struct JudgedAs {
     moves: bool,
     called_elsewhere: bool,
     input: Input,
-    direct: bool,
     trap: bool,
 }
 
@@ -1620,7 +1595,6 @@ impl<'a> Guard<'a> {
             leaves: list.program().is_some_and(leaves_dir),
             input: RefCell::default(),
             depth: 0,
-            direct: true,
             trap: false,
             unrun: true,
             unverified: Cell::new(None),
@@ -1640,7 +1614,6 @@ impl<'a> Guard<'a> {
             leaves: false,
             input: RefCell::default(),
             depth: 0,
-            direct: true,
             trap: false,
             unrun: true,
             unverified: Cell::new(None),
@@ -1809,7 +1782,7 @@ impl<'a> Guard<'a> {
                 if indirect {
                     Verdict::Deny(format!("`{program}' gets its targets from another program; the guard cannot check them"))
                 } else {
-                    self.remove(program, args, wrapped)
+                    self.remove(program, args)
                 }
             }
             "find" | "gfind" | "bfs" => self.find(args),
@@ -2559,7 +2532,6 @@ impl<'a> Guard<'a> {
             moves: start.moves,
             called_elsewhere,
             input: self.input.borrow().clone(),
-            direct: self.direct,
             trap: self.trap,
         };
         // a sourced file is found from the directory, and its verdict may be kept
@@ -2581,7 +2553,6 @@ impl<'a> Guard<'a> {
             leaves: start.moves || source.list.as_ref().is_ok_and(leaves_dir),
             input: self.input.borrow().inside(),
             depth: self.depth,
-            direct: self.direct,
             trap: self.trap,
             unrun: true,
             unverified: Cell::new(None),
@@ -2649,7 +2620,6 @@ impl<'a> Guard<'a> {
             leaves: self.leaves || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth,
-            direct: self.direct,
             trap: self.trap,
             unrun: self.unrun,
             unverified: Cell::new(None),
@@ -2740,7 +2710,6 @@ impl<'a> Guard<'a> {
                             leaves: true,
                             input: self.input.borrow().inside(),
                             depth: self.depth + 1,
-                            direct: false,
                             trap: self.trap,
                             unrun: true,
                             unverified: Cell::new(None),
@@ -2770,7 +2739,6 @@ impl<'a> Guard<'a> {
             leaves: moved || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
-            direct: false,
             trap: self.trap,
             unrun: true,
             unverified: Cell::new(None),
@@ -2843,7 +2811,6 @@ impl<'a> Guard<'a> {
             leaves: self.leaves || called_elsewhere || leaves_dir(&prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
-            direct: self.direct,
             trap: true,
             unrun: self.unrun,
             unverified: Cell::new(None),
@@ -2861,7 +2828,7 @@ impl<'a> Guard<'a> {
         }
     }
 
-    fn remove(&self, program: &str, args: Words, wrapped: bool) -> Verdict {
+    fn remove(&self, program: &str, args: Words) -> Verdict {
         // BSD `rm', `rmdir' and `unlink' stop reading options at the first operand:
         // a later word that starts with `-' is a path.
         let mut operands: Vec<&Option<String>> = Vec::new();
@@ -2913,49 +2880,32 @@ impl<'a> Guard<'a> {
             }
         };
         let root = workspace_root(&cwd);
-        let can_trash = trash_mode_enabled() && !wrapped && self.direct;
-        let mut needs_trash = root.is_none();
 
         for op in &operands {
             let op = op.as_deref().unwrap_or("");
             if op == "~" {
                 return Verdict::Deny(format!("`{program} ~' targets the home directory"));
             }
-            if op.starts_with("~/") {
-                if !can_trash {
-                    return Verdict::Deny(format!("`{program} {op}' is in the home directory"));
+            let target = if let Some(rest) = op.strip_prefix("~/") {
+                match std::env::var("HOME") {
+                    Ok(home) if !home.trim().is_empty() => {
+                        let base = PathBuf::from(home);
+                        resolve_target(&base, rest)
+                    }
+                    _ => {
+                        return Verdict::Deny(format!(
+                            "`{program} {op}': the home directory is not known"
+                        ));
+                    }
                 }
-                needs_trash = true;
-                continue;
-            }
-            let target = resolve_target(&cwd, op);
+            } else {
+                resolve_target(&cwd, op)
+            };
             if let Some(reason) = is_catastrophic_target(program, op, &target, root.as_deref()) {
                 return Verdict::Deny(reason);
             }
-            if let Some(ref r) = root {
-                if target == *r || !target.starts_with(r) {
-                    if !can_trash {
-                        return Verdict::Deny(format!(
-                            "`{program}' target `{op}' is not below the Git root `{}'",
-                            crate::raw::os_string(r)
-                        ));
-                    }
-                    needs_trash = true;
-                }
-            } else if !can_trash {
-                return Verdict::Deny(format!(
-                    "`{program}' outside a Git repository: `{}' has no Git root",
-                    crate::raw::os_string(cwd)
-                ));
-            }
         }
-        if needs_trash {
-            Verdict::Runtime(format!(
-                "`{program}' outside a Git repository will be moved to Trash by rush"
-            ))
-        } else {
-            Verdict::Allow
-        }
+        Verdict::Allow
     }
 
     // ----- the syntax tree -----
@@ -4348,7 +4298,7 @@ fn judge(prog: &Program, unrun: bool) -> Verdict {
     v.join(g.waiting())
 }
 
-/// Targets that must ALWAYS be blocked (never even moved to Trash).
+/// Targets that must ALWAYS be blocked.
 fn is_catastrophic_target(
     program: &str,
     raw_op: &str,
@@ -4461,7 +4411,6 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
     if !looks_at(first_arg) {
         return ArgvAction::Allow;
     }
-    let first = base(first_arg);
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
     let _judgement = work::Judgement::start();
     let verdict = Guard::at_run().words(&words, false);
@@ -4470,7 +4419,6 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
     }
     match verdict {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
-        Verdict::Runtime(_) if is_remove(first) => ArgvAction::Trash,
         _ => ArgvAction::Allow,
     }
 }
@@ -4847,7 +4795,6 @@ mod tests {
             leaves: false,
             input: RefCell::default(),
             depth: 0,
-            direct: true,
             trap: false,
             unrun: true,
             unverified: Cell::new(None),
@@ -4868,22 +4815,32 @@ mod tests {
         std::os::unix::fs::symlink(repo.join("file"), tmp.join("outside/link")).unwrap();
         // a link inside the repository that points outside
         std::os::unix::fs::symlink(tmp.join("outside"), repo.join("out")).unwrap();
+        // a link inside the repository that points at the Git root itself
+        std::os::unix::fs::symlink(&repo, repo.join("rootlink")).unwrap();
         let outside_link = tmp.join("outside/link");
         let outside_link = outside_link.to_str().unwrap();
+        // Issue #330: non-protected outside targets are allowed (no Trash redirect).
         for prog in ["rm", "unlink", "rmdir"] {
             let v = remove_verdict(&repo, &[prog, outside_link]);
-            assert!(!matches!(v, Verdict::Allow), "{prog} {outside_link}: {v:?}");
+            assert!(matches!(v, Verdict::Allow), "{prog} {outside_link}: {v:?}");
         }
         let v = remove_verdict(&repo, &["rm", "../outside/link"]);
-        assert!(!matches!(v, Verdict::Allow), "rm ../outside/link: {v:?}");
+        assert!(matches!(v, Verdict::Allow), "rm ../outside/link: {v:?}");
         // removing the in-repository link removes only the link
         assert!(matches!(
             remove_verdict(&repo, &["rm", "out"]),
             Verdict::Allow
         ));
-        // with a trailing slash the path goes through the link
+        assert!(matches!(
+            remove_verdict(&repo, &["rm", "rootlink"]),
+            Verdict::Allow
+        ));
+        // with a trailing slash the path goes through the link to the protected Git root
+        let v = remove_verdict(&repo, &["rm", "-r", "rootlink/"]);
+        assert!(matches!(v, Verdict::Deny(_)), "rm -r rootlink/: {v:?}");
+        // with a trailing slash pointing at a non-protected outside dir it is allowed
         let v = remove_verdict(&repo, &["rm", "-r", "out/"]);
-        assert!(!matches!(v, Verdict::Allow), "rm -r out/: {v:?}");
+        assert!(matches!(v, Verdict::Allow), "rm -r out/: {v:?}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4893,13 +4850,23 @@ mod tests {
         let repo = tmp.join("repo");
         std::fs::create_dir_all(repo.join("-x")).unwrap();
         std::fs::write(tmp.join("outside/f"), "x").unwrap();
+        // Non-protected target behind `-x/...` is now allowed (Issue #330).
         for argv in [
             &["rm", "file", "-x/../../outside/f"][..],
             &["rm", "-f", "file", "-x/../../outside/f"][..],
             &["unlink", "file", "-x/../../outside/f"][..],
         ] {
             let v = remove_verdict(&repo, argv);
-            assert!(!matches!(v, Verdict::Allow), "{argv:?}: {v:?}");
+            assert!(matches!(v, Verdict::Allow), "{argv:?}: {v:?}");
+        }
+        // Protected target (the Git root) behind `-x/..` is still denied.
+        for argv in [
+            &["rm", "file", "-x/.."][..],
+            &["rm", "-f", "file", "-x/.."][..],
+            &["unlink", "file", "-x/.."][..],
+        ] {
+            let v = remove_verdict(&repo, argv);
+            assert!(matches!(v, Verdict::Deny(_)), "{argv:?}: {v:?}");
         }
         assert!(matches!(
             remove_verdict(&repo, &["rm", "-f", "file"]),

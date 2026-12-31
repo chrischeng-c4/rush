@@ -1511,17 +1511,11 @@ impl Drop for NullStdin {
 
 fn exec_xargs_batch(argv: &[String], io: &mut Io, guard_active: bool) -> Result<i32, i32> {
     // CRITICAL: Always check the constructed child argv with the agent guard before executing.
-    match crate::guard::check_argv(argv) {
-        crate::guard::ArgvAction::Deny(reason) => {
-            if guard_active {
-                crate::agent::blocked_at_run(&reason);
-            }
-            return run_external_child(argv, io);
+    if let crate::guard::ArgvAction::Deny(reason) = crate::guard::check_argv(argv) {
+        if guard_active {
+            crate::agent::blocked_at_run(&reason);
         }
-        crate::guard::ArgvAction::Trash if guard_active => {
-            return Ok(crate::fs_tools::trash_rm(argv, io));
-        }
-        _ => {}
+        return run_external_child(argv, io);
     }
 
     let cmd = argv[0].as_str();

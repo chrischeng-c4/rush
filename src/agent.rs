@@ -4094,10 +4094,10 @@ fn severity(verdict: &Verdict) -> u8 {
     }
 }
 
-/// The verdict to use when another shell gets the command. rush cannot move a file to the
-/// trash then. `here` judges the paths from the current directory. After a `cd` of the
-/// preamble, the command also has to pass where it runs, and the stricter verdict counts,
-/// so that a `cd` never lets through what is refused without it.
+/// The verdict to use when another shell gets the command. `here` judges the paths from
+/// the current directory. After a `cd` of the preamble, the command also has to pass where
+/// it runs, and the stricter verdict counts, so that a `cd` never lets through what is
+/// refused without it.
 pub(crate) fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdict) -> Verdict {
     if !changes_dir_first(preamble) {
         return here;
@@ -4117,7 +4117,7 @@ pub(crate) fn verdict_elsewhere(prog: &Program, preamble: &[String], here: Verdi
         }
         Err(_) => return unknown(),
     };
-    // in `/`, each deletion is one for the trash
+    // in `/`, a relative deletion cannot be checked safely
     let from = target.as_deref().unwrap_or(Path::new("/"));
     if std::env::set_current_dir(from).is_err() {
         return unknown();
@@ -5861,7 +5861,7 @@ fn check_dialect_cmd(cmd: &Command, dialect: Dialect, state: &mut DialectCheckSt
 }
 
 /// zsh ends a block at such a `}`, so rush must not give it to a command as an argument.
-/// A `}` that is text for zsh stays with rush, and an `rm` there still uses the Trash.
+/// A `}` that is text for zsh stays with rush.
 fn stray_brace(word: &[Part], state: &mut DialectCheckState) {
     if guard::ends_block(word) {
         state.braces = Some("a `}' with no `{' ends a block in zsh");

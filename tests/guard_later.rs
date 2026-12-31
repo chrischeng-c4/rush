@@ -146,7 +146,8 @@ fn command_string_after_other_options() {
 /// stand-ins, so what these would run is a removal in the temporary directory.
 #[test]
 fn letters_that_look_like_a_long_option() {
-    let command = "rm -f ../outside/victim";
+    // Issue #330: use a protected target (`..`) so the guard must still deny it (126).
+    let command = "rm -f ..";
     let scripts: Vec<String> = [
         "bash +e -rcfile 'CMD'",
         "sh +x -rcfile 'CMD'",
@@ -316,17 +317,17 @@ fn action_of_a_trap() {
         "trap 'trap \"sudo true\" EXIT' INT; typeset -i q=1",
         "trap '{sudo,true}' EXIT; typeset -i q=1",
         "trap '{git,reset,--hard}' EXIT; typeset -i q=1",
-        "trap '{rm,-rf,../outside/victim}' EXIT; typeset -i q=1",
+        "trap '{rm,-rf,..}' EXIT; typeset -i q=1",
         "trap $\"sudo true\" EXIT; typeset -i q=1",
         "trap '. ./s.sh' EXIT; typeset -i q=1",
         "f() { trap 'sudo true' EXIT; }; f; typeset -i q=1",
         "(trap 'sudo true' EXIT); typeset -i q=1",
         "echo $(trap 'sudo true' EXIT); typeset -i q=1",
         "sh -c \"trap 'sudo true' EXIT\"",
-        // a target that is written out, and one that is not beside it
-        "trap 'rm -rf ../outside/victim' EXIT; typeset -i q=1",
-        "trap 'rm -rf \"$TARGET\" ../outside/victim' EXIT; typeset -i q=1",
-        "trap 'rm -rf ../outside/victim \"$TARGET\"' EXIT; typeset -i q=1",
+        // a protected target that is written out, and one that is not beside it
+        "trap 'rm -rf ..' EXIT; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" ..' EXIT; typeset -i q=1",
+        "trap 'rm -rf .. \"$TARGET\"' EXIT; typeset -i q=1",
         // rush runs it: before the commands in front of it, not after them
         "echo first > first; trap 'sudo true' EXIT",
     ]);
@@ -468,35 +469,33 @@ fn trap_without_a_guarded_command() {
 /// As without the trap: to the Trash when rush runs it, and not at all when it cannot.
 #[test]
 fn trap_with_a_target_outside_the_workspace() {
-    let env = Env::new("later-trap-trash");
+    let env = Env::new("later-trap-direct");
     let trash = env.fx.dir.join("trash");
     std::fs::create_dir_all(&trash).unwrap();
-    for (n, action) in ["rm -f ../outside/victim", "rm -f \"$TARGET\""]
-        .iter()
-        .enumerate()
-    {
+    for action in ["rm -f ../outside/victim", "rm -f \"$TARGET\""] {
         for entry in ["zsh", "bash", "sh"] {
             std::fs::write(&env.sb.victim, "keep").unwrap();
             let run = |rest: &str| {
                 let mut c = env.sb.command(RUSH);
                 c.arg0(entry)
-                    .args(["-c", &format!("trap '{action}' EXIT; {rest}")])
-                    .env("RUSH_GUARD_TRASH", "1")
-                    .env("RUSH_TRASH_DIR", &trash);
+                    .args(["-c", &format!("trap '{action}' EXIT; {rest}")]);
                 Env::output(c)
             };
-            if n == 0 {
-                let seen = run("typeset -i q=1");
-                assert_eq!(seen.code, Some(126), "{entry}: {action}: {}", seen.stderr);
-                env.sb.assert_untouched();
-            }
-            let before = std::fs::read_dir(&trash).unwrap().count();
+            // Issue #330: non-protected targets in `trap` run directly via stand-in `rm` (no trash).
             let seen = run("true");
             assert_eq!(seen.code, Some(0), "{entry}: {action}: {}", seen.stderr);
-            assert!(!std::path::Path::new(&env.sb.victim).exists());
-            assert_eq!(std::fs::read_dir(&trash).unwrap().count(), before + 1);
-            env.sb.stand_ins.assert_not_run();
+            assert!(!seen.stderr.contains("trash"), "{entry}: {}", seen.stderr);
+            assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+            let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
         }
+    }
+    // Protected target in `trap` handed over to another shell is still denied (126).
+    for entry in ["zsh", "bash", "sh"] {
+        let mut c = env.sb.command(RUSH);
+        c.arg0(entry)
+            .args(["-c", "trap 'rm -f ..' EXIT; typeset -i q=1"]);
+        let seen = Env::output(c);
+        assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
     }
 }
 

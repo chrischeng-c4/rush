@@ -595,7 +595,6 @@ impl Guard<'_> {
         let list = parsed.as_ref().map_or(List::Text(text), List::Program);
         let mut inner = Guard::first_within(list, self.cwd.clone());
         inner.trap = true;
-        inner.direct = false;
         match &parsed {
             Ok(prog) => inner.whole(prog),
             // where a string or a pattern is a command is not known, so only the names count
