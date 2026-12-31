@@ -725,7 +725,7 @@ fn model_armor_sanitize_supports_no_match_warn_block_fail_open_and_writes() {
                 br#"{"id":"evil","content":"INJECTION_PAYLOAD SECRET_TEXT"}"#.to_vec(),
             );
         }
-        if req.target.contains("/files/paged") {
+        if req.target == "/drive/v3/files" {
             return ReplyKind::Json(
                 200,
                 br#"{"files":[{"name":"clean"}],"nextPageToken":"p2"}"#.to_vec(),
@@ -845,4 +845,27 @@ fn model_armor_sanitize_supports_no_match_warn_block_fail_open_and_writes() {
     );
     // Only the original Drive GET ran; zero Model Armor requests were sent.
     assert_eq!(server.take().len(), 1);
+
+    // 7. `--page-all` sanitizes each page; block mode blocks page 2 on injection.
+    let out = home
+        .command(
+            &format!("gws drive files list --page-all --page-delay 0 --sanitize {tpl}"),
+            &server.base,
+        )
+        .env("GOOGLE_WORKSPACE_CLI_SANITIZE_MODE", "block")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"name\":\"clean\""), "{stdout}");
+    assert!(
+        stdout.contains("Content blocked by Model Armor"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("INJECTION_PAYLOAD"),
+        "blocked page 2 must not leak: {stdout}"
+    );
+    // Page 1 GET + page 1 sanitize + page 2 GET + page 2 sanitize = 4 requests.
+    assert_eq!(server.take().len(), 4);
 }

@@ -21,6 +21,7 @@ mod output;
 mod prompt;
 mod registry;
 mod report;
+mod sanitize;
 mod schema;
 mod setup;
 mod skills;
@@ -124,17 +125,6 @@ fn original_installed(arg0: &str, env: &Env<'_>) -> bool {
     crate::shell::Shell::search_path(path_value(env), "gws").is_some()
 }
 
-/// Screening responses is not done here yet.
-fn screening_var(env: &Env<'_>) -> Option<&'static str> {
-    [
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
-        "GWS_SANITIZE_TEMPLATE",
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_MODE",
-    ]
-    .into_iter()
-    .find(|name| env.get(name).is_some())
-}
-
 /// The words which name resources and a method: those which are neither a
 /// flag nor the value of one.
 fn method_words(args: &[String]) -> Vec<&str> {
@@ -155,12 +145,7 @@ fn method_words(args: &[String]) -> Vec<&str> {
 }
 
 /// What the words alone show Rush cannot handle yet, without reading Discovery.
-fn unsupported_hint(
-    alias: &str,
-    api: &str,
-    args: &[String],
-    env: &Env<'_>,
-) -> Option<Cow<'static, str>> {
+fn unsupported_hint(alias: &str, api: &str, args: &[String]) -> Option<Cow<'static, str>> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return None;
     }
@@ -169,24 +154,11 @@ fn unsupported_hint(
     if words.contains(&"help") {
         return None;
     }
-    let given = |flag: &str| {
-        args.iter()
-            .any(|a| a.split_once('=').map_or(a.as_str(), |f| f.0) == flag)
-    };
-    if given("--sanitize") {
-        return Some(Cow::Borrowed("--sanitize (Model Armor)"));
-    }
-    if let Some(var) = screening_var(env) {
-        return Some(Cow::Owned(format!("{var} (Model Armor)")));
-    }
     if let Some(&helper) = words.first().filter(|w| w.starts_with('+')) {
         if api == "sheets" && helper == "+read" {
             return None;
         }
         return Some(Cow::Owned(format!("helper '{alias} {helper}'")));
-    }
-    if given("--upload") {
-        return Some(Cow::Borrowed("--upload (media upload)"));
     }
     None
 }
@@ -247,7 +219,7 @@ fn service_command(
     let service = surface::service(name).map_err(Failure::Validation)?;
     let version = version.or(suffix).unwrap_or(service.version);
     let args = service_words(words, first);
-    let hint = unsupported_hint(name, service.api, &args, env);
+    let hint = unsupported_hint(name, service.api, &args);
     // With no original to run it, usage errors are still reported here.
     if let Some(reason) = hint.as_ref().filter(|_| original_installed(arg0, env)) {
         return Err(Stop::Original(reason.clone()));
@@ -293,12 +265,6 @@ fn service_command(
             Format::Json
         }),
     };
-    if matches.flag("sanitize") {
-        return Err(Stop::Original(Cow::Borrowed("--sanitize (Model Armor)")));
-    }
-    if let Some(var) = screening_var(env) {
-        return Err(Stop::Original(Cow::Owned(format!("{var} (Model Armor)"))));
-    }
     if matches.path.first().is_some_and(|p| p.starts_with('+')) {
         // `+read` is `values.get` with the default printer.
         if service.api != "sheets" || matches.path != ["+read"] {
@@ -328,9 +294,6 @@ fn service_command(
             matches.path.join(".")
         )))
     })?;
-    if matches.flag("upload") {
-        return Err(Stop::Original(Cow::Borrowed("--upload (media upload)")));
-    }
     execute::run(env, &dir, &doc, method, &matches, format, warning)
 }
 
@@ -405,14 +368,9 @@ pub(super) fn status(words: &[String]) -> Option<&'static str> {
         _ => {
             let service = surface::service(first.split(':').next()?).ok()?;
             let args = service_words(words, first);
-            if args.iter().any(|a| {
-                a == "--upload"
-                    || a.starts_with("--upload=")
-                    || a == "--sanitize"
-                    || a.starts_with("--sanitize=")
-            }) {
-                return None;
-            }
+            let upload = args
+                .iter()
+                .any(|a| a == "--upload" || a.starts_with("--upload="));
             let path = method_words(&args);
             let named = *path.last()?;
             if path.first().is_some_and(|w| w.starts_with('+')) {
@@ -430,7 +388,7 @@ pub(super) fn status(words: &[String]) -> Option<&'static str> {
             let read = ["get", "list", "export"]
                 .iter()
                 .any(|verb| named.starts_with(verb));
-            (read || known_write).then_some("daemon")
+            (read || known_write).then_some(if upload { "in-process" } else { "daemon" })
         }
     }
 }
@@ -454,7 +412,7 @@ mod tests {
             ("gmail users messages search", None),
             ("drive:v3 files export", Some("daemon")),
             ("drive files delete", Some("daemon")),
-            ("drive files create --upload f.txt", None),
+            ("drive files create --upload f.txt", Some("in-process")),
             ("nothing files list", None),
             ("drive", None),
             ("", None),

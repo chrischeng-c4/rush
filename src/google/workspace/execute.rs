@@ -6,14 +6,15 @@ use super::cli::Matches;
 use super::discovery::{self, Mock};
 use super::output::Format;
 use super::report::{dangerous, printable, Failure};
+use super::sanitize::{self, SanitizeConfig};
 use super::value::{self, Value};
 use super::{account, auth};
-use crate::curl_ffi::{ApiOptions, CurlClient};
+use crate::curl_ffi::{ApiOptions, CurlClient, StreamOptions};
 use crate::google::{rpc, CliOutput, Env};
 use crate::ipc::{Json, RPC_LIMIT};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -129,7 +130,7 @@ fn as_text(value: &Value) -> String {
 }
 
 /// A `{+name}` value may span path segments, but not escape them.
-fn resource_name(text: &str) -> Result<(), Failure> {
+pub(super) fn resource_name(text: &str) -> Result<(), Failure> {
     let rule = if text.is_empty() {
         return Err(invalid("Resource name must not be empty"));
     } else if text.split('/').any(|s| s == "..") {
@@ -170,11 +171,19 @@ struct Request {
 }
 
 impl Request {
-    /// The URL sent, with the token of a following page.
-    fn full(&self, page: Option<&str>) -> String {
+    /// The URL sent, with optional extra query parameter(s).
+    fn full(&self, page: Option<&str>, upload_multipart: bool) -> String {
         let mut out = self.url.clone();
-        let extra = page.map(|p| ("pageToken".to_string(), p.to_string()));
-        for (i, (key, value)) in self.query.iter().chain(extra.as_ref()).enumerate() {
+        let page_param = page.map(|p| ("pageToken".to_string(), p.to_string()));
+        let upload_param =
+            upload_multipart.then(|| ("uploadType".to_string(), "multipart".to_string()));
+        for (i, (key, value)) in self
+            .query
+            .iter()
+            .chain(page_param.as_ref())
+            .chain(upload_param.as_ref())
+            .enumerate()
+        {
             out.push(if i == 0 && !out.contains('?') {
                 '?'
             } else {
@@ -216,10 +225,47 @@ fn template(method: &Value) -> &str {
     }
 }
 
+fn render_template(
+    template: &str,
+    params: &BTreeMap<String, Value>,
+    out: &mut String,
+) -> Result<(), Failure> {
+    let mut at = 0;
+    for (start, end, reserved, name) in markers(template) {
+        out.push_str(&template[at..start]);
+        at = end;
+        let Some(value) = params.get(name) else {
+            out.push_str(&template[start..end]);
+            continue;
+        };
+        let text = as_text(value);
+        if reserved {
+            resource_name(&text)?;
+            encode(&text, out, b"/", None);
+        } else {
+            encode(&text, out, b"", None);
+        }
+    }
+    out.push_str(&template[at..]);
+    Ok(())
+}
+
+fn upload_endpoint(method: &Value) -> Result<&str, Failure> {
+    method
+        .get("mediaUpload")
+        .and_then(|mu| mu.get("protocols"))
+        .and_then(|p| p.get("simple"))
+        .and_then(|s| s.str_at("path"))
+        .ok_or_else(|| {
+            invalid("Method supports media upload but no upload path found in Discovery Document")
+        })
+}
+
 fn request(
     doc: &Value,
     method: &Value,
     params: &BTreeMap<String, Value>,
+    is_upload: bool,
     warnings: &mut String,
 ) -> Result<Request, Failure> {
     let definitions: BTreeMap<&str, &Value> = method
@@ -277,24 +323,23 @@ fn request(
         }
         query.push((key.clone(), as_text(value)));
     }
-    let mut url = base(doc);
-    let mut at = 0;
-    for (start, end, reserved, name) in found {
-        url.push_str(&template[at..start]);
-        at = end;
-        let Some(value) = params.get(name) else {
-            url.push_str(&template[start..end]);
-            continue;
-        };
-        let text = as_text(value);
-        if reserved {
-            resource_name(&text)?;
-            encode(&text, &mut url, b"/", None);
-        } else {
-            encode(&text, &mut url, b"", None);
-        }
+    let mut url = if is_upload {
+        let endpoint = upload_endpoint(method)?;
+        let mut out = doc
+            .str_at("rootUrl")
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_string();
+        render_template(endpoint, params, &mut out)?;
+        out
+    } else {
+        let mut out = base(doc);
+        render_template(template, params, &mut out)?;
+        out
+    };
+    if url.is_empty() {
+        url = base(doc);
     }
-    url.push_str(&template[at..]);
     Ok(Request { url, query })
 }
 
@@ -517,6 +562,10 @@ impl Credentials {
 }
 
 fn headers(token: Option<&str>, quota: Option<&str>) -> Vec<String> {
+    api_headers(token, quota)
+}
+
+pub(super) fn api_headers(token: Option<&str>, quota: Option<&str>) -> Vec<String> {
     let mut out = vec![
         "Accept: */*".to_string(),
         "x-goog-api-client: gl-rust/google-workspace-0.22.5".to_string(),
@@ -525,6 +574,171 @@ fn headers(token: Option<&str>, quota: Option<&str>) -> Vec<String> {
     out.extend(token.map(|t| format!("Authorization: Bearer {t}")));
     out.extend(quota.map(|q| format!("x-goog-user-project: {q}")));
     out
+}
+
+fn extension_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "text/xml",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "zip" => "application/zip",
+        "gz" | "gzip" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "eml" => "message/rfc822",
+        "sh" => "application/x-sh",
+        "py" => "text/x-python",
+        "rs" => "text/x-rust",
+        "go" => "text/x-go",
+        "java" => "text/x-java-source",
+        "c" | "h" => "text/x-c",
+        "cpp" | "cc" | "cxx" => "text/x-c++",
+        "ts" | "tsx" => "text/typescript",
+        "sql" => "application/sql",
+        _ => return None,
+    })
+}
+
+/// Priority matches gws 0.22.5: `--upload-content-type` > file extension >
+/// metadata `mimeType` > `application/octet-stream`, stripping control chars.
+fn resolve_upload_mime(
+    explicit: Option<&str>,
+    upload_path: &Path,
+    metadata: Option<&Value>,
+) -> String {
+    let raw = explicit
+        .map(str::to_string)
+        .or_else(|| extension_mime(upload_path).map(str::to_string))
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.str_at("mimeType"))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Streams `preamble + file + postamble` in O(64 KiB) memory for libcurl's
+/// `CURLOPT_READFUNCTION`.
+struct MultipartReader {
+    preamble: Vec<u8>,
+    pre_pos: usize,
+    file: std::fs::File,
+    file_done: bool,
+    postamble: Vec<u8>,
+    post_pos: usize,
+}
+
+impl Read for MultipartReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.pre_pos < self.preamble.len() {
+            let n = (self.preamble.len() - self.pre_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.preamble[self.pre_pos..self.pre_pos + n]);
+            self.pre_pos += n;
+            return Ok(n);
+        }
+        if !self.file_done {
+            let n = self.file.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.file_done = true;
+        }
+        if self.post_pos < self.postamble.len() {
+            let n = (self.postamble.len() - self.post_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.postamble[self.post_pos..self.post_pos + n]);
+            self.post_pos += n;
+            return Ok(n);
+        }
+        Ok(0)
+    }
+}
+
+fn multipart_boundary() -> Result<String, Failure> {
+    let mut noise = [0u8; 8];
+    // SAFETY: buffer length matches the length argument.
+    if unsafe { libc::getentropy(noise.as_mut_ptr().cast(), noise.len()) } != 0 {
+        let message = format!(
+            "Failed to generate multipart boundary: {}",
+            std::io::Error::last_os_error()
+        );
+        return Err(Failure::Internal {
+            short: "Failed to generate multipart boundary".into(),
+            message,
+        });
+    }
+    Ok(format!("gws_boundary_{:016x}", u64::from_ne_bytes(noise)))
+}
+
+fn open_upload_file(path: &Path) -> Result<(std::fs::File, u64), Failure> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            invalid(format!(
+                "Failed to get metadata for upload file '{}': {e}",
+                path.display()
+            ))
+        })?;
+    let meta = file.metadata().map_err(|e| {
+        invalid(format!(
+            "Failed to get metadata for upload file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(invalid(format!(
+            "Upload path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    Ok((file, meta.len()))
 }
 
 fn send_http(
@@ -740,10 +954,190 @@ impl Sender<'_, '_> {
         )
         .map_err(Unsent::Uncertain)
     }
+    fn send_upload(
+        &mut self,
+        method: &str,
+        url: &str,
+        file: std::fs::File,
+        file_size: u64,
+        metadata: Option<&Value>,
+        media_mime: &str,
+    ) -> Result<Reply, Unsent> {
+        let routed = self
+            .mock
+            .route(url)
+            .ok_or("no permitted route".to_string())?;
+        let boundary = multipart_boundary().map_err(|f| format!("{f:?}"))?;
+        let metadata_json = metadata.map_or_else(|| "{}".to_string(), Value::compact);
+        let preamble = format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata_json}\r\n\
+             --{boundary}\r\nContent-Type: {media_mime}\r\n\r\n"
+        );
+        let postamble = format!("\r\n--{boundary}--\r\n");
+        let content_length = preamble.len() as u64 + file_size + postamble.len() as u64;
+        let mut reader = MultipartReader {
+            preamble: preamble.into_bytes(),
+            pre_pos: 0,
+            file,
+            file_done: false,
+            postamble: postamble.into_bytes(),
+            post_pos: 0,
+        };
+        if self.client.is_none() {
+            self.client = Some(CurlClient::new()?);
+        }
+        let client = self.client.as_mut().ok_or("no HTTP client".to_string())?;
+        let mut hdrs = self.credentials.headers();
+        hdrs.push(format!(
+            "Content-Type: multipart/related; boundary={boundary}"
+        ));
+        hdrs.push(format!("Content-Length: {content_length}"));
+        let timeout = if cfg!(debug_assertions) {
+            self.env
+                .get("RUSH_TEST_RPC_TIMEOUT_MS")
+                .and_then(|v| v.parse::<u32>().ok())
+        } else {
+            None
+        };
+        let response = client
+            .api_upload_stream(
+                method,
+                &routed,
+                &hdrs,
+                &mut reader,
+                content_length,
+                StreamOptions {
+                    max_bytes: RPC_LIMIT,
+                    timeout_ms: timeout,
+                },
+            )
+            .map_err(Unsent::Uncertain)?;
+        let content_type = response
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map_or_else(String::new, |(_, v)| v.trim().to_string());
+        Ok(Reply {
+            status: response.status,
+            content_type,
+            body: response.body,
+        })
+    }
+
+    /// Streams a GET download directly to disk when the response is 2xx and
+    /// binary, avoiding memory limits on large downloads.
+    fn send_download_stream(
+        &mut self,
+        url: &str,
+        output: Option<&Path>,
+    ) -> Result<(Reply, Option<Value>), DownloadError> {
+        let routed = self
+            .mock
+            .route(url)
+            .ok_or_else(|| DownloadError::Transport("no permitted route".into()))?;
+        if self.client.is_none() {
+            self.client = Some(CurlClient::new().map_err(DownloadError::Transport)?);
+        }
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| DownloadError::Transport("no HTTP client".into()))?;
+        let mut file_state: Option<(std::fs::File, PathBuf, String, u64)> = None;
+        let mut open_failure: Option<Failure> = None;
+        let timeout = if cfg!(debug_assertions) {
+            self.env
+                .get("RUSH_TEST_RPC_TIMEOUT_MS")
+                .and_then(|v| v.parse::<u32>().ok())
+        } else {
+            None
+        };
+        let (response, streamed) = client
+            .api_get_stream(
+                &routed,
+                &self.credentials.headers(),
+                StreamOptions {
+                    max_bytes: RPC_LIMIT,
+                    timeout_ms: timeout,
+                },
+                &mut |status, hdrs, chunk| {
+                    let content_type = hdrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map_or_else(String::new, |(_, v)| v.trim().to_string());
+                    if !(200..300).contains(&status) || textual(&content_type) {
+                        return Ok(false);
+                    }
+                    if file_state.is_none() {
+                        match open_download_file(output, &content_type) {
+                            Ok((file, path)) => {
+                                file_state = Some((file, path, content_type, 0));
+                            }
+                            Err(failure) => {
+                                open_failure = Some(failure);
+                                return Err("output file failed".into());
+                            }
+                        }
+                    }
+                    if let Some((file, _, _, total)) = &mut file_state {
+                        if let Err(e) = file.write_all(chunk) {
+                            open_failure = Some(Failure::Internal {
+                                message: format!("Failed to write to file: {e}"),
+                                short: "Failed to write to file".into(),
+                            });
+                            return Err("write failed".into());
+                        }
+                        *total += chunk.len() as u64;
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| match open_failure.take() {
+                Some(failure) => DownloadError::File(failure),
+                None => DownloadError::Transport(e),
+            })?;
+        let content_type = response
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map_or_else(String::new, |(_, v)| v.trim().to_string());
+        let saved = if streamed {
+            if let Some((mut file, path, mime, bytes)) = file_state {
+                file.flush().map_err(|e| {
+                    DownloadError::File(Failure::Internal {
+                        message: format!("Failed to flush file: {e}"),
+                        short: "Failed to flush file".into(),
+                    })
+                })?;
+                Some(Value::object([
+                    ("bytes", Value::Unsigned(bytes)),
+                    ("mimeType", Value::str(mime)),
+                    ("saved_file", Value::str(path.display().to_string())),
+                    ("status", Value::str("success")),
+                ]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok((
+            Reply {
+                status: response.status,
+                content_type,
+                body: response.body,
+            },
+            saved,
+        ))
+    }
+}
+
+enum DownloadError {
+    File(Failure),
+    Transport(String),
 }
 
 /// Server diagnostics can quote a credential back; it is never shown.
-fn redact(text: &str, token: Option<&str>) -> String {
+pub(super) fn redact(text: &str, token: Option<&str>) -> String {
     let text = match token {
         Some(token) => text.replace(token, "[REDACTED]"),
         None => text.to_string(),
@@ -805,10 +1199,13 @@ fn render(format: Format, page: &Value, first: Option<bool>) -> Result<String, S
         .ok_or_else(|| Stop::Original(Cow::Owned(format!("formatting large responses as {label}"))))
 }
 
-fn save(reply: &Reply, output: Option<&Path>) -> Result<Value, Failure> {
+fn open_download_file(
+    output: Option<&Path>,
+    content_type: &str,
+) -> Result<(std::fs::File, PathBuf), Failure> {
     let path = match output {
         Some(path) => path.to_path_buf(),
-        None => PathBuf::from(format!("download.{}", extension(&reply.content_type))),
+        None => PathBuf::from(format!("download.{}", extension(content_type))),
     };
     let failed = |e: std::io::Error| Failure::Internal {
         message: format!("Failed to create output file: {e}"),
@@ -821,7 +1218,7 @@ fn save(reply: &Reply, output: Option<&Path>) -> Result<Value, Failure> {
         ))
     };
     // Every check is made on what was opened, so nothing can change between.
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
@@ -840,8 +1237,16 @@ fn save(reply: &Reply, output: Option<&Path>) -> Result<Value, Failure> {
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .and_then(|()| file.set_len(0))
-        .and_then(|()| file.write_all(&reply.body))
         .map_err(failed)?;
+    Ok((file, path))
+}
+
+fn save(reply: &Reply, output: Option<&Path>) -> Result<Value, Failure> {
+    let (mut file, path) = open_download_file(output, &reply.content_type)?;
+    file.write_all(&reply.body).map_err(|e| Failure::Internal {
+        message: format!("Failed to create output file: {e}"),
+        short: "Failed to create output file".into(),
+    })?;
     Ok(Value::object([
         ("bytes", Value::Unsigned(reply.body.len() as u64)),
         ("mimeType", Value::str(reply.content_type.as_str())),
@@ -920,10 +1325,15 @@ pub(super) fn run(
     }
     let is_write = http_method != "GET";
     let dry_run = matches.flag("dry-run");
+    let upload = matches
+        .get("upload")
+        .map(|p| inside_cwd(p, "--upload"))
+        .transpose()?;
     let output = matches
         .get("output")
         .map(|p| inside_cwd(p, "--output"))
         .transpose()?;
+    let sanitize_config = SanitizeConfig::from_args(matches, env);
     if !dry_run {
         if let Some(var) = env.transport_setting() {
             return Err(Stop::Original(Cow::Owned(format!(
@@ -932,7 +1342,19 @@ pub(super) fn run(
         }
     }
     // The destination is fixed by the document: check it before any token.
-    if !discovery::allowed(&format!("{}{}", base(doc), template(method))) {
+    let static_dest = if upload.is_some() {
+        let ep = upload_endpoint(method)?;
+        format!(
+            "{}{}",
+            doc.str_at("rootUrl")
+                .unwrap_or_default()
+                .trim_end_matches('/'),
+            ep
+        )
+    } else {
+        format!("{}{}", base(doc), template(method))
+    };
+    if !discovery::allowed(&static_dest) {
         return Err(Failure::Discovery(
             "The Discovery Document sends this method outside https://*.googleapis.com".into(),
         )
@@ -977,7 +1399,8 @@ pub(super) fn run(
         }
         None => None,
     };
-    let request = request(doc, method, &params, &mut printed)?;
+    let is_multipart_upload = upload.is_some() && method.flag("supportsMediaUpload");
+    let request = request(doc, method, &params, upload.is_some(), &mut printed)?;
     // A parameter must not have moved the request to another host.
     if !discovery::allowed(&request.url) {
         return Err(
@@ -994,15 +1417,23 @@ pub(super) fn run(
         let info = Value::object([
             ("body", body.unwrap_or(Value::Null)),
             ("dry_run", Value::Bool(true)),
-            ("is_multipart_upload", Value::Bool(false)),
+            ("is_multipart_upload", Value::Bool(is_multipart_upload)),
             ("method", Value::str(http_method)),
             ("query_params", Value::Array(query.collect())),
             ("url", Value::str(request.url.as_str())),
         ]);
         return finish(0, render(format, &info, None)?, printed);
     }
+    let mut upload_file = match &upload {
+        Some(path) => {
+            let (file, size) = open_upload_file(path)?;
+            let mime = resolve_upload_mime(matches.get("upload-content-type"), path, body.as_ref());
+            Some((file, size, mime))
+        }
+        None => None,
+    };
     let body_text = body.as_ref().map(Value::compact);
-    let paging = !is_write && matches.flag("page-all");
+    let paging = !is_write && upload.is_none() && matches.flag("page-all");
     let number = |id: &str, default: u64| {
         matches
             .get(id)
@@ -1025,54 +1456,112 @@ pub(super) fn run(
     let mut fetched = 0u64;
     loop {
         let first = fetched == 0;
-        let full_url = request.full(page.as_deref());
-        let reply = match if is_write {
-            sender.send_write(http_method, &full_url, body_text.as_deref())
+        let full_url = request.full(page.as_deref(), upload_file.is_some());
+        let (reply, streamed_saved) = if let Some((file, size, mime)) = upload_file.take() {
+            let reply = match sender.send_upload(
+                http_method,
+                &full_url,
+                file,
+                size,
+                body.as_ref(),
+                &mime,
+            ) {
+                Ok(reply) => reply,
+                Err(Unsent::Uncertain(e)) => {
+                    let mut out = Failure::Internal {
+                        message: format!(
+                            "HTTP request failed: {}",
+                            redact(&e, sender.credentials.token.as_deref())
+                        ),
+                        short: "HTTP request failed".into(),
+                    }
+                    .output(env);
+                    out.stderr.splice(0..0, printed.into_bytes());
+                    out.stderr
+                        .extend_from_slice(crate::ipc::WRITE_MAY_HAVE_HAPPENED.as_bytes());
+                    return Err(Stop::Done(out));
+                }
+                Err(Unsent::Lost(out)) => return Err(Stop::Done(out)),
+                Err(Unsent::Failed(e)) => {
+                    return Err(Failure::Internal {
+                        message: format!(
+                            "HTTP request failed: {}",
+                            redact(&e, sender.credentials.token.as_deref())
+                        ),
+                        short: "HTTP request failed".into(),
+                    }
+                    .into())
+                }
+            };
+            (reply, None)
+        } else if !is_write && sender.download {
+            match sender.send_download_stream(&full_url, output.as_deref()) {
+                Ok(pair) => pair,
+                Err(DownloadError::File(failure)) => return Err(failure.into()),
+                Err(DownloadError::Transport(e)) => {
+                    return Err(Failure::Internal {
+                        message: format!(
+                            "HTTP request failed: {}",
+                            redact(&e, sender.credentials.token.as_deref())
+                        ),
+                        short: "HTTP request failed".into(),
+                    }
+                    .into())
+                }
+            }
         } else {
-            sender.send(&full_url)
-        } {
-            Ok(reply) => reply,
-            Err(Unsent::Lost(out)) => return Err(Stop::Done(out)),
-            Err(Unsent::Uncertain(e)) => {
-                let mut out = Failure::Internal {
-                    message: format!(
-                        "HTTP request failed: {}",
-                        redact(&e, sender.credentials.token.as_deref())
-                    ),
-                    short: "HTTP request failed".into(),
+            let reply = match if is_write {
+                sender.send_write(http_method, &full_url, body_text.as_deref())
+            } else {
+                sender.send(&full_url)
+            } {
+                Ok(reply) => reply,
+                Err(Unsent::Lost(out)) => return Err(Stop::Done(out)),
+                Err(Unsent::Uncertain(e)) => {
+                    let mut out = Failure::Internal {
+                        message: format!(
+                            "HTTP request failed: {}",
+                            redact(&e, sender.credentials.token.as_deref())
+                        ),
+                        short: "HTTP request failed".into(),
+                    }
+                    .output(env);
+                    out.stderr.splice(0..0, printed.into_bytes());
+                    out.stderr
+                        .extend_from_slice(crate::ipc::WRITE_MAY_HAVE_HAPPENED.as_bytes());
+                    return Err(Stop::Done(out));
                 }
-                .output(env);
-                out.stderr.splice(0..0, printed.into_bytes());
-                out.stderr
-                    .extend_from_slice(crate::ipc::WRITE_MAY_HAVE_HAPPENED.as_bytes());
-                return Err(Stop::Done(out));
-            }
-            // Too large or too slow for this client; nothing is printed yet.
-            Err(Unsent::Failed(e))
-                if !is_write
-                    && first
-                    && (e.contains("curl error 23") || e.contains("curl error 28")) =>
-            {
-                return Err(Stop::Original(Cow::Borrowed(
-                    "downloads larger than 256 MiB or slower than 30s",
-                )))
-            }
-            Err(Unsent::Failed(e)) => {
-                return Err(Failure::Internal {
-                    message: format!(
-                        "HTTP request failed: {}",
-                        redact(&e, sender.credentials.token.as_deref())
-                    ),
-                    short: "HTTP request failed".into(),
+                // Too large or too slow for this client; nothing is printed yet.
+                Err(Unsent::Failed(e))
+                    if !is_write
+                        && first
+                        && (e.contains("curl error 23") || e.contains("curl error 28")) =>
+                {
+                    return Err(Stop::Original(Cow::Borrowed(
+                        "downloads larger than 256 MiB or slower than 30s",
+                    )))
                 }
-                .into())
-            }
+                Err(Unsent::Failed(e)) => {
+                    return Err(Failure::Internal {
+                        message: format!(
+                            "HTTP request failed: {}",
+                            redact(&e, sender.credentials.token.as_deref())
+                        ),
+                        short: "HTTP request failed".into(),
+                    }
+                    .into())
+                }
+            };
+            (reply, None)
         };
         if !(200..300).contains(&reply.status) {
             let token = sender.credentials.token.as_deref();
             let mut out = error_reply(&reply, token).output(env);
             out.stderr.splice(0..0, printed.into_bytes());
             return Err(Stop::Done(out));
+        }
+        if let Some(saved) = streamed_saved {
+            return finish(0, render(format, &saved, None)?, printed);
         }
         if !textual(&reply.content_type) {
             let saved = save(&reply, output.as_deref())?;
@@ -1091,7 +1580,7 @@ pub(super) fn run(
             return finish(0, out, printed);
         }
         let text = String::from_utf8_lossy(&reply.body);
-        let Ok(json) = value::parse(&text) else {
+        let Ok(mut json) = value::parse(&text) else {
             let body = if text.is_empty() {
                 String::new()
             } else {
@@ -1099,6 +1588,16 @@ pub(super) fn run(
             };
             return finish(0, body, printed);
         };
+        if let Some(blocked) = sanitize::apply(
+            env,
+            &sender.mock,
+            &mut sender.client,
+            &sanitize_config,
+            &mut json,
+            &mut printed,
+        ) {
+            return Err(Stop::Done(blocked));
+        }
         fetched += 1;
         let out = match render(format, &json, paging.then_some(fetched == 1)) {
             Ok(out) => out,
@@ -1170,21 +1669,21 @@ mod tests {
         let mut warnings = String::new();
         let params = value::parse_object("{}").unwrap();
         assert_eq!(
-            request(&doc, &method, &params, &mut warnings).unwrap_err(),
+            request(&doc, &method, &params, false, &mut warnings).unwrap_err(),
             invalid("Required parameter 'b' is missing. Provide it via --params")
         );
         let flat =
             value::parse(r#"{"path":"v1/x","parameters":{"p":{"location":"path"}}}"#).unwrap();
         let params = value::parse_object(r#"{"p":1}"#).unwrap();
         assert_eq!(
-            request(&doc, &flat, &params, &mut warnings).unwrap_err(),
+            request(&doc, &flat, &params, false, &mut warnings).unwrap_err(),
             invalid("Path parameter 'p' was provided but is not present in URL template 'v1/x'")
         );
         let open = value::parse(r#"{"path":"v1/{x}"}"#).unwrap();
         let params = value::parse_object(r#"{"a":[1]}"#).unwrap();
-        let out = request(&doc, &open, &params, &mut warnings).unwrap();
+        let out = request(&doc, &open, &params, false, &mut warnings).unwrap();
         assert_eq!(
-            out.full(None),
+            out.full(None, false),
             "https://a.googleapis.com/s/v1/{x}?a=%5B1%5D"
         );
         assert!(warnings.starts_with("Warning: parameter 'a'"));

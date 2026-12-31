@@ -519,13 +519,14 @@ fn workspace_methods_parameters_and_identity() {
         && !r.contains("ya29.fake_cloud")));
     for cmd in [
         "gws sheets +append --spreadsheet ID --values a,b",
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=force gws sheets +read --spreadsheet ID --range A1",
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=force gws drive files list",
+        "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws sheets +read --spreadsheet ID --range A1",
+        "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list",
         "gws drive files list --params '{}' --json '{}'",
         "gws drive files delete --params '{\"fileId\":\"123\"}'",
     ] {
-        // Writes and screening stay with the original; this cached document
-        // has no delete method, so that one is a usage error.
+        // Helpers (other than sheets +read) and logging stay with the original;
+        // this cached document has no delete method or request body, so those are
+        // usage errors.
         let expected = if cmd.contains("delete") || cmd.contains("--json") {
             3
         } else {

@@ -13,13 +13,16 @@ const CURL_GLOBAL_DEFAULT: c_long = 3;
 
 const CURLOPT_WRITEDATA: c_int = 10001;
 const CURLOPT_URL: c_int = 10002;
+const CURLOPT_READDATA: c_int = 10009;
 const CURLOPT_ERRORBUFFER: c_int = 10010;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
+const CURLOPT_READFUNCTION: c_int = 20012;
 const CURLOPT_POSTFIELDS: c_int = 10015;
 const CURLOPT_USERAGENT: c_int = 10018;
 const CURLOPT_HTTPHEADER: c_int = 10023;
 const CURLOPT_HEADERDATA: c_int = 10029;
 const CURLOPT_CUSTOMREQUEST: c_int = 10036;
+const CURLOPT_UPLOAD: c_int = 46;
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
 const CURLOPT_FRESH_CONNECT: c_int = 74;
 const CURLOPT_POSTFIELDSIZE: c_int = 60;
@@ -32,8 +35,10 @@ const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
 const CURLOPT_TIMEOUT_MS: c_int = 155;
 const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
 const CURLOPT_PIPEWAIT: c_int = 237;
+const CURLOPT_INFILESIZE_LARGE: c_int = 30115;
 const CURLOPT_CAINFO_BLOB: c_int = 40309;
 const CURL_BLOB_COPY: libc::c_uint = 1;
+const CURL_READFUNC_ABORT: libc::size_t = 0x10000000;
 
 const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
 const CURLINFO_REDIRECT_URL: c_int = 0x100000 + 31;
@@ -251,9 +256,90 @@ pub(crate) struct ApiOptions<'a> {
     pub ca_pem: Option<&'a str>,
 }
 
+pub(crate) struct StreamOptions {
+    pub max_bytes: usize,
+    pub timeout_ms: Option<u32>,
+}
+
+pub(crate) type StreamChunkFn<'a> =
+    &'a mut dyn FnMut(u16, &[(String, String)], &[u8]) -> Result<bool, String>;
+
 struct Body {
     data: Vec<u8>,
     limit: usize,
+}
+
+struct ReadState<'a> {
+    reader: &'a mut dyn std::io::Read,
+}
+
+unsafe extern "C" fn read_cb(
+    ptr: *mut u8,
+    size: libc::size_t,
+    nmemb: libc::size_t,
+    userdata: *mut c_void,
+) -> libc::size_t {
+    let total = size.saturating_mul(nmemb);
+    if total == 0 || ptr.is_null() || userdata.is_null() {
+        return 0;
+    }
+    let state = &mut *(userdata as *mut ReadState<'_>);
+    let slice = std::slice::from_raw_parts_mut(ptr, total);
+    match state.reader.read(slice) {
+        Ok(n) => n,
+        Err(_) => CURL_READFUNC_ABORT,
+    }
+}
+
+struct StreamWriteState<'a> {
+    lib: &'static CurlLib,
+    easy: *mut c_void,
+    headers: *const Vec<(String, String)>,
+    body: Vec<u8>,
+    limit: usize,
+    streamed: bool,
+    error: Option<String>,
+    on_chunk: StreamChunkFn<'a>,
+}
+
+unsafe extern "C" fn stream_write_cb(
+    ptr: *const u8,
+    size: libc::size_t,
+    nmemb: libc::size_t,
+    userdata: *mut c_void,
+) -> libc::size_t {
+    let total = size.saturating_mul(nmemb);
+    if total == 0 || ptr.is_null() || userdata.is_null() {
+        return total;
+    }
+    let state = &mut *(userdata as *mut StreamWriteState<'_>);
+    let slice = std::slice::from_raw_parts(ptr, total);
+    let mut status_code: c_long = 0;
+    (state.lib.easy_getinfo)(
+        state.easy,
+        CURLINFO_RESPONSE_CODE,
+        &mut status_code as *mut c_long,
+    );
+    let status = status_code.clamp(0, 999) as u16;
+    let headers = &*state.headers;
+    match (state.on_chunk)(status, headers, slice) {
+        Ok(true) => {
+            state.streamed = true;
+            total
+        }
+        Ok(false) => {
+            if total > state.limit.saturating_sub(state.body.len()) {
+                state.error = Some("response exceeds memory buffer limit".into());
+                return 0;
+            }
+            state.body.extend_from_slice(slice);
+            total
+        }
+        Err(msg) => {
+            state.error = Some(msg);
+            0
+        }
+    }
 }
 
 unsafe extern "C" fn write_cb(
@@ -428,6 +514,300 @@ impl CurlClient {
             self.end_write();
         }
         res
+    }
+
+    /// Streams a request body of known `content_length` directly from `reader`
+    /// (O(64 KiB) RAM) on a fresh connection, never following redirects.
+    pub fn api_upload_stream(
+        &mut self,
+        method: &str,
+        url: &str,
+        req_headers: &[String],
+        reader: &mut dyn std::io::Read,
+        content_length: u64,
+        options: StreamOptions,
+    ) -> Result<HttpResponse, String> {
+        if !matches!(method, "POST" | "PUT" | "PATCH") {
+            return Err(format!("unsupported upload method: {method}"));
+        }
+        if req_headers.iter().any(|h| h.chars().any(char::is_control)) {
+            return Err("invalid API header".into());
+        }
+        let c_url = CString::new(url).map_err(|_| "invalid url".to_string())?;
+        let c_method = CString::new(method).map_err(|_| "invalid method".to_string())?;
+        let c_ua = CString::new("rush-gh/0.1").unwrap();
+        let c_enc = CString::new("").unwrap();
+
+        let mut body_buf = Body {
+            data: Vec::with_capacity(4096),
+            limit: options.max_bytes,
+        };
+        let mut read_state = ReadState { reader };
+        let mut resp_headers: Vec<(String, String)> = Vec::new();
+        let mut errbuf = [0u8; 256];
+
+        unsafe {
+            (self.lib.easy_reset)(self.easy);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_URL, c_url.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_CUSTOMREQUEST, c_method.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_UPLOAD, 1 as c_long);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_INFILESIZE_LARGE,
+                content_length as libc::off_t,
+            );
+            let read_fn: unsafe extern "C" fn(
+                *mut u8,
+                libc::size_t,
+                libc::size_t,
+                *mut c_void,
+            ) -> libc::size_t = read_cb;
+            (self.lib.easy_setopt)(self.easy, CURLOPT_READFUNCTION, read_fn);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_READDATA,
+                &mut read_state as *mut ReadState<'_> as *mut c_void,
+            );
+            (self.lib.easy_setopt)(self.easy, CURLOPT_USERAGENT, c_ua.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_ACCEPT_ENCODING, c_enc.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_PIPEWAIT, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_FOLLOWLOCATION, 0 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_FRESH_CONNECT, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_NOSIGNAL, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYHOST, 2 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
+            if let Some(ms) = options.timeout_ms {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_TIMEOUT_MS, ms as c_long);
+            }
+            (self.lib.easy_setopt)(self.easy, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
+
+            let write_fn: unsafe extern "C" fn(
+                *const u8,
+                libc::size_t,
+                libc::size_t,
+                *mut c_void,
+            ) -> libc::size_t = write_cb;
+            let header_fn: unsafe extern "C" fn(
+                *const u8,
+                libc::size_t,
+                libc::size_t,
+                *mut c_void,
+            ) -> libc::size_t = header_cb;
+            (self.lib.easy_setopt)(self.easy, CURLOPT_WRITEFUNCTION, write_fn);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_WRITEDATA,
+                &mut body_buf as *mut Body as *mut c_void,
+            );
+            (self.lib.easy_setopt)(self.easy, CURLOPT_HEADERFUNCTION, header_fn);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_HEADERDATA,
+                &mut resp_headers as *mut Vec<(String, String)> as *mut c_void,
+            );
+
+            let mut slist: *mut c_void = ptr::null_mut();
+            let mut c_hdrs: Vec<CString> = Vec::with_capacity(req_headers.len() + 1);
+            let mut has_expect = false;
+            for h in req_headers {
+                if h.split_once(':')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("expect"))
+                {
+                    has_expect = true;
+                }
+                if let Ok(ch) = CString::new(h.as_str()) {
+                    slist = (self.lib.slist_append)(slist, ch.as_ptr());
+                    c_hdrs.push(ch);
+                }
+            }
+            if !has_expect {
+                let ch = CString::new("Expect:").unwrap();
+                slist = (self.lib.slist_append)(slist, ch.as_ptr());
+                c_hdrs.push(ch);
+            }
+            if !slist.is_null() {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_HTTPHEADER, slist);
+            }
+
+            let res = self.run_multi(&mut errbuf);
+            if !slist.is_null() {
+                (self.lib.slist_free_all)(slist);
+            }
+            drop(c_hdrs);
+            let status = res?;
+            Ok(HttpResponse {
+                status,
+                headers: resp_headers,
+                body: body_buf.data,
+            })
+        }
+    }
+
+    /// Streams a GET response to `on_chunk` without buffering binary downloads
+    /// in memory. Never follows redirects.
+    pub fn api_get_stream(
+        &mut self,
+        url: &str,
+        req_headers: &[String],
+        options: StreamOptions,
+        on_chunk: StreamChunkFn<'_>,
+    ) -> Result<(HttpResponse, bool), String> {
+        if req_headers.iter().any(|h| h.chars().any(char::is_control)) {
+            return Err("invalid API header".into());
+        }
+        let c_url = CString::new(url).map_err(|_| "invalid url".to_string())?;
+        let c_method = CString::new("GET").unwrap();
+        let c_ua = CString::new("rush-gh/0.1").unwrap();
+        let c_enc = CString::new("").unwrap();
+
+        let mut resp_headers: Vec<(String, String)> = Vec::new();
+        let mut write_state = StreamWriteState {
+            lib: self.lib,
+            easy: self.easy,
+            headers: &resp_headers as *const _,
+            body: Vec::with_capacity(4096),
+            limit: options.max_bytes,
+            streamed: false,
+            error: None,
+            on_chunk,
+        };
+        let mut errbuf = [0u8; 256];
+
+        unsafe {
+            (self.lib.easy_reset)(self.easy);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_URL, c_url.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_CUSTOMREQUEST, c_method.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_USERAGENT, c_ua.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_ACCEPT_ENCODING, c_enc.as_ptr());
+            (self.lib.easy_setopt)(self.easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_PIPEWAIT, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_FOLLOWLOCATION, 0 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_NOSIGNAL, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_SSL_VERIFYHOST, 2 as c_long);
+            (self.lib.easy_setopt)(self.easy, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
+            if let Some(ms) = options.timeout_ms {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_TIMEOUT_MS, ms as c_long);
+            }
+            (self.lib.easy_setopt)(self.easy, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
+
+            let write_fn: unsafe extern "C" fn(
+                *const u8,
+                libc::size_t,
+                libc::size_t,
+                *mut c_void,
+            ) -> libc::size_t = stream_write_cb;
+            let header_fn: unsafe extern "C" fn(
+                *const u8,
+                libc::size_t,
+                libc::size_t,
+                *mut c_void,
+            ) -> libc::size_t = header_cb;
+            (self.lib.easy_setopt)(self.easy, CURLOPT_WRITEFUNCTION, write_fn);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_WRITEDATA,
+                &mut write_state as *mut StreamWriteState<'_> as *mut c_void,
+            );
+            (self.lib.easy_setopt)(self.easy, CURLOPT_HEADERFUNCTION, header_fn);
+            (self.lib.easy_setopt)(
+                self.easy,
+                CURLOPT_HEADERDATA,
+                &mut resp_headers as *mut Vec<(String, String)> as *mut c_void,
+            );
+
+            let mut slist: *mut c_void = ptr::null_mut();
+            let mut c_hdrs: Vec<CString> = Vec::with_capacity(req_headers.len());
+            for h in req_headers {
+                if let Ok(ch) = CString::new(h.as_str()) {
+                    slist = (self.lib.slist_append)(slist, ch.as_ptr());
+                    c_hdrs.push(ch);
+                }
+            }
+            if !slist.is_null() {
+                (self.lib.easy_setopt)(self.easy, CURLOPT_HTTPHEADER, slist);
+            }
+
+            let res = self.run_multi(&mut errbuf);
+            if !slist.is_null() {
+                (self.lib.slist_free_all)(slist);
+            }
+            drop(c_hdrs);
+            if let Some(err) = write_state.error.take() {
+                return Err(err);
+            }
+            let status = res?;
+            Ok((
+                HttpResponse {
+                    status,
+                    headers: resp_headers,
+                    body: write_state.body,
+                },
+                write_state.streamed,
+            ))
+        }
+    }
+
+    unsafe fn run_multi(&mut self, errbuf: &mut [u8; 256]) -> Result<u16, String> {
+        let add_rc = (self.lib.multi_add_handle)(self.multi, self.easy);
+        if add_rc != 0 {
+            return Err(format!("curl_multi_add_handle failed ({add_rc})"));
+        }
+        let mut still_running: c_int = 1;
+        let mut transfer_rc: c_int = 0;
+        while still_running > 0 {
+            let mrc = (self.lib.multi_perform)(self.multi, &mut still_running);
+            if mrc != 0 {
+                transfer_rc = -1;
+                break;
+            }
+            if still_running > 0 {
+                let mut numfds: c_int = 0;
+                let wrc = (self.lib.multi_wait)(self.multi, ptr::null_mut(), 0, 250, &mut numfds);
+                if wrc != 0 {
+                    transfer_rc = -1;
+                    break;
+                }
+            }
+        }
+        let mut msgs_left: c_int = 0;
+        loop {
+            let msg = (self.lib.multi_info_read)(self.multi, &mut msgs_left);
+            if msg.is_null() {
+                break;
+            }
+            if (*msg).msg == CURLMSG_DONE && (*msg).easy_handle == self.easy {
+                transfer_rc = (*msg).result;
+            }
+        }
+        let mut status_code: c_long = 0;
+        if transfer_rc == 0 {
+            (self.lib.easy_getinfo)(
+                self.easy,
+                CURLINFO_RESPONSE_CODE,
+                &mut status_code as *mut c_long,
+            );
+        }
+        let _ = (self.lib.multi_remove_handle)(self.multi, self.easy);
+        if transfer_rc != 0 {
+            let msg = if errbuf[0] != 0 {
+                let end = errbuf.iter().position(|&b| b == 0).unwrap_or(errbuf.len());
+                String::from_utf8_lossy(&errbuf[..end]).into_owned()
+            } else if transfer_rc > 0 {
+                let p = (self.lib.easy_strerror)(transfer_rc);
+                if p.is_null() {
+                    format!("curl error {transfer_rc}")
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            } else {
+                "curl multi transfer error".to_string()
+            };
+            return Err(crate::ipc::redact_secrets(&msg));
+        }
+        Ok(status_code.clamp(0, 999) as u16)
     }
 
     /// Cloud Logging's read operation is a POST with the filter in the

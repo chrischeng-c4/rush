@@ -628,13 +628,10 @@ fn writes_helpers_and_screening_stay_with_the_original() {
     };
     let home = Home::new();
     for command in [
-        r#"gws drive files create --upload file.txt"#,
         "gws drive +upload file.txt",
         "gws gmail +triage",
         "gws workflow +standup-report",
         "gws modelarmor +sanitize-prompt --template t --text x",
-        "gws drive files list --sanitize projects/p/locations/l/templates/t",
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list",
         "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list",
         "HTTPS_PROXY=http://127.0.0.1:1 gws drive files list",
     ] {
@@ -839,9 +836,6 @@ fn what_the_original_will_run_needs_no_document() {
         "gws drive +upload file.txt",
         "gws gmail +triage",
         "gws workflow +standup-report",
-        "gws drive files list --upload=x",
-        "gws drive files list --sanitize t",
-        "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list",
     ] {
         let out = home.run(command, &server.base);
         assert_eq!(out.status.code(), Some(125), "{command}: {out:?}");
@@ -1038,20 +1032,11 @@ fn unsupported_gws_without_original_reports_reason_and_exits_3() {
     };
 
     for (script, expected_part) in [
-        ("gws drive files create --upload file.txt", "--upload"),
         (
             "gws gmail +send --to a@example.com --subject hi --body hello",
             "+send",
         ),
         ("gws workflow +standup-report", "+standup-report"),
-        (
-            "gws drive files list --sanitize projects/p/locations/l/templates/t",
-            "--sanitize",
-        ),
-        (
-            "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list",
-            "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
-        ),
         (
             "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list",
             "GOOGLE_WORKSPACE_CLI_LOG",
@@ -1093,14 +1078,14 @@ fn unsupported_gws_without_original_reports_reason_and_exits_3() {
     assert!(!stderr.contains("command not found"), "{stderr:?}");
     fs::remove_file(home.work().join(".env")).unwrap();
 
-    // Even without a Discovery cache, known unsupported uploads/helpers exit 3, not 127.
+    // Even without a Discovery cache, known unsupported helpers exit 3, not 127.
     let bare = Home::bare();
     for (script, expected_part) in [
-        ("gws drive files create --upload file.txt", "--upload"),
         (
             "gws gmail +send --to a@example.com --subject hi --body hello",
             "+send",
         ),
+        ("gws workflow +standup-report", "+standup-report"),
     ] {
         let out = bare
             .command(script, "refused")
@@ -1149,7 +1134,6 @@ fn unsupported_gws_with_original_installed_still_hands_over() {
             .unwrap()
     };
     for script in [
-        "gws drive files create --upload file.txt",
         "gws gmail +send --to a@example.com --subject hi --body hello",
         "GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list",
         "HTTPS_PROXY=http://127.0.0.1:1 gws drive files list",
@@ -1234,7 +1218,7 @@ fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
 
     let cmdsub_env = home
         .command(
-            r#"out=$(GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE=t gws drive files list); rc=$?; printf 'rc=%d out=%s\n' "$rc" "$out""#,
+            r#"out=$(GOOGLE_WORKSPACE_CLI_LOG=gws=debug gws drive files list); rc=$?; printf 'rc=%d out=%s\n' "$rc" "$out""#,
             &server.base,
         )
         .env_remove("RUSH_TOOL_STRICT")
@@ -1248,10 +1232,7 @@ fn unsupported_gws_without_original_covers_prefix_shims_pipeline_and_cmdsub() {
         "rc=3 out=\n",
         "{cmdsub_env:?}"
     );
-    assert!(
-        stderr.contains("GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE"),
-        "{stderr:?}"
-    );
+    assert!(stderr.contains("GOOGLE_WORKSPACE_CLI_LOG"), "{stderr:?}");
     assert!(stderr.contains("original gws"), "{stderr:?}");
 
     // 3. --agent-prefix (Claude Code invocation wrapper).
