@@ -59,7 +59,7 @@ Unix 的參數、環境變數和檔名是任意位元組。Rush 內部的字串�
 
 ## 驗證
 
-`tests/raw_bytes.rs` 以實際的 `/bin/zsh`、`/bin/sh` 和 rush 執行同一段命令，比較 stdout、stderr 與狀態。也包含保留字元本身、guard 判斷的路徑、垃圾桶與走訪資料夾的工具。APFS 不接受非 UTF-8 的檔名，所以「檔案存在」的情況無法在本機測試，只能比對錯誤和傳給外部程式的位元組。
+`tests/raw_bytes.rs` 以實際的 `/bin/zsh`、`/bin/sh` 和 rush 執行同一段命令，比較 stdout、stderr 與狀態。也包含保留字元本身、guard 判斷的路徑與走訪資料夾的工具（垃圾桶已於 2026-12-31 移除，見 [#330](https://github.com/chrischeng-c4/rush/issues/330)）。APFS 不接受非 UTF-8 的檔名，所以「檔案存在」的情況無法在本機測試，只能比對錯誤和傳給外部程式的位元組。
 
 啟動成本以同一台電腦的 release 版比較，每種 60 次，取執行指令數的中位數：
 

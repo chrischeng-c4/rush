@@ -66,4 +66,4 @@ bash 規則下，不做欄位分割的無引號位置（賦值、`case`）不放
 
 ## 驗證
 
-`tests/positional_ops.rs` 把上述形式在 zsh 請求、三個 shim 和 `rush -c` 與 `/bin/zsh`、`/bin/bash`、`/bin/sh` 比對，並確認 guard 與垃圾桶看到修正後的參數。
+`tests/positional_ops.rs` 把上述形式在 zsh 請求、三個 shim 和 `rush -c` 與 `/bin/zsh`、`/bin/bash`、`/bin/sh` 比對，並確認 guard 看到修正後的參數（垃圾桶已於 2026-12-31 移除，見 [#330](https://github.com/chrischeng-c4/rush/issues/330)）。
