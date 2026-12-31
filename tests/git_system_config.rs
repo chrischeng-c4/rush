@@ -1837,12 +1837,7 @@ fn apple_developer_dir_raw_spelling_and_normal_paths() {
     for (i, dev) in normal_dirs.iter().enumerate() {
         let repo = init_with_untracked(&format!("norm-{i}"));
         let env = [("DEVELOPER_DIR", dev.as_str()), ("RUSH_TOOL_STRICT", "1")];
-        let rev = run_clean(
-            &repo,
-            Path::new(RUSH),
-            &["-c", "git rev-parse HEAD"],
-            &env,
-        );
+        let rev = run_clean(&repo, Path::new(RUSH), &["-c", "git rev-parse HEAD"], &env);
         assert_eq!(
             rev.code, 0,
             "normal DEVELOPER_DIR={dev:?} rev-parse failed: stderr={:?}",
@@ -1850,12 +1845,7 @@ fn apple_developer_dir_raw_spelling_and_normal_paths() {
         );
         assert!(!rev.stderr.contains("not an in-process form"));
 
-        let add = run_clean(
-            &repo,
-            Path::new(RUSH),
-            &["-c", "git add newfile"],
-            &env,
-        );
+        let add = run_clean(&repo, Path::new(RUSH), &["-c", "git add newfile"], &env);
         assert_eq!(
             add.code, 0,
             "normal DEVELOPER_DIR={dev:?} git add failed: stderr={:?}",

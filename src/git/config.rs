@@ -10,7 +10,7 @@ use crate::git::fallback::{gate, stage};
 use crate::git::include::{Includes, Place, Target};
 use crate::git::values;
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -362,8 +362,9 @@ impl GitConfig {
 
     fn parse_optional_system_file(&mut self, path: &Path, includes: &mut Includes) -> Option<()> {
         // Apple and Homebrew Git lexically normalize `..` in `GIT_CONFIG_SYSTEM` before opening
-        // (even past missing, non-directory, or symlink segments). Fall back rather than diverge.
-        if has_parent_dir(path) {
+        // (even past missing, non-directory, or symlink segments). Fall back rather than diverge
+        // on `..`, `//`, `/./`, trailing `/` or `/.`, or non-absolute paths.
+        if !is_clean_abs_path(path, false) {
             stage("config-file");
             return None;
         }
@@ -1000,19 +1001,39 @@ fn is_under_apple_dev_roots(canon_dev: &Path, roots: &[&str]) -> bool {
     })
 }
 
-fn matches_selected_dev_dir(canon_dev: &Path, xcode_select_link: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(xcode_select_link) else {
+fn is_clean_abs_path(path: &Path, allow_trailing_slash: bool) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' || bytes.contains(&0) {
         return false;
+    }
+    let body = if allow_trailing_slash {
+        bytes.strip_suffix(b"/").unwrap_or(bytes)
+    } else {
+        bytes
     };
+    if body.len() <= 1 {
+        return false;
+    }
+    body[1..]
+        .split(|&b| b == b'/')
+        .all(|seg| !seg.is_empty() && seg != b"." && seg != b"..")
+}
+
+fn read_xcode_select_dev_dir(link: &Path) -> Option<PathBuf> {
+    let target = std::fs::read_link(link).ok()?;
+    if target.as_os_str().is_empty() {
+        return None;
+    }
     let resolved = if target.is_absolute() {
         target
     } else {
-        xcode_select_link
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .join(target)
+        link.parent().unwrap_or(Path::new("/")).join(target)
     };
-    let Some(selected) = normalize_apple_dev_dir(&resolved) else {
+    normalize_apple_dev_dir(&resolved)
+}
+
+fn matches_selected_dev_dir(canon_dev: &Path, xcode_select_link: &Path) -> bool {
+    let Some(selected) = read_xcode_select_dev_dir(xcode_select_link) else {
         return false;
     };
     std::fs::canonicalize(&selected)
@@ -1080,7 +1101,9 @@ fn is_valid_apple_dev_dir(dev: &Path) -> bool {
 }
 
 fn normalize_apple_dev_dir(raw: &Path) -> Option<PathBuf> {
-    if !raw.is_absolute() {
+    // Check raw spelling before any `Path` component/comparison calls: Apple's launcher rejects
+    // forms like `<CLT>/.` even though Rust ignores trailing `/.` and duplicate slashes.
+    if !is_clean_abs_path(raw, true) {
         return None;
     }
     if raw
@@ -1107,17 +1130,27 @@ fn normalize_apple_dev_dir(raw: &Path) -> Option<PathBuf> {
     None
 }
 
-fn has_cellar_shape(rel: &Path) -> bool {
-    let mut comps = rel.components();
-    matches!(
-        (comps.next(), comps.next(), comps.next(), comps.next()),
-        (
-            Some(Component::Normal(ver)),
-            Some(Component::Normal(bin)),
-            Some(Component::Normal(git)),
-            None,
-        ) if !ver.is_empty() && bin == "bin" && git == "git"
-    )
+fn cellar_version_bytes<'a>(target: &'a [u8], cellar_git: &[u8]) -> Option<&'a [u8]> {
+    let rest = target.strip_prefix(b"../Cellar/git/").or_else(|| {
+        target
+            .strip_prefix(cellar_git)
+            .and_then(|r| r.strip_prefix(b"/"))
+    })?;
+    // Require exact raw bytes `<version>/bin/git` with no trailing `/`, `/.`, `//`, `.`, or `..`.
+    let mut parts = rest.split(|&b| b == b'/');
+    let ver = parts.next()?;
+    let bin = parts.next()?;
+    let git = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if ver.is_empty() || ver == b"." || ver == b".." || ver.contains(&0) {
+        return None;
+    }
+    if bin != b"bin" || git != b"git" {
+        return None;
+    }
+    Some(ver)
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -1139,7 +1172,9 @@ fn is_real_executable_file(path: &Path) -> bool {
 }
 
 fn is_confirmed_homebrew_git(program: &Path, prefix: &Path) -> bool {
-    if program.strip_prefix(prefix).ok() != Some(Path::new("bin/git")) {
+    if !is_clean_abs_path(program, false)
+        || program.as_os_str().as_bytes() != prefix.join("bin/git").as_os_str().as_bytes()
+    {
         return false;
     }
     // Reject redirected prefix, `bin`, `Cellar`, or `Cellar/git` directories before following
@@ -1158,20 +1193,13 @@ fn is_confirmed_homebrew_git(program: &Path, prefix: &Path) -> bool {
     let Ok(target) = std::fs::read_link(program) else {
         return false;
     };
-    let rel = if let Ok(r) = target.strip_prefix("../Cellar/git") {
-        r
-    } else if let Ok(r) = target.strip_prefix(&cellar_git) {
-        r
-    } else {
+    let Some(ver_bytes) = cellar_version_bytes(
+        target.as_os_str().as_bytes(),
+        cellar_git.as_os_str().as_bytes(),
+    ) else {
         return false;
     };
-    if !has_cellar_shape(rel) {
-        return false;
-    }
-    let Some(Component::Normal(ver)) = rel.components().next() else {
-        return false;
-    };
-    let ver_dir = cellar_git.join(ver);
+    let ver_dir = cellar_git.join(OsStr::from_bytes(ver_bytes));
     let ver_bin = ver_dir.join("bin");
     let real_git = ver_bin.join("git");
     is_real_dir(&ver_dir) && is_real_dir(&ver_bin) && is_real_executable_file(&real_git)
@@ -1232,6 +1260,9 @@ pub(crate) fn resolve_system_config_plan(
     ctx: &SystemConfigContext<'_>,
     no_system: bool,
 ) -> Result<SystemConfigPlan, &'static str> {
+    if !is_clean_abs_path(program, false) {
+        return Err("config-file");
+    }
     if program == Path::new("/usr/bin/git") {
         if !ctx.is_macos {
             return Ok(SystemConfigPlan {
@@ -1247,16 +1278,7 @@ pub(crate) fn resolve_system_config_plan(
         {
             resolve_explicit_apple_dev_dir(Path::new(&raw), ctx).ok_or("git-env")?
         } else {
-            let target = std::fs::read_link(ctx.xcode_select_link).map_err(|_| "config-file")?;
-            let resolved = if target.is_absolute() {
-                target
-            } else {
-                ctx.xcode_select_link
-                    .parent()
-                    .unwrap_or(Path::new("/"))
-                    .join(target)
-            };
-            normalize_apple_dev_dir(&resolved).ok_or("config-file")?
+            read_xcode_select_dev_dir(ctx.xcode_select_link).ok_or("config-file")?
         };
         return Ok(SystemConfigPlan {
             builtin_layer: Some(dev.join("usr/share/git-core/gitconfig")),
@@ -1265,7 +1287,7 @@ pub(crate) fn resolve_system_config_plan(
     }
     for &prefix_str in ctx.homebrew_prefixes {
         let prefix = Path::new(prefix_str);
-        if program.strip_prefix(prefix).ok() == Some(Path::new("bin/git")) {
+        if program.as_os_str().as_bytes() == prefix.join("bin/git").as_os_str().as_bytes() {
             return if is_confirmed_homebrew_git(program, prefix) {
                 Ok(SystemConfigPlan {
                     builtin_layer: None,
@@ -3136,7 +3158,8 @@ bar
             };
             stage("command");
             assert!(
-                GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx_for(&link, &roots))).is_none(),
+                GitConfig::load_at_with_ctx(&common, &env, None, Some(ctx_for(&link, &roots)))
+                    .is_none(),
                 "bad GIT_CONFIG_SYSTEM={bad_sys:?} must fall back"
             );
             assert_eq!(crate::git::fallback::reason(), "config-file");
@@ -3252,8 +3275,9 @@ bar
         let _ = std::fs::remove_file(&link);
         symlink("../Cellar/git/2.49/bin/git", &link).unwrap();
         let mut sh = crate::shell::Shell::new();
-        sh.set_var("PATH", format!("{}/bin:/usr/bin:/bin", prefix.display()))
-            .unwrap();
+        assert!(sh
+            .set_var("PATH", format!("{}/bin:/usr/bin:/bin", prefix.display()))
+            .is_ok());
         let cached = sh.resolve("git").expect("hash git resolves link");
         assert_eq!(PathBuf::from(&cached), link);
 
