@@ -234,8 +234,8 @@ impl DaemonState {
             let _ = sys::write_all(fd, REFUSED);
         }
         // Their requests are read, and nothing else would ever answer them.
-        for (_, name, _) in std::mem::take(&mut self.fifo_gate_queue) {
-            let _ = write_fifo_reply(&self.dir, &name, REFUSED);
+        for w in std::mem::take(&mut self.fifo_gate_queue) {
+            let _ = write_fifo_reply(&self.dir, &w.reply_name, REFUSED);
         }
         read_waiting(rpc_fifo_fd, fifo_lines);
         for line in fifo_lines.split(|&b| b == b'\n') {
