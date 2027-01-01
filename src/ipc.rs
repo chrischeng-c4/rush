@@ -1398,6 +1398,18 @@ pub struct GateGuard {
     pub group_supported: bool,
 }
 
+impl GateGuard {
+    /// Return the underlying UDS socket fd so `Shell` can register it in
+    /// `internal_fds` and close it in forked children (since `FD_CLOEXEC` only
+    /// closes on `execve`, not `fork`).
+    pub fn uds_fd(&self) -> Option<i32> {
+        match self.transport {
+            GateTransport::Uds(fd) if fd >= 0 => Some(fd),
+            _ => None,
+        }
+    }
+}
+
 impl Drop for GateGuard {
     fn drop(&mut self) {
         match &mut self.transport {

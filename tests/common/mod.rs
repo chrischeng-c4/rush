@@ -26,6 +26,7 @@ pub const RUSH_VARS: &[&str] = &[
     "RUSH_DAEMON_DIR",
     "RUSH_EXTERNAL",
     "RUSH_FUSE_TRACE",
+    "RUSH_GATE_GROUP",
     "RUSH_GATE_HELD",
     "RUSH_GCLOUD_API_BASE",
     "RUSH_GH_API_BASE",

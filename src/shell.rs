@@ -689,6 +689,9 @@ impl Shell {
                     }
                 }
             }
+            for (_, g) in std::mem::take(&mut self.active_gates) {
+                std::mem::forget(g);
+            }
             for fd in std::mem::take(&mut self.internal_fds) {
                 sys::close(fd);
             }
@@ -1146,7 +1149,16 @@ impl Shell {
         }
         self.jobs.retain(|p| *p != pid);
         self.cur_pids.retain(|p| *p != pid);
-        self.active_gates.retain(|(p, _)| *p != pid);
+        self.active_gates.retain(|(p, g)| {
+            if *p == pid {
+                if let Some(fd) = g.uds_fd() {
+                    self.internal_fds.retain(|f| *f != fd);
+                }
+                false
+            } else {
+                true
+            }
+        });
         if !self.job_table.is_empty() {
             for j in self.job_table.iter_mut() {
                 j.pids.retain(|p| *p != pid);
@@ -1651,6 +1663,13 @@ impl Shell {
             self.cur_pids.clear();
         }
         if pid == 0 {
+            self.pipe_gate_depth = 0;
+            if let Some(ref mut gg) = self.gate_group {
+                if let Some(rest) = gg.strip_prefix("p:") {
+                    let first = rest.split_once(',').map_or(rest, |(a, _)| a);
+                    *gg = format!("j:{first}");
+                }
+            }
             // a shell without job control: the keys that end a command do not end its jobs
             if !job && !self.reset_sigs {
                 signal::ignore(libc::SIGINT);
@@ -1857,6 +1876,7 @@ impl Shell {
         let prev_group = self.gate_group.clone();
         let pipe_gate = if !self.interactive && self.pipe_gate_depth == 0 {
             self.pipeline_heavy_tool(cmds).and_then(|tool| {
+                let ignore_held = self.gate_group.is_some();
                 let (grp, join) = self
                     .gate_group
                     .as_deref()
@@ -1870,7 +1890,7 @@ impl Shell {
                         &fresh
                     }
                 };
-                crate::ipc::acquire_gate_with_group(tool, Some(req_group), join, false)
+                crate::ipc::acquire_gate_with_group(tool, Some(req_group), join, ignore_held)
             })
         } else {
             None
@@ -1878,6 +1898,9 @@ impl Shell {
         if let Some(ref g) = pipe_gate {
             self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
             self.pipe_gate_depth += 1;
+            if let Some(fd) = g.uds_fd() {
+                self.internal_fds.push(fd);
+            }
             if g.group_supported {
                 if let Some(ref active) = g.active_group {
                     self.gate_group = Some(format!("j:{active}"));
@@ -1901,6 +1924,9 @@ impl Shell {
             }
         }
         let res = self.run_pipe_groups(cmds, first, None);
+        if let Some(fd) = pipe_gate.as_ref().and_then(crate::ipc::GateGuard::uds_fd) {
+            self.internal_fds.retain(|f| *f != fd);
+        }
         if pipe_gate.is_some() {
             self.pipe_gate_depth -= 1;
         }
@@ -3665,14 +3691,28 @@ impl Shell {
             }
         }
         self.telem_route = "rush_ext";
-        let gate_guard = if !self.interactive && self.pipe_gate_depth == 0 {
-            crate::ipc::classify_heavy_tool(argv).and_then(|tool| {
+        let heavy_tool = if !self.interactive {
+            crate::ipc::classify_heavy_tool(argv)
+        } else {
+            None
+        };
+        let gate_guard = if self.pipe_gate_depth == 0 {
+            heavy_tool.and_then(|tool| {
+                let ignore_held = self.gate_group.is_some();
                 let (grp, join) = self
                     .gate_group
                     .as_deref()
                     .map(crate::ipc::parse_gate_group_env)
                     .unwrap_or((None, None));
-                crate::ipc::acquire_gate_with_group(tool, grp, join, false)
+                let fresh;
+                let req_group = match grp {
+                    Some(g) => g,
+                    None => {
+                        fresh = crate::ipc::new_gate_group_id();
+                        &fresh
+                    }
+                };
+                crate::ipc::acquire_gate_with_group(tool, Some(req_group), join, ignore_held)
             })
         } else {
             None
@@ -3681,15 +3721,23 @@ impl Shell {
             self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
         }
         let mut gate_temp: Vec<(String, String)>;
-        let pass_held = gate_guard.is_some() || self.pipe_gate_depth > 0;
-        let pass_group = self.gate_group.as_deref();
-        let eff_temp: &[(String, String)] = if pass_held || pass_group.is_some() {
+        let pass_held = heavy_tool.is_some() && (gate_guard.is_some() || self.pipe_gate_depth > 0);
+        let child_group: Option<String> = if let Some(ref g) = gate_guard {
+            if g.group_supported {
+                g.active_group.as_ref().map(|active| format!("j:{active}"))
+            } else {
+                None
+            }
+        } else {
+            self.gate_group.clone()
+        };
+        let eff_temp: &[(String, String)] = if pass_held || child_group.is_some() {
             gate_temp = temp.to_vec();
             if pass_held {
                 gate_temp.push(("RUSH_GATE_HELD".to_string(), "1".to_string()));
             }
-            if let Some(grp) = pass_group {
-                gate_temp.push(("RUSH_GATE_GROUP".to_string(), grp.to_string()));
+            if let Some(grp) = child_group {
+                gate_temp.push(("RUSH_GATE_GROUP".to_string(), grp));
             }
             &gate_temp
         } else {
@@ -3839,6 +3887,9 @@ impl Shell {
                     let st = self.wait_pid(pid);
                     drop(g);
                     return Launch::Done(st);
+                }
+                if let Some(fd) = g.uds_fd() {
+                    self.internal_fds.push(fd);
                 }
                 self.active_gates.push((pid, g));
             }

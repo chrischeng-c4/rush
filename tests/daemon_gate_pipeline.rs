@@ -1145,7 +1145,7 @@ fn orphaned_bg_child_after_pipeline_must_queue_uds_and_fifo() {
             let mark_file = tmp.path().join(format!("{case_label}.mark"));
             let script = if use_rush_bg {
                 format!(
-                    "cargo emit | {{ cat >/dev/null; (/bin/sleep 0.6; cargo mark {}) </dev/null >/dev/null 2>&1 & }}",
+                    "cargo emit | {{ cat >/dev/null; exec </dev/null >/dev/null 2>&1; (/bin/sleep 0.6; cargo mark {}) & }}",
                     mark_file.display()
                 )
             } else {
@@ -1157,6 +1157,10 @@ fn orphaned_bg_child_after_pipeline_must_queue_uds_and_fifo() {
             let out = run_rush_timeout(tmp.path(), &path_env, &["-c", &script], Duration::from_secs(5))
                 .unwrap_or_else(|e| panic!("[{tag} {case_label}] pipeline failed: {e}"));
             assert!(out.status.success(), "[{tag} {case_label}] {}", out.stderr);
+            assert!(
+                !mark_file.exists(),
+                "[{tag} {case_label}] pipeline returned too slowly (mark already exists)"
+            );
             daemon.wait_gate_idle(Duration::from_secs(2));
 
             // Immediately occupy the single gate slot with `cargo hold`
