@@ -1524,12 +1524,7 @@ fn upgrade_in_progress(dir: &Path) -> bool {
 /// Content of `upgrading`: the daemon that holds the switch, or the time between two.
 pub(crate) const MARKER_PID: &str = "pid ";
 pub(crate) const MARKER_HANDOFF: &str = "handoff";
-fn try_gate(
-    tool: &str,
-    dir: &Path,
-    group: Option<&str>,
-    join: Option<&str>,
-) -> Option<GateGuard> {
+fn try_gate(tool: &str, dir: &Path, group: Option<&str>, join: Option<&str>) -> Option<GateGuard> {
     let pid = unsafe { libc::getpid() } as u32;
     let lease = GATE_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
     let sid = session_id();
@@ -2331,7 +2326,10 @@ mod tests {
 
         assert_eq!(parse_gate_group_env("j:abc"), (None, Some("abc")));
         assert_eq!(parse_gate_group_env("p:abc"), (Some("abc"), None));
-        assert_eq!(parse_gate_group_env("p:abc,def"), (Some("abc"), Some("def")));
+        assert_eq!(
+            parse_gate_group_env("p:abc,def"),
+            (Some("abc"), Some("def"))
+        );
         assert_eq!(parse_gate_group_env("bad"), (None, None));
         assert_eq!(parse_gate_group_env("j:"), (None, None));
         assert!(!new_gate_group_id().is_empty());

@@ -298,6 +298,13 @@ case "$mode" in
   nested)
     rush -c "cargo version"
     ;;
+  wait_file)
+    cat >/dev/null
+    while [ ! -f "$2" ]; do
+      /bin/sleep 0.02
+    done
+    printf "WAIT_DONE HELD=%s\n" "${RUSH_GATE_HELD:-0}"
+    ;;
   version|--version)
     printf "fake-cargo 1.0 HELD=%s\n" "${RUSH_GATE_HELD:-0}"
     ;;
@@ -808,15 +815,21 @@ fn sigint_and_sigkill_release_gate_uds_and_fifo() {
         assert!(saw, "[{tag}] SIGINT victim did not acquire gate");
         kill_pgrp(child.id(), libc::SIGINT);
         let wait_dl = Instant::now() + Duration::from_secs(3);
+        let mut exited_on_sigint = false;
         while Instant::now() < wait_dl {
             if child.try_wait().unwrap().is_some() {
+                exited_on_sigint = true;
                 break;
             }
             thread::sleep(Duration::from_millis(15));
         }
-        kill_pgrp(child.id(), libc::SIGKILL);
-        let _ = child.wait();
+        if !exited_on_sigint {
+            kill_pgrp(child.id(), libc::SIGKILL);
+            let _ = child.wait();
+            panic!("[{tag}] pipeline did not exit on SIGINT within 3s");
+        }
         daemon.wait_gate_idle(Duration::from_secs(3));
+        kill_pgrp(child.id(), libc::SIGKILL);
 
         // 2. SIGKILL
         let mut cmd2 = common::command(rush_bin());
@@ -859,75 +872,92 @@ fn daemon_stop_and_upgrade_mid_pipeline() {
     let tmp = TempDir::new("daemon-stop");
     let path_env = write_fake_cargo(&tmp.path().join("bin"));
     let mut daemon = DaemonGuard::start(tmp.path(), 1);
+    let go1 = tmp.path().join("go1");
+    let script1 = format!("cargo emit | cargo wait_file {}", go1.display());
 
     let d_dir = tmp.path().to_path_buf();
     let p_env = path_env.clone();
     let handle = thread::spawn(move || {
-        run_rush_timeout(
-            &d_dir,
-            &p_env,
-            &["-c", "cargo emit | cargo slow_consume"],
-            Duration::from_secs(6),
-        )
+        run_rush_timeout(&d_dir, &p_env, &["-c", &script1], Duration::from_secs(6))
     });
 
     // Wait until gate is acquired, then stop the daemon mid-pipeline
     let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_active = false;
     while Instant::now() < deadline {
         if daemon.gate_counts().0 == 1 {
+            saw_active = true;
             break;
         }
         thread::sleep(Duration::from_millis(15));
     }
+    assert!(
+        saw_active,
+        "pipeline did not acquire gate before daemon stop"
+    );
     daemon.stop();
+    std::fs::write(&go1, "go").unwrap();
 
     let out = handle
         .join()
         .unwrap()
         .expect("pipeline hung after daemon stop");
     assert!(out.status.success(), "pipeline failed: {}", out.stderr);
-    assert!(
-        out.stdout.contains("SLOW_CONSUME"),
-        "stdout: {}",
-        out.stdout
-    );
+    assert!(out.stdout.contains("WAIT_DONE"), "stdout: {}", out.stdout);
 
     // Upgrade busy check: while pipeline holds gate, prepare_upgrade must report busy
     // and pipeline still completes cleanly.
     let tmp2 = TempDir::new("daemon-upgrade");
     let path_env2 = write_fake_cargo(&tmp2.path().join("bin"));
     let daemon2 = DaemonGuard::start(tmp2.path(), 1);
+    let go2 = tmp2.path().join("go2");
+    let script2 = format!("cargo emit | cargo wait_file {}", go2.display());
     let d_dir2 = tmp2.path().to_path_buf();
     let p_env2 = path_env2.clone();
     let handle2 = thread::spawn(move || {
-        run_rush_timeout(
-            &d_dir2,
-            &p_env2,
-            &["-c", "cargo emit | cargo slow_consume"],
-            Duration::from_secs(6),
-        )
+        run_rush_timeout(&d_dir2, &p_env2, &["-c", &script2], Duration::from_secs(6))
     });
     let dl2 = Instant::now() + Duration::from_secs(3);
+    let mut saw_active2 = false;
     while Instant::now() < dl2 {
         if daemon2.gate_counts().0 == 1 {
+            saw_active2 = true;
             break;
         }
         thread::sleep(Duration::from_millis(15));
     }
+    assert!(
+        saw_active2,
+        "pipeline2 did not acquire gate before prepare_upgrade"
+    );
     let prep = daemon2.rpc(&format!(
         "{{\"op\":\"prepare_upgrade\",\"pid\":{}}}",
         daemon2.pid()
     ));
     assert!(
-        prep.contains("busy") || prep.contains("\"ok\":true"),
-        "unexpected prepare_upgrade response: {prep}"
+        prep.contains("\"error\":\"busy\""),
+        "prepare_upgrade must report busy while pipeline holds gate, got: {prep}"
     );
+    std::fs::write(&go2, "go").unwrap();
     let out2 = handle2
         .join()
         .unwrap()
         .expect("pipeline hung during upgrade");
     assert!(out2.status.success(), "pipeline2 failed: {}", out2.stderr);
+    assert!(out2.stdout.contains("WAIT_DONE"), "stdout: {}", out2.stdout);
     daemon2.wait_gate_idle(Duration::from_secs(2));
+    let prep_after = daemon2.rpc(&format!(
+        "{{\"op\":\"prepare_upgrade\",\"pid\":{}}}",
+        daemon2.pid()
+    ));
+    assert!(
+        prep_after.contains("\"ok\":true"),
+        "prepare_upgrade should succeed once gate is idle, got: {prep_after}"
+    );
+    let _ = daemon2.rpc(&format!(
+        "{{\"op\":\"cancel_upgrade\",\"pid\":{}}}",
+        daemon2.pid()
+    ));
 }
 
 #[test]
@@ -992,7 +1022,10 @@ fn wrapper_prefix_and_dynamic_pipelines_uds_and_fifo() {
         }
 
         for (label, script) in [
-            ("command prefix", "command cargo emit | command cargo consume"),
+            (
+                "command prefix",
+                "command cargo emit | command cargo consume",
+            ),
             (
                 "command and env prefix",
                 "command -- cargo emit | env FOO=1 cargo consume",
@@ -1154,8 +1187,13 @@ fn orphaned_bg_child_after_pipeline_must_queue_uds_and_fifo() {
                     mark_file.display()
                 )
             };
-            let out = run_rush_timeout(tmp.path(), &path_env, &["-c", &script], Duration::from_secs(5))
-                .unwrap_or_else(|e| panic!("[{tag} {case_label}] pipeline failed: {e}"));
+            let out = run_rush_timeout(
+                tmp.path(),
+                &path_env,
+                &["-c", &script],
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("[{tag} {case_label}] pipeline failed: {e}"));
             assert!(out.status.success(), "[{tag} {case_label}] {}", out.stderr);
             assert!(
                 !mark_file.exists(),
@@ -1230,7 +1268,11 @@ fn orphaned_bg_child_after_pipeline_must_queue_uds_and_fifo() {
 #[test]
 fn single_heavy_cmd_bg_child_and_live_nested_behavior() {
     for use_fifo in [false, true] {
-        let tag = if use_fifo { "single-fifo" } else { "single-uds" };
+        let tag = if use_fifo {
+            "single-fifo"
+        } else {
+            "single-uds"
+        };
         let tmp = TempDir::new(tag);
         let bin_dir = tmp.path().join("bin");
         let _ = write_fake_cargo(&bin_dir);
@@ -1244,7 +1286,10 @@ fn single_heavy_cmd_bg_child_and_live_nested_behavior() {
         let live_pipe = run_rush_timeout(
             tmp.path(),
             &path_env,
-            &["-c", "cargo emit | /bin/sh -c 'cat >/dev/null; rush -c \"cargo version\"'"],
+            &[
+                "-c",
+                "cargo emit | /bin/sh -c 'cat >/dev/null; rush -c \"cargo version\"'",
+            ],
             Duration::from_secs(5),
         )
         .unwrap_or_else(|e| panic!("[{tag}] live nested in pipeline deadlocked: {e}"));
@@ -1263,7 +1308,11 @@ fn single_heavy_cmd_bg_child_and_live_nested_behavior() {
             Duration::from_secs(5),
         )
         .unwrap_or_else(|e| panic!("[{tag}] live nested in single heavy cmd deadlocked: {e}"));
-        assert!(live_single.status.success(), "[{tag}] {}", live_single.stderr);
+        assert!(
+            live_single.status.success(),
+            "[{tag}] {}",
+            live_single.stderr
+        );
         assert!(
             live_single.stdout.contains("fake-cargo 1.0 HELD=1"),
             "[{tag}] stdout: {}",

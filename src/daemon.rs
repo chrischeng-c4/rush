@@ -2578,7 +2578,9 @@ mod imp {
             assert!(r_g1.contains("\"group\":true") && r_g1.contains("\"active_group\":\"grpA\""));
             assert_eq!(st.gate_active, 1);
             assert!(!st.handle_rpc_line(kq, g2s, r#"{"op":"gate_acquire","group":"grpA"}"#));
-            assert!(ipc::read_line_fd(g2c).unwrap().contains("\"active_group\":\"grpA\""));
+            assert!(ipc::read_line_fd(g2c)
+                .unwrap()
+                .contains("\"active_group\":\"grpA\""));
             assert_eq!(st.gate_active, 1);
             // g3 with a different group queues; another FIFO waiter in "grpB" also queues
             assert!(!st.handle_rpc_line(kq, g3s, r#"{"op":"gate_acquire","group":"grpB"}"#));
@@ -2596,8 +2598,12 @@ mod imp {
             assert_eq!(st.gate_queue.len(), 1);
             // Closing g2 frees "grpA" and wakes BOTH g3 (UDS) and FIFO lease 42 in "grpB"
             st.close_client(kq, g2s);
-            assert!(ipc::read_line_fd(g3c).unwrap().contains("\"active_group\":\"grpB\""));
-            assert!(ipc::read_line_fd(rf).unwrap().contains("\"active_group\":\"grpB\""));
+            assert!(ipc::read_line_fd(g3c)
+                .unwrap()
+                .contains("\"active_group\":\"grpB\""));
+            assert!(ipc::read_line_fd(rf)
+                .unwrap()
+                .contains("\"active_group\":\"grpB\""));
             assert_eq!(st.gate_active, 1);
             assert_eq!(st.gate_queue.len(), 0);
             assert_eq!(st.fifo_gate_queue.len(), 0);
@@ -2608,7 +2614,9 @@ mod imp {
                     r#"{{"op":"gate_acquire","pid":{my_pid},"lease":43,"join":"grpB","reply":"r1.fifo"}}"#
                 ),
             );
-            assert!(ipc::read_line_fd(rf).unwrap().contains("\"active_group\":\"grpB\""));
+            assert!(ipc::read_line_fd(rf)
+                .unwrap()
+                .contains("\"active_group\":\"grpB\""));
             st.close_client(kq, g3s);
             assert_eq!(st.gate_active, 1);
             st.handle_fifo_rpc_line(
@@ -2628,11 +2636,19 @@ mod imp {
             st.clients.insert(g4s, RpcClient::new());
             st.clients.insert(g5s, RpcClient::new());
             assert!(!st.handle_rpc_line(kq, g4s, r#"{"op":"gate_acquire","group":"grpC"}"#));
-            assert!(ipc::read_line_fd(g4c).unwrap().contains("\"active_group\":\"grpC\""));
-            assert!(!st.handle_rpc_line(kq, g5s, r#"{"op":"gate_acquire","join":"grpB","group":"grpD"}"#));
+            assert!(ipc::read_line_fd(g4c)
+                .unwrap()
+                .contains("\"active_group\":\"grpC\""));
+            assert!(!st.handle_rpc_line(
+                kq,
+                g5s,
+                r#"{"op":"gate_acquire","join":"grpB","group":"grpD"}"#
+            ));
             assert_eq!(st.gate_queue.len(), 1);
             st.close_client(kq, g4s);
-            assert!(ipc::read_line_fd(g5c).unwrap().contains("\"active_group\":\"grpD\""));
+            assert!(ipc::read_line_fd(g5c)
+                .unwrap()
+                .contains("\"active_group\":\"grpD\""));
             st.close_client(kq, g5s);
             assert_eq!(st.gate_active, 0);
             for fd in [g1c, g2c, g3c, g4c, g5c] {
