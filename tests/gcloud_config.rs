@@ -1068,6 +1068,73 @@ fn config_set_enforces_all_sdk_local_validators_and_choices() {
 }
 
 #[test]
+fn classify_rejects_unsupported_flags_on_config_commands() {
+    let classify = |cmd: &str| -> String {
+        let mut c = common::command(RUSH);
+        common::isolated(&mut c)
+            .env("PATH", "")
+            .env("RUSH_TOOL_STRICT", "1")
+            .stdin(Stdio::null())
+            .args(["--agent-coverage", cmd]);
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("cmd=gcloud\t")
+                    .and_then(|r| r.rsplit_once("\tstatus="))
+                    .map(|(_, s)| s.to_string())
+            })
+            .unwrap_or_else(|| panic!("no cmd=gcloud status line for {cmd:?} in {stdout:?}"))
+    };
+
+    for unsupported in [
+        "gcloud config set core/project val --installation",
+        "gcloud config unset core/project --installation",
+        "gcloud config set core/project val --verbosity=warning",
+        "gcloud config set core/project val --impersonate-service-account=a@b.invalid",
+        "gcloud config set core/project val --all",
+        "gcloud config configurations list --filter=name=default",
+        "gcloud config configurations list --new-name=x",
+        "gcloud config configurations list --format=table",
+        "gcloud config configurations describe default --format=table",
+        "gcloud config configurations activate dev --activate",
+        "gcloud config configurations create dev --all",
+        "gcloud config configurations delete dev --all",
+        "gcloud config configurations rename dev --all",
+    ] {
+        assert_eq!(
+            classify(unsupported),
+            "external",
+            "must classify unsupported `{unsupported}` as external"
+        );
+    }
+
+    for supported in [
+        "gcloud config set core/project val --project=demo-proj",
+        "gcloud config unset core/project --quiet",
+        "gcloud config configurations list --format=json",
+        "gcloud config configurations create dev --activate",
+        "gcloud config configurations create dev --no-activate",
+        "gcloud config configurations describe dev --all --format=yaml",
+        "gcloud config configurations rename dev --new-name=prod",
+        "gcloud config configurations activate dev",
+        "gcloud config configurations delete dev",
+    ] {
+        assert_eq!(
+            classify(supported),
+            "in-process",
+            "must classify supported `{supported}` as in-process"
+        );
+    }
+}
+
+#[test]
 fn isolated_path_has_no_non_stub_gcloud_gsutil_or_bq() {
     for dir in "/usr/bin:/bin".split(':') {
         for bin in ["gcloud", "gsutil", "bq"] {

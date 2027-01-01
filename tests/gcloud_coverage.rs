@@ -462,6 +462,8 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
         .filter(|s| matches!(s.status.as_str(), "native" | "partial") && s.route == "in-process")
         .collect();
     assert!(!inproc.is_empty(), "expected at least one in-process claim");
+    let orig_active = std::fs::read(gcloud_cfg.join("active_config")).unwrap();
+    let orig_default = std::fs::read(cfgs.join("config_default")).unwrap();
     for entry in inproc {
         let line = format!("gcloud {}", entry.example);
         let out = run_one(&line, &[]);
@@ -475,10 +477,59 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
             !stderr.contains("DELEGATED_TO_ORIGINAL_GCLOUD"),
             "claimed in-process `{line}` hit trap: {stderr:?}"
         );
+        let is_config_write_or_named = matches!(
+            entry.command.as_str(),
+            "config configurations activate"
+                | "config configurations create"
+                | "config configurations delete"
+                | "config configurations describe"
+                | "config configurations rename"
+        );
+        if is_config_write_or_named {
+            // Auto-generated probe examples may pass an invalid name (`core/project`), a missing
+            // configuration, or omit `--new-name`; assert Rush handled the error in-process.
+            assert!(
+                out.status.code() == Some(0)
+                    || stderr.contains("ERROR: (gcloud.config.configurations."),
+                "claimed in-process `{line}` exited {:?} with unexpected stderr={stderr:?}",
+                out.status.code()
+            );
+        } else {
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "claimed in-process `{line}` failed: stderr={stderr:?}"
+            );
+        }
+    }
+    // Restore default config after `config set`/`config unset` probes before lifecycle & daemon checks.
+    std::fs::write(gcloud_cfg.join("active_config"), &orig_active).unwrap();
+    std::fs::write(cfgs.join("config_default"), &orig_default).unwrap();
+
+    // Also verify the full valid `config configurations` lifecycle executes natively (exit 0).
+    for line in [
+        "gcloud config configurations create cov-tmp --no-activate",
+        "gcloud config configurations describe cov-tmp",
+        "gcloud config configurations activate cov-tmp",
+        "gcloud config configurations activate default",
+        "gcloud config configurations rename cov-tmp --new-name=cov-renamed",
+        "gcloud config configurations delete --quiet cov-renamed",
+    ] {
+        let out = run_one(line, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(
+            out.status.code(),
+            Some(99),
+            "lifecycle `{line}` delegated to original gcloud! stderr={stderr:?}"
+        );
+        assert!(
+            !stderr.contains("DELEGATED_TO_ORIGINAL_GCLOUD"),
+            "lifecycle `{line}` hit trap: {stderr:?}"
+        );
         assert_eq!(
             out.status.code(),
             Some(0),
-            "claimed in-process `{line}` failed: stderr={stderr:?}"
+            "lifecycle `{line}` failed: stderr={stderr:?}"
         );
     }
 

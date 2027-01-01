@@ -707,11 +707,11 @@ ga	audit-manager audit-scopes generate	unsupported	-		0	24
 ga	audit-manager enrollments add	unsupported	-		0	19
 ga	audit-manager operations describe	unsupported	-		0	19
 ga	auth activate-refresh-token	unsupported	-		0	16
-ga	auth activate-service-account	partial	in-process	auth activate-service-account --key-file=key.json	8	19
+ga	auth activate-service-account	unsupported	-		0	19
 ga	auth application-default login	unsupported	-		0	22
-ga	auth application-default print-access-token	partial	in-process	auth application-default print-access-token	7	18
-ga	auth application-default revoke	partial	in-process	auth application-default revoke	5	16
-ga	auth application-default set-quota-project	partial	in-process	auth application-default set-quota-project core/project	5	16
+ga	auth application-default print-access-token	unsupported	-		0	18
+ga	auth application-default revoke	unsupported	-		0	16
+ga	auth application-default set-quota-project	unsupported	-		0	16
 ga	auth configure-docker	unsupported	-		0	16
 ga	auth describe	unsupported	-		0	16
 ga	auth docker-helper	unsupported	-		0	16
@@ -719,12 +719,12 @@ ga	auth enterprise-certificate-config create linux	unsupported	-		0	24
 ga	auth enterprise-certificate-config create macos	unsupported	-		0	22
 ga	auth enterprise-certificate-config create windows	unsupported	-		0	23
 ga	auth git-helper	unsupported	-		0	16
-ga	auth list	partial	in-process	auth list	8	21
+ga	auth list	unsupported	-		0	21
 ga	auth login	unsupported	-		0	25
-ga	auth print-access-token	partial	daemon	auth print-access-token	6	17
-ga	auth print-identity-token	partial	in-process	auth print-identity-token	9	20
+ga	auth print-access-token	partial	daemon	auth print-access-token	5	17
+ga	auth print-identity-token	unsupported	-		0	20
 ga	auth print-refresh-token	unsupported	-		0	16
-ga	auth revoke	partial	in-process	auth revoke	6	17
+ga	auth revoke	unsupported	-		0	17
 ga	backup-dr applied-auto-protection-policies list	unsupported	-		0	22
 ga	backup-dr auto-protection-bindings create	unsupported	-		0	21
 ga	backup-dr auto-protection-bindings delete	unsupported	-		0	20
@@ -2130,17 +2130,17 @@ ga	compute zone-vm-extension-policies update	unsupported	-		0	23
 ga	compute zones describe	unsupported	-		0	16
 ga	compute zones list	unsupported	-		0	22
 ga	config config-helper	unsupported	-		0	16
-ga	config configurations activate	native	in-process	config configurations activate core/project	16	16
-ga	config configurations create	native	in-process	config configurations create core/project	17	17
-ga	config configurations delete	native	in-process	config configurations delete core/project	16	16
-ga	config configurations describe	native	in-process	config configurations describe core/project	17	17
-ga	config configurations list	native	in-process	config configurations list	19	19
-ga	config configurations rename	native	in-process	config configurations rename core/project	17	17
+ga	config configurations activate	partial	in-process	config configurations activate core/project	6	16
+ga	config configurations create	partial	in-process	config configurations create core/project	7	17
+ga	config configurations delete	partial	in-process	config configurations delete core/project	6	16
+ga	config configurations describe	partial	in-process	config configurations describe core/project	7	17
+ga	config configurations list	partial	in-process	config configurations list	6	19
+ga	config configurations rename	partial	in-process	config configurations rename core/project	7	17
 ga	config get	partial	in-process	config get core/project	6	16
 ga	config get-value	partial	in-process	config get-value core/project	6	16
 ga	config list	partial	in-process	config list	6	20
-ga	config set	native	in-process	config set core/project val	17	17
-ga	config unset	native	in-process	config unset core/project	17	17
+ga	config set	partial	in-process	config set core/project val	6	17
+ga	config unset	partial	in-process	config unset core/project	6	17
 ga	container ai profiles benchmarks list	unsupported	-		0	29
 ga	container ai profiles list	unsupported	-		0	35
 ga	container ai profiles manifests create	unsupported	-		0	30
