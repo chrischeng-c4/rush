@@ -73,20 +73,67 @@ fn assert_native(dir: &Path, cmd: &str, expected: &[u8]) {
     assert!(out.stderr.is_empty(), "{out:?}");
 }
 
+fn reference_path_without_gcloud(dir: &Path) -> (String, std::path::PathBuf) {
+    let trap_dir = dir.join(".rush-test-google-trap");
+    let log = trap_dir.join("trapped.log");
+    fs::create_dir_all(&trap_dir).unwrap();
+    for name in ["gcloud", "gsutil", "bq"] {
+        let p = trap_dir.join(name);
+        if !p.exists() {
+            let script = format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> '{}'\nprintf 'ERROR: non-stub %s executed during test\\n' \"$0\" >&2\nexit 99\n",
+                log.display()
+            );
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    let shim_dir = std::env::var("RUSH_SHIM_DIR").ok();
+    let without_shims = common::without(
+        &inherited,
+        &common::shim_dirs(&inherited, shim_dir.as_deref()),
+    );
+    let safe: Vec<&str> = without_shims
+        .split(':')
+        .filter(|d| {
+            !d.is_empty()
+                && !["gcloud", "gsutil", "bq"]
+                    .iter()
+                    .any(|b| Path::new(d).join(b).exists())
+        })
+        .collect();
+    let joined = if safe.is_empty() {
+        trap_dir.display().to_string()
+    } else {
+        format!("{}:{}", trap_dir.display(), safe.join(":"))
+    };
+    (joined, log)
+}
+
 fn parity(dir: &Path, cmd: &str) {
     let mut args = cmd.split_ascii_whitespace();
     let bin = args.next().unwrap();
+    assert!(
+        !matches!(bin, "gcloud" | "gsutil" | "bq"),
+        "reference parity must not invoke {bin} implicitly from PATH"
+    );
+    static TRAP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = TRAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let trap_fx = Fixture::new(&format!("022-trap-{seq}"));
+    let (safe_path, trap_log) = reference_path_without_gcloud(&trap_fx.dir);
     for locale in ["C", "en_US.UTF-8"] {
         let mut real = env(dir, bin);
         let result = real
             .env("LC_ALL", locale)
-            .env("PATH", {
-                let path = std::env::var("PATH").unwrap_or_default();
-                let shim_dir = std::env::var("RUSH_SHIM_DIR").ok();
-                common::without(&path, &common::shim_dirs(&path, shim_dir.as_deref()))
-            })
+            .env("PATH", &safe_path)
             .args(args.clone())
             .output();
+        assert!(
+            !trap_log.exists(),
+            "reference {cmd} executed non-stub gcloud/gsutil/bq:\n{}",
+            fs::read_to_string(&trap_log).unwrap_or_default()
+        );
         let before = match result {
             Ok(o) => o,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
