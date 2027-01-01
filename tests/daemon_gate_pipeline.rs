@@ -286,6 +286,18 @@ case "$mode" in
     fi
     exec /bin/sleep 30
     ;;
+  mark)
+    if [ -n "${2:-}" ]; then
+      printf "MARK HELD=%s\n" "${RUSH_GATE_HELD:-0}" > "$2"
+    fi
+    printf "MARK HELD=%s\n" "${RUSH_GATE_HELD:-0}"
+    ;;
+  spawn_bg)
+    (/bin/sleep 0.6; rush -c "cargo mark $2") </dev/null >/dev/null 2>&1 &
+    ;;
+  nested)
+    rush -c "cargo version"
+    ;;
   version|--version)
     printf "fake-cargo 1.0 HELD=%s\n" "${RUSH_GATE_HELD:-0}"
     ;;
@@ -1093,4 +1105,228 @@ fn dynamic_non_heavy_pipelines_do_not_queue_and_heavy_still_serialize() {
         "expected serialized dynamic pipelines >= 500ms, got {elapsed:?}"
     );
     daemon.wait_gate_idle(Duration::from_secs(2));
+}
+
+#[test]
+fn orphaned_bg_child_after_pipeline_must_queue_uds_and_fifo() {
+    for use_fifo in [false, true] {
+        let tag = if use_fifo { "bg-fifo" } else { "bg-uds" };
+        let tmp = TempDir::new(tag);
+        let bin_dir = tmp.path().join("bin");
+        let _ = write_fake_cargo(&bin_dir);
+        let path_env = rush_in_path(&bin_dir);
+        let daemon = DaemonGuard::start(tmp.path(), 1);
+        if use_fifo {
+            std::fs::remove_file(tmp.path().join("rpc.sock")).unwrap();
+        }
+
+        // Non-heavy stage in a gated pipeline must NOT inherit RUSH_GATE_HELD=1
+        let stage_held = run_rush_timeout(
+            tmp.path(),
+            &path_env,
+            &[
+                "-c",
+                "cargo emit | /bin/sh -c 'cat >/dev/null; printf \"STAGE_HELD=%s\\n\" \"${RUSH_GATE_HELD:-0}\"'",
+            ],
+            Duration::from_secs(5),
+        )
+        .expect("stage_held check timed out");
+        assert!(stage_held.status.success(), "[{tag}] {}", stage_held.stderr);
+        assert!(
+            stage_held.stdout.contains("STAGE_HELD=0"),
+            "[{tag}] non-heavy stage unexpectedly inherited HELD=1: {}",
+            stage_held.stdout
+        );
+        daemon.wait_gate_idle(Duration::from_secs(2));
+
+        // 1. Exact repro: /bin/sh stage spawns background child that runs `rush -c "cargo mark"` after pipeline exits
+        // 2. Rush-native background subshell inside pipeline stage
+        for (case_label, use_rush_bg) in [("sh-bg", false), ("rush-bg", true)] {
+            let mark_file = tmp.path().join(format!("{case_label}.mark"));
+            let script = if use_rush_bg {
+                format!(
+                    "cargo emit | {{ cat >/dev/null; (/bin/sleep 0.6; cargo mark {}) </dev/null >/dev/null 2>&1 & }}",
+                    mark_file.display()
+                )
+            } else {
+                format!(
+                    "cargo emit | /bin/sh -c 'cat >/dev/null; (/bin/sleep 0.6; rush -c \"cargo mark {}\") </dev/null >/dev/null 2>&1 &'",
+                    mark_file.display()
+                )
+            };
+            let out = run_rush_timeout(tmp.path(), &path_env, &["-c", &script], Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("[{tag} {case_label}] pipeline failed: {e}"));
+            assert!(out.status.success(), "[{tag} {case_label}] {}", out.stderr);
+            daemon.wait_gate_idle(Duration::from_secs(2));
+
+            // Immediately occupy the single gate slot with `cargo hold`
+            let mut hold_cmd = common::command(rush_bin());
+            hold_cmd
+                .args(["-c", "cargo hold"])
+                .env("PATH", &path_env)
+                .env("RUSH_DAEMON_DIR", tmp.path());
+            let mut holder = spawn_rush_pgrp(&mut hold_cmd);
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut saw_held = false;
+            while Instant::now() < dl {
+                if daemon.gate_counts().0 == 1 {
+                    saw_held = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(saw_held, "[{tag} {case_label}] holder did not acquire gate");
+
+            // Wait past the 0.6s delay: orphaned `cargo mark` MUST queue, NOT execute!
+            let queue_dl = Instant::now() + Duration::from_millis(1500);
+            let mut saw_queued = false;
+            while Instant::now() < queue_dl {
+                if mark_file.exists() {
+                    kill_pgrp(holder.id(), libc::SIGKILL);
+                    let _ = holder.wait();
+                    let content = std::fs::read_to_string(&mark_file).unwrap_or_default();
+                    panic!(
+                        "[{tag} {case_label}] orphaned background child bypassed gate while slot held! mark={content:?}"
+                    );
+                }
+                if daemon.gate_counts() == (1, 1) {
+                    saw_queued = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                saw_queued && !mark_file.exists(),
+                "[{tag} {case_label}] expected orphaned child queued behind holder, counts={:?}, exists={}",
+                daemon.gate_counts(),
+                mark_file.exists()
+            );
+
+            // Release the holder: now the queued `cargo mark` must run and finish
+            kill_pgrp(holder.id(), libc::SIGKILL);
+            let _ = holder.wait();
+            let mark_dl = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < mark_dl && !mark_file.exists() {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                mark_file.exists(),
+                "[{tag} {case_label}] queued cargo mark did not run after holder released"
+            );
+            let content = std::fs::read_to_string(&mark_file).unwrap_or_default();
+            assert!(
+                content.contains("MARK HELD=1"),
+                "[{tag} {case_label}] unexpected mark content: {content:?}"
+            );
+            daemon.wait_gate_idle(Duration::from_secs(3));
+        }
+    }
+}
+
+#[test]
+fn single_heavy_cmd_bg_child_and_live_nested_behavior() {
+    for use_fifo in [false, true] {
+        let tag = if use_fifo { "single-fifo" } else { "single-uds" };
+        let tmp = TempDir::new(tag);
+        let bin_dir = tmp.path().join("bin");
+        let _ = write_fake_cargo(&bin_dir);
+        let path_env = rush_in_path(&bin_dir);
+        let daemon = DaemonGuard::start(tmp.path(), 1);
+        if use_fifo {
+            std::fs::remove_file(tmp.path().join("rpc.sock")).unwrap();
+        }
+
+        // 1. Live nested heavy commands while slot IS held must NOT deadlock
+        let live_pipe = run_rush_timeout(
+            tmp.path(),
+            &path_env,
+            &["-c", "cargo emit | /bin/sh -c 'cat >/dev/null; rush -c \"cargo version\"'"],
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| panic!("[{tag}] live nested in pipeline deadlocked: {e}"));
+        assert!(live_pipe.status.success(), "[{tag}] {}", live_pipe.stderr);
+        assert!(
+            live_pipe.stdout.contains("fake-cargo 1.0 HELD=1"),
+            "[{tag}] stdout: {}",
+            live_pipe.stdout
+        );
+        daemon.wait_gate_idle(Duration::from_secs(2));
+
+        let live_single = run_rush_timeout(
+            tmp.path(),
+            &path_env,
+            &["-c", "cargo nested"],
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| panic!("[{tag}] live nested in single heavy cmd deadlocked: {e}"));
+        assert!(live_single.status.success(), "[{tag}] {}", live_single.stderr);
+        assert!(
+            live_single.stdout.contains("fake-cargo 1.0 HELD=1"),
+            "[{tag}] stdout: {}",
+            live_single.stdout
+        );
+        daemon.wait_gate_idle(Duration::from_secs(2));
+
+        // 2. Single heavy command leaving a background child must NOT bypass gate after parent exits
+        let mark_file = tmp.path().join("single-bg.mark");
+        let out = run_rush_timeout(
+            tmp.path(),
+            &path_env,
+            &["-c", &format!("cargo spawn_bg {}", mark_file.display())],
+            Duration::from_secs(5),
+        )
+        .expect("single spawn_bg timed out");
+        assert!(out.status.success(), "[{tag}] {}", out.stderr);
+        daemon.wait_gate_idle(Duration::from_secs(2));
+
+        let mut hold_cmd = common::command(rush_bin());
+        hold_cmd
+            .args(["-c", "cargo hold"])
+            .env("PATH", &path_env)
+            .env("RUSH_DAEMON_DIR", tmp.path());
+        let mut holder = spawn_rush_pgrp(&mut hold_cmd);
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut saw_held = false;
+        while Instant::now() < dl {
+            if daemon.gate_counts().0 == 1 {
+                saw_held = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_held, "[{tag}] holder did not acquire gate");
+
+        let queue_dl = Instant::now() + Duration::from_millis(1500);
+        let mut saw_queued = false;
+        while Instant::now() < queue_dl {
+            if mark_file.exists() {
+                kill_pgrp(holder.id(), libc::SIGKILL);
+                let _ = holder.wait();
+                panic!("[{tag}] single heavy cmd bg child bypassed gate while slot held!");
+            }
+            if daemon.gate_counts() == (1, 1) {
+                saw_queued = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            saw_queued && !mark_file.exists(),
+            "[{tag}] expected single bg child queued, counts={:?}, exists={}",
+            daemon.gate_counts(),
+            mark_file.exists()
+        );
+
+        kill_pgrp(holder.id(), libc::SIGKILL);
+        let _ = holder.wait();
+        let mark_dl = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < mark_dl && !mark_file.exists() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            mark_file.exists(),
+            "[{tag}] queued single bg child did not run after holder released"
+        );
+        daemon.wait_gate_idle(Duration::from_secs(3));
+    }
 }
