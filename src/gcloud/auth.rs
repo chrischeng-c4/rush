@@ -22,13 +22,10 @@
 
 #![cfg(target_os = "macos")]
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
+use std::collections::HashMap;
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::curl_ffi::CurlClient;
 use crate::gcloud::store::Store;
@@ -182,7 +179,7 @@ pub(in crate::gcloud) fn parse(args: &[String]) -> Option<(GlobalFlags, AuthActi
     flags.format = fmt.map(str::to_owned);
     flags.quiet = take_sw(&mut switches, &["--quiet", "-q"]);
 
-    // Impersonation is not handled natively here; let real gcloud handle it if present.
+    // Impersonation is not handled natively here; caller hands over (exit 3 without original gcloud).
     if kv
         .iter()
         .any(|(k, _)| *k == "--impersonate-service-account")
@@ -663,10 +660,19 @@ fn run_revoke(
         }
 
         if active_account.as_deref() == Some(acct.as_str()) {
-            if let Err(e) =
-                persist_config_property(&cfg.config_dir, &cfg.active_name, "core", "account", None)
-            {
-                return err_out("auth.revoke", &e);
+            let target_cfg =
+                if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
+                    None
+                } else {
+                    Some(cfg.active_name.as_str())
+                };
+            if let Err(e) = crate::gcloud::config_write::unset_property(
+                &cfg.config_dir,
+                target_cfg,
+                "core",
+                "account",
+            ) {
+                return err_out("auth.revoke", &e.to_string());
             }
         }
 
@@ -817,24 +823,30 @@ fn run_activate_service_account(
         return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
 
-    if let Err(e) = persist_config_property(
+    let target_cfg =
+        if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
+            None
+        } else {
+            Some(cfg.active_name.as_str())
+        };
+    if let Err(e) = crate::gcloud::config_write::set_property(
         &cfg.config_dir,
-        &cfg.active_name,
+        target_cfg,
         "core",
         "account",
-        Some(&account),
+        &account,
     ) {
-        return Some(err_out("auth.activate-service-account", &e));
+        return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
     if let Some(ref project) = flags.project {
-        if let Err(e) = persist_config_property(
+        if let Err(e) = crate::gcloud::config_write::set_property(
             &cfg.config_dir,
-            &cfg.active_name,
+            target_cfg,
             "core",
             "project",
-            Some(project),
+            project,
         ) {
-            return Some(err_out("auth.activate-service-account", &e));
+            return Some(err_out("auth.activate-service-account", &e.to_string()));
         }
     }
 
@@ -882,7 +894,7 @@ pub(in crate::gcloud) fn run_print_access_token(
 
     match token::get_cli_access_token(&cfg.config_dir, account, scopes, oauth_base, None) {
         Ok(cached) => local(0, format!("{}\n", cached.token), String::new()),
-        Err(e) => err_out("auth.print-access-token", &e.to_string()),
+        Err(e) => token_err_out("auth.print-access-token", &e),
     }
 }
 
@@ -920,7 +932,7 @@ fn run_print_identity_token(
 
     match token::get_cli_identity_token(&cfg.config_dir, account, audiences, oauth_base) {
         Ok(id_token) => local(0, format!("{id_token}\n"), String::new()),
-        Err(e) => err_out("auth.print-identity-token", &e.to_string()),
+        Err(e) => token_err_out("auth.print-identity-token", &e),
     }
 }
 
@@ -945,10 +957,7 @@ fn run_adc_print_access_token(
     let gac = env.nonempty("GOOGLE_APPLICATION_CREDENTIALS");
     match token::get_adc_access_token(&cfg.config_dir, gac, scopes, oauth_base) {
         Ok(cached) => local(0, format!("{}\n", cached.token), String::new()),
-        Err(e) => err_out(
-            "auth.application-default.print-access-token",
-            &e.to_string(),
-        ),
+        Err(e) => token_err_out("auth.application-default.print-access-token", &e),
     }
 }
 
@@ -1112,7 +1121,16 @@ fn run_adc_set_quota_project(
             );
         }
     };
-    let resp = match client.request("POST", &url, &headers, Some(body.as_bytes())) {
+    let resp = match client.post_no_redirect(
+        &url,
+        &headers,
+        body.as_bytes(),
+        crate::curl_ffi::ApiOptions {
+            max_bytes: 1024 * 1024,
+            timeout_ms: 30_000,
+            ca_pem: None,
+        },
+    ) {
         Ok(r) => r,
         Err(e) => {
             return err_out(
@@ -1195,6 +1213,19 @@ pub(crate) fn err_out(cmd: &str, msg: &str) -> CliOutput {
     local(1, String::new(), format!("ERROR: (gcloud.{cmd}) {clean}\n"))
 }
 
+fn token_err_out(cmd: &str, err: &token::TokenError) -> CliOutput {
+    let clean = token::scrub_secrets(&err.to_string(), &[]);
+    if matches!(err, token::TokenError::UnsupportedCredentialType(_)) {
+        local(
+            3,
+            String::new(),
+            format!("rush: gcloud: {clean} and requires the original gcloud\n"),
+        )
+    } else {
+        local(1, String::new(), format!("ERROR: (gcloud.{cmd}) {clean}\n"))
+    }
+}
+
 fn invalidate_daemon_cache(config_dir: &Path, env: &Env<'_>) {
     let dir = env.daemon_dir();
     let req = Json::Object(vec![
@@ -1206,137 +1237,4 @@ fn invalidate_daemon_cache(config_dir: &Path, env: &Env<'_>) {
         ),
     ]);
     let _ = ipc::rpc_once(&dir, &req, 1000);
-}
-
-/// Atomically persist or remove a property in the active gcloud configuration
-/// INI file, using `config_sentinel` + `flock` for concurrency safety with
-/// Work A's `config_write.rs` and official `gcloud`.
-fn persist_config_property(
-    config_dir: &Path,
-    active_name: &str,
-    section: &str,
-    property: &str,
-    value: Option<&str>,
-) -> Result<(), String> {
-    if active_name == "NONE" {
-        return Err("Properties in configuration [NONE] cannot be set.".into());
-    }
-    if let Some(v) = value {
-        if v.contains(['\r', '\n', '\0']) {
-            return Err("Property value must not contain CR, LF, or NUL.".into());
-        }
-    }
-
-    let cfgs_dir = config_dir.join("configurations");
-    fs::create_dir_all(&cfgs_dir).map_err(|e| format!("cannot create configurations dir: {e}"))?;
-
-    let sentinel_path = config_dir.join("config_sentinel");
-    let sentinel = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&sentinel_path)
-        .map_err(|e| format!("cannot open config_sentinel: {e}"))?;
-    unsafe {
-        libc::flock(sentinel.as_raw_fd(), libc::LOCK_EX);
-    }
-
-    // Auto-create active_config = "default" if absent/empty (matching SDK 594.0.1)
-    let active_file = config_dir.join("active_config");
-    let active_missing = fs::read_to_string(&active_file)
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true);
-    if active_missing && active_name == "default" {
-        let _ = fs::write(&active_file, "default");
-    }
-
-    let cfg_file = cfgs_dir.join(format!("config_{active_name}"));
-    let mut map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    if let Ok(content) = fs::read_to_string(&cfg_file) {
-        let mut cur_sec: Option<String> = None;
-        for line in content.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with(['#', ';']) {
-                continue;
-            }
-            if let Some(sec) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                cur_sec = Some(sec.trim().to_ascii_lowercase());
-            } else if let Some((k, v)) = t.split_once(['=', ':']) {
-                if let Some(ref s) = cur_sec {
-                    map.entry(s.clone())
-                        .or_default()
-                        .insert(k.trim().to_ascii_lowercase(), v.trim().replace("%%", "%"));
-                }
-            }
-        }
-    }
-
-    let sec_lc = section.to_ascii_lowercase();
-    let prop_lc = property.to_ascii_lowercase();
-    match value {
-        Some(v) => {
-            map.entry(sec_lc)
-                .or_default()
-                .insert(prop_lc, v.to_string());
-        }
-        None => {
-            if let Some(entries) = map.get_mut(&sec_lc) {
-                entries.remove(&prop_lc);
-                if entries.is_empty() {
-                    map.remove(&sec_lc);
-                }
-            }
-        }
-    }
-
-    let mut out = String::new();
-    for (i, (sec, entries)) in map.iter().enumerate() {
-        if entries.is_empty() {
-            continue;
-        }
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push('[');
-        out.push_str(sec);
-        out.push_str("]\n");
-        for (k, v) in entries {
-            out.push_str(k);
-            out.push_str(" = ");
-            out.push_str(&v.replace('%', "%%"));
-            out.push('\n');
-        }
-    }
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = cfgs_dir.join(format!(
-        ".config_{active_name}.rush-tmp-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&tmp)
-        .map_err(|e| format!("cannot create temp config file: {e}"))?;
-    if let Err(e) = f.write_all(out.as_bytes()).and_then(|()| f.sync_data()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot write config file: {e}"));
-    }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp, &cfg_file) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot replace config file: {e}"));
-    }
-
-    // Touch sentinel timestamp so watchers/SDK notice the config change.
-    let _ = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&sentinel_path);
-    Ok(())
 }

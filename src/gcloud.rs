@@ -27,9 +27,9 @@
 //! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
-pub(crate) mod config_write;
 #[cfg(target_os = "macos")]
 pub(crate) mod auth;
+pub(crate) mod config_write;
 #[cfg(target_os = "macos")]
 pub(crate) mod errors;
 mod output;
@@ -873,6 +873,11 @@ fn transport_override_var(env: &Env<'_>) -> Option<&'static str> {
 /// errors, which must never be reported as "unsupported"). Return `None` to fall
 /// through to existing daemon reads (`auth print-access-token`) or unsupported hand-over.
 fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput> {
+    if args.iter().any(|a| {
+        a == "--impersonate-service-account" || a.starts_with("--impersonate-service-account=")
+    }) {
+        return hand_over(prog, env, "flag '--impersonate-service-account'");
+    }
     #[cfg(target_os = "macos")]
     if let Some((auth_flags, auth_action)) = auth::parse(args) {
         let is_plain_print_token = matches!(
@@ -2931,6 +2936,17 @@ mod daemon_side {
     pub struct GcloudTokenEntry {
         token: String,
         fetched_at: Instant,
+        /// Optional UTC Unix expiry timestamp (seconds since epoch) from the token response.
+        expiry: Option<i64>,
+    }
+
+    impl GcloudTokenEntry {
+        fn is_fresh(&self, now_epoch: i64) -> bool {
+            self.fetched_at.elapsed() < TOKEN_CACHE_TTL
+                && self.expiry.is_none_or(|exp| {
+                    exp > now_epoch.saturating_add(super::token::EXPIRY_WINDOW_SECS)
+                })
+        }
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -2944,6 +2960,7 @@ mod daemon_side {
     enum TokenResolution {
         Token(String, Source),
         AuthError(String),
+        Unsupported(String),
         NoLogin,
     }
 
@@ -2993,6 +3010,11 @@ mod daemon_side {
                     1,
                     String::new(),
                     format!("ERROR: (gcloud.auth.print-access-token) {msg}\n"),
+                ),
+                TokenResolution::Unsupported(msg) => ok_result(
+                    3,
+                    String::new(),
+                    format!("rush: gcloud: {msg} and requires the original gcloud\n"),
                 ),
                 TokenResolution::NoLogin => {
                     if no_external_gcloud {
@@ -3047,6 +3069,13 @@ mod daemon_side {
             TokenResolution::Token(value, src) => (Some(value), Some(src)),
             TokenResolution::AuthError(msg) => {
                 return ok_result(1, String::new(), format!("ERROR: (gcloud) {msg}\n"));
+            }
+            TokenResolution::Unsupported(msg) => {
+                return ok_result(
+                    3,
+                    String::new(),
+                    format!("rush: gcloud: {msg} and requires the original gcloud\n"),
+                );
             }
             TokenResolution::NoLogin => {
                 if mock {
@@ -3162,7 +3191,7 @@ mod daemon_side {
                 return TokenResolution::NoLogin;
             };
             if let Some(entry) = entries.get(&key) {
-                if entry.fetched_at.elapsed() < TOKEN_CACHE_TTL
+                if entry.is_fresh(super::token::now_epoch())
                     && rejected != Some(entry.token.as_str())
                 {
                     return TokenResolution::Token(entry.token.clone(), Source::Cached);
@@ -3209,13 +3238,15 @@ mod daemon_side {
                             let new_sig = super::config_file_signature(dir, cfg_name);
                             let new_key = format!("{dir_str}\0{cfg_name}\0{acct_field}\0{new_sig}");
                             if let Ok(mut entries) = cache.lock() {
-                                entries.retain(|_, v| v.fetched_at.elapsed() < TOKEN_CACHE_TTL);
+                                let now = super::token::now_epoch();
+                                entries.retain(|_, v| v.is_fresh(now));
                                 if entries.len() < 256 {
                                     entries.insert(
                                         key,
                                         GcloudTokenEntry {
                                             token: cached.token.clone(),
                                             fetched_at: Instant::now(),
+                                            expiry: cached.expiry,
                                         },
                                     );
                                     if entries.len() < 256 {
@@ -3224,6 +3255,7 @@ mod daemon_side {
                                             GcloudTokenEntry {
                                                 token: cached.token.clone(),
                                                 fetched_at: Instant::now(),
+                                                expiry: cached.expiry,
                                             },
                                         );
                                     }
@@ -3231,10 +3263,12 @@ mod daemon_side {
                             }
                             return TokenResolution::Token(cached.token, Source::Native);
                         }
-                        Err(
-                            super::token::TokenError::NoCredentials(_)
-                            | super::token::TokenError::UnsupportedCredentialType(_),
-                        ) => {}
+                        Err(super::token::TokenError::NoCredentials(_)) => {}
+                        Err(super::token::TokenError::UnsupportedCredentialType(msg)) => {
+                            if no_external_gcloud {
+                                return TokenResolution::Unsupported(msg);
+                            }
+                        }
                         Err(super::token::TokenError::Store(
                             super::store::StoreError::Sqlite { code: 26, .. },
                         )) if !no_external_gcloud => {}
@@ -3261,13 +3295,15 @@ mod daemon_side {
             return TokenResolution::NoLogin;
         };
         if let Ok(mut entries) = cache.lock() {
-            entries.retain(|_, v| v.fetched_at.elapsed() < TOKEN_CACHE_TTL);
+            let now = super::token::now_epoch();
+            entries.retain(|_, v| v.is_fresh(now));
             if entries.len() < 256 {
                 entries.insert(
                     key,
                     GcloudTokenEntry {
                         token: token.clone(),
                         fetched_at: Instant::now(),
+                        expiry: None,
                     },
                 );
             }
@@ -3711,6 +3747,7 @@ mod daemon_side {
             GcloudTokenEntry {
                 token: token.to_string(),
                 fetched_at: Instant::now(),
+                expiry: None,
             },
         );
         key

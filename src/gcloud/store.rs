@@ -164,23 +164,23 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
 }
 
 fn sqlite_lib() -> Result<&'static SqliteLib, StoreError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        return Err(StoreError::LibraryUnavailable(
+            "native sqlite3 credential store is only supported on macOS".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
     SQLITE_LIB
         .get_or_init(|| unsafe {
-            let candidates = [
-                c"/usr/lib/libsqlite3.dylib",
-                c"libsqlite3.dylib",
-                c"libsqlite3.so.0",
-                c"libsqlite3.so",
-            ];
-            let mut handle = ptr::null_mut();
-            for cand in candidates {
-                handle = libc::dlopen(cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                if !handle.is_null() {
-                    break;
-                }
-            }
+            // Only load the system library by exact absolute path; never use
+            // relative names or candidates influenced by DYLD_*.
+            let handle = libc::dlopen(
+                c"/usr/lib/libsqlite3.dylib".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
             if handle.is_null() {
-                return Err("dlopen(libsqlite3) failed".into());
+                return Err("dlopen(/usr/lib/libsqlite3.dylib) failed".into());
             }
             Ok(SqliteLib {
                 _handle: handle,
@@ -481,7 +481,8 @@ fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// Create an empty private (`0o600`) file if absent (never truncating an
-/// existing database), or tighten permissions to `0o600` if it already exists.
+/// existing database), or tighten permissions to at most `0o600` (never
+/// widening an existing tighter mode such as `0o400`).
 /// SQLite copies the main database's mode bits to `-journal` / `-wal` / `-shm`.
 fn privatize_db_file(path: &Path) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
@@ -496,12 +497,19 @@ fn privatize_db_file(path: &Path) -> Result<(), StoreError> {
     {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-                StoreError::Io(format!(
-                    "cannot set 0600 permissions on {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let current = fs::metadata(path)
+                .map_err(|e| StoreError::Io(format!("cannot stat {}: {e}", path.display())))?
+                .permissions()
+                .mode();
+            let target = current & 0o600;
+            if current & 0o777 != target {
+                fs::set_permissions(path, fs::Permissions::from_mode(target)).map_err(|e| {
+                    StoreError::Io(format!(
+                        "cannot tighten permissions on {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            }
         }
         Err(e) => {
             return Err(StoreError::Io(format!(
@@ -518,14 +526,19 @@ fn tighten_side_files(db_path: &Path) {
     let base = db_path.as_os_str().to_string_lossy();
     for suffix in ["-journal", "-wal", "-shm"] {
         let side = PathBuf::from(format!("{base}{suffix}"));
-        if side.exists() {
-            let _ = fs::set_permissions(&side, fs::Permissions::from_mode(0o600));
+        if let Ok(meta) = fs::metadata(&side) {
+            let current = meta.permissions().mode();
+            let target = current & 0o600;
+            if current & 0o777 != target {
+                let _ = fs::set_permissions(&side, fs::Permissions::from_mode(target));
+            }
         }
     }
 }
 
-/// Atomically write `content` to `dest` with `0o600` permissions (never leaving
-/// a wider-permission temp file or corrupting the previous file on crash).
+/// Atomically write `content` to `dest` with permissions capped at `0o600`.
+/// When overwriting an existing file, preserves its mode without ever widening
+/// it, and creates the temp file with that exact mode from creation.
 fn write_private_file(dest: &Path, content: &[u8]) -> Result<(), StoreError> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = dest
@@ -537,13 +550,17 @@ fn write_private_file(dest: &Path, content: &[u8]) -> Result<(), StoreError> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| StoreError::InvalidPath(format!("invalid filename {}", dest.display())))?;
 
+    let target_mode = fs::metadata(dest)
+        .map(|m| m.permissions().mode() & 0o600)
+        .unwrap_or(0o600);
+
     let pid = std::process::id();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{name}.rush-tmp-{pid}-{seq}"));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(target_mode)
         .open(&tmp)
         .map_err(|e| StoreError::Io(format!("cannot create temp file {}: {e}", tmp.display())))?;
 
@@ -568,7 +585,6 @@ fn write_private_file(dest: &Path, content: &[u8]) -> Result<(), StoreError> {
             dest.display()
         )));
     }
-    let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
     Ok(())
 }
 

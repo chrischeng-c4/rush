@@ -491,7 +491,7 @@ fn activate_service_account_writes_sdk_compatible_sqlite_legacy_and_permissions(
     fs::create_dir_all(&home).unwrap();
     let email = "worker-bot@demo-proj.iam.gserviceaccount.com";
     let (sa_json, sa_pem) =
-        make_service_account_key(tmp.path(), email, &format!("{}/token", oauth.base));
+        make_service_account_key(tmp.path(), email, "https://oauth2.googleapis.com/token");
 
     let cmd_str = format!(
         "gcloud auth activate-service-account --key-file={} --project=demo-proj",
@@ -1030,7 +1030,7 @@ fn auth_list_identity_token_revoke_and_adc_commands() {
         &user_cred_json("cid", "csec", "1//alice-refresh"),
     );
     let (sa_json, _) =
-        make_service_account_key(tmp.path(), sa_acct, &format!("{}/token", mock.base));
+        make_service_account_key(tmp.path(), sa_acct, "https://oauth2.googleapis.com/token");
     let (rc, _, err) = out_tuple(&rush_gcloud(
         &home,
         &cfg,

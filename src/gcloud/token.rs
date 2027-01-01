@@ -222,10 +222,16 @@ fn redact_pattern(input: &str, prefix: &str) -> String {
 
 /// Resolve and validate an OAuth/token endpoint URI.
 ///
-/// Only Google's HTTPS OAuth hosts (`accounts.google.com`, `*.googleapis.com`)
-/// are permitted in production. In debug builds, `oauth_base_override`
-/// (`RUSH_GCLOUD_OAUTH_BASE`) may redirect allowed Google URIs (or accept a
-/// URI already pointing to that loopback origin) to a loopback mock server.
+/// Credentials (refresh tokens, JWT assertions, authorization codes) may only
+/// be sent over HTTPS to:
+/// - `oauth2.googleapis.com`
+/// - `accounts.google.com`
+/// - `www.googleapis.com` with path `/oauth2/v3/token` or `/oauth2/v4/token`
+///
+/// A credential file may NEVER select a custom or loopback host. Only in debug
+/// builds, when the explicit `RUSH_GCLOUD_OAUTH_BASE` environment variable names
+/// a loopback address (`http://127.0.0.1:<port>` or `http://[::1]:<port>`), is a
+/// validated Google endpoint rewritten to that loopback mock server.
 pub(crate) fn resolve_token_endpoint(
     raw_uri: &str,
     oauth_base_override: Option<&str>,
@@ -237,17 +243,19 @@ pub(crate) fn resolve_token_endpoint(
         ));
     }
 
-    let debug_base = if cfg!(debug_assertions) {
-        oauth_base_override
+    if !is_allowed_credential_endpoint(uri) {
+        return Err(TokenError::DisallowedHost(format!(
+            "refusing to send credentials to disallowed token endpoint host: {}",
+            sanitize_uri_for_error(uri)
+        )));
+    }
+
+    if cfg!(debug_assertions) {
+        if let Some(base) = oauth_base_override
             .filter(|s| !s.is_empty())
             .filter(|s| http::loopback(s))
             .map(|s| s.trim_end_matches('/'))
-    } else {
-        None
-    };
-
-    if is_allowed_google_https(uri) {
-        if let Some(base) = debug_base {
+        {
             let path = uri
                 .strip_prefix("https://")
                 .and_then(|r| r.split_once('/'))
@@ -255,47 +263,31 @@ pub(crate) fn resolve_token_endpoint(
                 .unwrap_or("token");
             return Ok(format!("{base}/{path}"));
         }
-        return Ok(uri.to_string());
     }
 
-    // In debug builds with a loopback override, allow a service account key
-    // whose token_uri already targets that loopback address (or any loopback
-    // mock while debug override is active).
-    if let Some(base) = debug_base {
-        if let Some(rest) = uri.strip_prefix("http://") {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let origin = format!("http://{authority}");
-            if http::loopback(&origin) {
-                if let Some(after_host) = rest.split_once('/').map(|(_, p)| p) {
-                    if origin == base {
-                        return Ok(uri.to_string());
-                    }
-                    return Ok(format!("{base}/{after_host}"));
-                }
-                return Ok(uri.to_string());
-            }
-        }
-    }
-
-    Err(TokenError::DisallowedHost(format!(
-        "refusing to send credentials to disallowed token endpoint host: {}",
-        sanitize_uri_for_error(uri)
-    )))
+    Ok(uri.to_string())
 }
 
-fn is_allowed_google_https(uri: &str) -> bool {
+fn is_allowed_credential_endpoint(uri: &str) -> bool {
     let Some(rest) = uri.strip_prefix("https://") else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if rest.contains(['?', '#']) {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
     if authority.is_empty() || authority.contains('@') || authority.contains(':') {
         return false;
     }
     let host = authority.trim_end_matches('.');
-    let plain = host
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
-    plain && (host == "accounts.google.com" || host.ends_with(".googleapis.com"))
+    match host {
+        "oauth2.googleapis.com" | "accounts.google.com" => true,
+        "www.googleapis.com" => matches!(path.as_str(), "/oauth2/v3/token" | "/oauth2/v4/token"),
+        _ => false,
+    }
 }
 
 fn sanitize_uri_for_error(uri: &str) -> String {
@@ -491,17 +483,28 @@ fn sign_service_account_jwt(
 fn post_oauth_form(url: &str, body: &str, secrets: &[&str]) -> Result<(u16, String), TokenError> {
     let mut client =
         CurlClient::new().map_err(|e| TokenError::Network(scrub_secrets(&e, secrets)))?;
+    // Never follow redirects when sending refresh tokens, JWT assertions, or revoke tokens.
     let resp = client
-        .request(
-            "POST",
+        .post_no_redirect(
             url,
             &[
                 "Content-Type: application/x-www-form-urlencoded".to_string(),
                 "Accept: application/json".to_string(),
             ],
-            Some(body.as_bytes()),
+            body.as_bytes(),
+            crate::curl_ffi::ApiOptions {
+                max_bytes: 1024 * 1024,
+                timeout_ms: 30_000,
+                ca_pem: None,
+            },
         )
         .map_err(|e| TokenError::Network(scrub_secrets(&e, secrets)))?;
+    if (300..400).contains(&resp.status) {
+        return Err(TokenError::DisallowedHost(format!(
+            "refusing to follow HTTP {} redirect from token endpoint",
+            resp.status
+        )));
+    }
     let text = String::from_utf8_lossy(&resp.body).into_owned();
     Ok((resp.status, text))
 }
