@@ -1730,10 +1730,9 @@ mod daemon_side {
                             super::token::TokenError::NoCredentials(_)
                             | super::token::TokenError::UnsupportedCredentialType(_),
                         ) => {}
-                        Err(super::token::TokenError::Store(super::store::StoreError::Sqlite {
-                            code: 26,
-                            ..
-                        })) if !no_external_gcloud => {}
+                        Err(super::token::TokenError::Store(
+                            super::store::StoreError::Sqlite { code: 26, .. },
+                        )) if !no_external_gcloud => {}
                         Err(e) => {
                             return TokenResolution::AuthError(e.to_string());
                         }
