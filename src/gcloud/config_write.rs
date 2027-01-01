@@ -843,6 +843,541 @@ pub(crate) fn find_property(section: &str, property: &str) -> Result<PropertySpe
     })
 }
 
+const SET_PROJECT_HELP: &str = "\nTo set your project, run:\n\n  $ gcloud config set project PROJECT_ID\n\nor to unset it, run:\n\n  $ gcloud config unset project";
+
+fn invalid_prop(section: &str, name: &str, detail: String) -> ConfigError {
+    ConfigError::InvalidValue(format!(
+        "Invalid value for property [{section}/{name}]: {detail}"
+    ))
+}
+
+fn validate_boolean(section: &str, name: &str, value: &str) -> Result<(), ConfigError> {
+    const ACCEPTED: &[&str] = &[
+        "true", "1", "on", "yes", "y", "false", "0", "off", "no", "n", "", "none",
+    ];
+    let lower = value.to_ascii_lowercase();
+    if ACCEPTED.contains(&lower.as_str()) {
+        return Ok(());
+    }
+    Err(invalid_prop(
+        section,
+        name,
+        format!(
+            "The [{name}] value [{value}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none]. (See http://yaml.org/type/bool.html)"
+        ),
+    ))
+}
+
+fn validate_choice(
+    section: &str,
+    name: &str,
+    value: &str,
+    choices: &[&str],
+) -> Result<(), ConfigError> {
+    if choices.contains(&value) {
+        return Ok(());
+    }
+    let formatted: Vec<String> = choices.iter().map(|c| format!("'{c}'")).collect();
+    Err(invalid_prop(
+        section,
+        name,
+        format!("[{value}] is not one of [{}].", formatted.join(", ")),
+    ))
+}
+
+fn is_lower_id_label(s: &str, require_alpha_start: bool) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 63 {
+        return false;
+    }
+    let first_ok = if require_alpha_start {
+        b[0].is_ascii_lowercase()
+    } else {
+        b[0].is_ascii_lowercase() || b[0].is_ascii_digit()
+    };
+    if !first_ok {
+        return false;
+    }
+    if b.len() == 1 {
+        return true;
+    }
+    let last_ok = b[b.len() - 1].is_ascii_lowercase() || b[b.len() - 1].is_ascii_digit();
+    last_ok
+        && b[1..b.len() - 1]
+            .iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn is_valid_project_id(value: &str) -> bool {
+    let id_part = match value.split_once(':') {
+        None => value,
+        Some((domain, rest)) => {
+            if domain.is_empty() || rest.contains(':') {
+                return false;
+            }
+            let labels: Vec<&str> = domain.split('.').collect();
+            let Some((last, prefix)) = labels.split_last() else {
+                return false;
+            };
+            if !is_lower_id_label(last, true) {
+                return false;
+            }
+            if !prefix.iter().all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && l.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            }) {
+                return false;
+            }
+            rest
+        }
+    };
+    if !is_lower_id_label(id_part, false) {
+        return false;
+    }
+    // Deliberate strictness matching SDK validators.py comment
+    // "We specifically disallow project number": reject pure-digit IDs while
+    // keeping legacy IDs with a leading digit (e.g. `123-legacy`).
+    !id_part.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn looks_like_project_name(value: &str) -> bool {
+    value.starts_with(|c: char| matches!(c, '-' | '0'..='9' | 'A'..='Z'))
+        || value.contains([' ', '!', '"', '\''])
+}
+
+fn validate_project(value: &str) -> Result<(), ConfigError> {
+    if value.is_empty() {
+        return Err(invalid_prop(
+            "core",
+            "project",
+            format!("The project property is set to the empty string, which is invalid.{SET_PROJECT_HELP}"),
+        ));
+    }
+    if is_valid_project_id(value) {
+        return Ok(());
+    }
+    let detail = if looks_like_project_name(value) {
+        format!(
+            "The project property must be set to a valid project ID, not the project name [{value}]{SET_PROJECT_HELP}"
+        )
+    } else {
+        format!(
+            "The project property must be set to a valid project ID, [{value}] is not a valid project ID.{SET_PROJECT_HELP}"
+        )
+    };
+    Err(invalid_prop("core", "project", detail))
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.len() < 2 {
+        return false;
+    }
+    let b = host.as_bytes();
+    // IPv4: \d{1,3}(?:\.\d{1,3}){3}
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // IPv6: \[?[A-F0-9]*:[A-F0-9:]+\]?
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Some((left, right)) = inner.split_once(':') {
+        if left.bytes().all(|c| c.is_ascii_hexdigit())
+            && !right.is_empty()
+            && right.bytes().all(|c| c.is_ascii_hexdigit() || c == b':')
+        {
+            return true;
+        }
+    }
+    // Domain name / localhost: [A-Z0-9][A-Z0-9-.]+ (case-insensitive)
+    b[0].is_ascii_alphanumeric()
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+}
+
+fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let host = &authority[..addr.len() + 2];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        return (!port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()))
+            .then_some((host, Some(port)));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if !host.contains(':') && !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()) {
+            return Some((host, Some(port)));
+        }
+    }
+    Some((authority, None))
+}
+
+fn is_valid_http_endpoint(value: &str) -> bool {
+    let rest = if value.len() >= 8 && value[..8].eq_ignore_ascii_case("https://") {
+        &value[8..]
+    } else if value.len() >= 7 && value[..7].eq_ignore_ascii_case("http://") {
+        &value[7..]
+    } else {
+        return false;
+    };
+    let Some(sep) = rest.find(['/', '?']) else {
+        return false;
+    };
+    let (authority, tail) = rest.split_at(sep);
+    let Some((host, _port)) = split_host_port(authority) else {
+        return false;
+    };
+    if !is_valid_host(host) {
+        return false;
+    }
+    tail == "/"
+        || (tail.len() >= 2
+            && tail.ends_with('/')
+            && !tail.bytes().any(|c| c.is_ascii_whitespace()))
+}
+
+fn is_valid_storage_grpc_endpoint(value: &str) -> bool {
+    if is_valid_http_endpoint(value) {
+        return true;
+    }
+    // dns:/// or google-c2p:///
+    let grpc_rest = if value.len() >= 7 && value[..7].eq_ignore_ascii_case("dns:///") {
+        Some(&value[7..])
+    } else if value.len() >= 14 && value[..14].eq_ignore_ascii_case("google-c2p:///") {
+        Some(&value[14..])
+    } else {
+        None
+    };
+    if let Some(rest) = grpc_rest {
+        let (authority, tail) = match rest.find(['/', '?']) {
+            Some(sep) => rest.split_at(sep),
+            None => (rest, ""),
+        };
+        let Some((host, _)) = split_host_port(authority) else {
+            return false;
+        };
+        return is_valid_host(host)
+            && (tail.is_empty()
+                || tail == "/"
+                || (tail.len() >= 2
+                    && tail.ends_with('/')
+                    && !tail.bytes().any(|c| c.is_ascii_whitespace())));
+    }
+    // Pure gRPC: hostname:port
+    if let Some((host, Some(_port))) = split_host_port(value) {
+        return is_valid_host(host);
+    }
+    false
+}
+
+fn validate_endpoint_override(section: &str, name: &str, value: &str) -> Result<(), ConfigError> {
+    if is_valid_http_endpoint(value) {
+        return Ok(());
+    }
+    Err(invalid_prop(
+        section,
+        name,
+        format!(
+            "The endpoint_overrides property must be an absolute URI beginning with http:// or https:// and ending with a trailing '/'. [{value}] is not a valid endpoint override."
+        ),
+    ))
+}
+
+fn validate_storage_grpc_endpoint(
+    section: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), ConfigError> {
+    if is_valid_storage_grpc_endpoint(value) {
+        return Ok(());
+    }
+    Err(invalid_prop(
+        section,
+        name,
+        format!(
+            "The endpoint_overrides property must be an absolute URI (http:// or https:// ending with '/'), a gRPC Target (dns:///, google-c2p:///), or a valid hostname:port. [{value}] is not a valid endpoint override."
+        ),
+    ))
+}
+
+fn validate_digits_only(
+    section: &str,
+    name: &str,
+    value: &str,
+    detail: &str,
+) -> Result<(), ConfigError> {
+    if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
+        return Ok(());
+    }
+    Err(invalid_prop(section, name, detail.to_string()))
+}
+
+fn validate_integer(
+    section: &str,
+    name: &str,
+    value: &str,
+    positive: bool,
+) -> Result<(), ConfigError> {
+    let Ok(n) = value.parse::<i64>() else {
+        return Err(invalid_prop(
+            section,
+            name,
+            format!("The value [{value}] is not valid. Only integer values are allowed."),
+        ));
+    };
+    if positive && n <= 0 {
+        return Err(invalid_prop(
+            section,
+            name,
+            format!("The value [{value}] is not valid. Only positive integer values are allowed."),
+        ));
+    }
+    if !positive && n < 0 {
+        return Err(invalid_prop(
+            section,
+            name,
+            format!(
+                "The value [{value}] is not valid. Only integer values greater than or equal to 0 are allowed."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_duration_seconds(raw: &str) -> Result<f64, String> {
+    if let Ok(secs) = raw.parse::<i64>() {
+        return Ok(secs as f64);
+    }
+    let upper = raw.to_ascii_uppercase();
+    let (sign, mut s) = if let Some(rest) = upper.strip_prefix('-') {
+        (-1.0f64, rest)
+    } else if let Some(rest) = upper.strip_prefix('+') {
+        (1.0f64, rest)
+    } else {
+        (1.0f64, upper.as_str())
+    };
+    let mut t_separator = false;
+    let mut t_implied = false;
+    if let Some(rest) = s.strip_prefix('P') {
+        s = rest;
+    } else {
+        t_implied = true;
+    }
+    if s.is_empty() {
+        return Err(format!("Invalid duration syntax [{raw}]."));
+    }
+    let mut total = 0.0f64;
+    let mut amount = String::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_digit() {
+            amount.push(c);
+            i += 1;
+        } else if c == '.' || c == ',' {
+            amount.push('.');
+            i += 1;
+        } else if c == 'T' {
+            if t_separator {
+                return Err("A duration may contain at most one 'T' separator.".into());
+            }
+            t_separator = true;
+            t_implied = true;
+            i += 1;
+        } else if amount.is_empty() {
+            return Err(format!(
+                "Duration unit '{}' must be preceded by a number.",
+                &raw[i.min(raw.len())..]
+            ));
+        } else {
+            let number: f64 = amount
+                .parse()
+                .map_err(|_| format!("Invalid duration number [{amount}]."))?;
+            amount.clear();
+            let val = sign * number;
+            if matches!(c, 'M' | 'U' | 'N') && i + 2 == bytes.len() && bytes[i + 1] == b'S' {
+                let div = match c {
+                    'M' => 1_000.0,
+                    'U' => 1_000_000.0,
+                    _ => 1_000_000_000.0,
+                };
+                total += val / div;
+                break;
+            }
+            match c {
+                'Y' => total += val * 365.0 * 86400.0,
+                'W' => total += val * 7.0 * 86400.0,
+                'D' => total += val * 86400.0,
+                'M' if !t_implied => {
+                    t_implied = true;
+                    total += val * 30.0 * 86400.0;
+                }
+                'H' => {
+                    t_implied = true;
+                    total += val * 3600.0;
+                }
+                'M' => {
+                    t_implied = true;
+                    total += val * 60.0;
+                }
+                'S' => {
+                    t_implied = true;
+                    total += val;
+                }
+                _ => return Err(format!("Unknown character '{c}' in duration.")),
+            }
+            i += 1;
+        }
+    }
+    if !amount.is_empty() && upper.trim_start_matches(['+', '-']) != "P0" {
+        return Err("Duration must end with time part character.".into());
+    }
+    Ok(total)
+}
+
+fn validate_build_timeout(section: &str, name: &str, value: &str) -> Result<(), ConfigError> {
+    let secs = parse_duration_seconds(value).map_err(|e| invalid_prop(section, name, e))?;
+    if secs <= 0.0 {
+        return Err(invalid_prop(
+            section,
+            name,
+            "Timeout must be a positive time duration.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_human_readable_bytes(
+    section: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), ConfigError> {
+    let split = value
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(value.len());
+    if split == 0 {
+        return Err(invalid_prop(
+            section,
+            name,
+            format!(
+                "[{value}] must the form INTEGER[UNIT][B] where units may be one of [kB,kiB,MB,MiB,GB,GiB,TB,TiB,PB,PiB]."
+            ),
+        ));
+    }
+    let suffix = &value[split..];
+    if suffix.is_empty() {
+        return Ok(());
+    }
+    if !suffix
+        .bytes()
+        .all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'/'))
+    {
+        return Err(invalid_prop(
+            section,
+            name,
+            format!(
+                "[{value}] must the form INTEGER[UNIT][B] where units may be one of [kB,kiB,MB,MiB,GB,GiB,TB,TiB,PB,PiB]."
+            ),
+        ));
+    }
+    let prefix = suffix.strip_suffix(['B', 'b']).unwrap_or(suffix);
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let mut chars = prefix.chars();
+    let first = chars.next().unwrap().to_ascii_uppercase();
+    let mut unit = String::with_capacity(2);
+    unit.push(if first == 'K' { 'k' } else { first });
+    let rest: String = chars.collect();
+    let tail = if let Some(after_i) = rest.strip_prefix(['i', 'I']) {
+        unit.push('i');
+        after_i
+    } else {
+        rest.as_str()
+    };
+    if !tail.is_empty() {
+        return Err(invalid_prop(
+            section,
+            name,
+            format!("Invalid type [{tail}] in [{suffix}], expected [B] or nothing."),
+        ));
+    }
+    if !matches!(
+        unit.as_str(),
+        "k" | "M" | "G" | "T" | "P" | "ki" | "Mi" | "Gi" | "Ti" | "Pi"
+    ) {
+        return Err(invalid_prop(
+            section,
+            name,
+            format!(
+                "Invalid suffix [{unit}] in [{suffix}], expected one of [k,ki,M,Mi,G,Gi,T,Ti,P,Pi]."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_existing_absolute_filepath(
+    section: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), ConfigError> {
+    let path = Path::new(value);
+    if !path.is_file() {
+        return Err(invalid_prop(
+            section,
+            name,
+            "The provided path must exist.".into(),
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(invalid_prop(
+            section,
+            name,
+            "The provided path must be absolute.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_user_agent_header(section: &str, name: &str, value: &str) -> Result<(), ConfigError> {
+    if value.trim().is_empty() {
+        return Err(invalid_prop(
+            section,
+            name,
+            "Value cannot be empty or whitespace only.".into(),
+        ));
+    }
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(invalid_prop(
+            section,
+            name,
+            "Value cannot contain newline or control characters.".into(),
+        ));
+    }
+    if !value.is_ascii() {
+        return Err(invalid_prop(
+            section,
+            name,
+            "Value must contain only ASCII characters.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_property_value(
     section: &str,
     property: &str,
@@ -850,22 +1385,160 @@ pub(crate) fn validate_property_value(
 ) -> Result<PropertySpec, ConfigError> {
     let spec = find_property(section, property)?;
     if value.contains(['\r', '\n', '\0']) {
-        return Err(ConfigError::InvalidValue(format!(
-            "The property [{}/{}] value cannot contain newline or NUL characters.",
-            spec.section, spec.name
-        )));
+        return Err(invalid_prop(
+            spec.section,
+            spec.name,
+            "Value cannot contain newline or NUL characters.".into(),
+        ));
     }
     if spec.is_bool {
-        let lower = value.to_ascii_lowercase();
-        if !matches!(
-            lower.as_str(),
-            "true" | "1" | "on" | "yes" | "y" | "false" | "0" | "off" | "no" | "n"
-        ) {
-            return Err(ConfigError::InvalidValue(format!(
-                "The property [{}/{}] must be a boolean value: [{value}].",
-                spec.section, spec.name
-            )));
+        validate_boolean(spec.section, spec.name, value)?;
+        return Ok(spec);
+    }
+    match (spec.section, spec.name) {
+        ("core", "project") => validate_project(value)?,
+        ("api_endpoint_overrides", "storage_grpc") => {
+            validate_storage_grpc_endpoint(spec.section, spec.name, value)?
         }
+        ("api_endpoint_overrides", _) => {
+            validate_endpoint_override(spec.section, spec.name, value)?
+        }
+        ("access_context_manager", "policy") => validate_digits_only(
+            spec.section,
+            spec.name,
+            value,
+            "The access_context_manager.policy property must be set to the policy number, not a string.",
+        )?,
+        ("access_context_manager", "organization") => validate_digits_only(
+            spec.section,
+            spec.name,
+            value,
+            "The access_context_manager.organization property must be set to the organization ID number, not a string.",
+        )?,
+        ("core", "max_log_days") | ("grpc", "http2_lookahead_bytes") => {
+            validate_integer(spec.section, spec.name, value, false)?
+        }
+        ("grpc", "max_metadata_size") | ("storage", "task_graph_debugging_snapshot_duration") => {
+            validate_integer(spec.section, spec.name, value, true)?
+        }
+        ("app", "cloud_build_timeout")
+        | ("builds", "timeout")
+        | ("container", "build_timeout") => validate_build_timeout(spec.section, spec.name, value)?,
+        (
+            "storage",
+            "copy_chunk_size"
+            | "download_chunk_size"
+            | "upload_chunk_size"
+            | "multipart_chunksize"
+            | "multipart_threshold"
+            | "resumable_threshold"
+            | "sliced_object_download_component_size"
+            | "sliced_object_download_threshold"
+            | "parallel_composite_upload_component_size"
+            | "parallel_composite_upload_threshold"
+            | "bidi_streaming_flush_size",
+        ) => validate_human_readable_bytes(spec.section, spec.name, value)?,
+        ("context_aware", "auto_discovery_file_path" | "certificate_config_file_path")
+        | ("core", "custom_ca_certs_file") => {
+            validate_existing_absolute_filepath(spec.section, spec.name, value)?
+        }
+        ("metrics", "environment" | "request_attribution") => {
+            validate_user_agent_header(spec.section, spec.name, value)?
+        }
+        // All 20 SDK 594.0.1 `choices=` properties.
+        ("core", "assert") => validate_choice(spec.section, spec.name, value, &["readonly"])?,
+        ("core", "command_impl") => {
+            validate_choice(spec.section, spec.name, value, &["declarative", "python"])?
+        }
+        ("core", "resource_completion_style") => {
+            validate_choice(spec.section, spec.name, value, &["flags", "gri"])?
+        }
+        ("core", "interactive_ux_style") => {
+            validate_choice(spec.section, spec.name, value, &["NORMAL", "OFF", "TESTING"])?
+        }
+        ("core", "color_theme") => {
+            validate_choice(spec.section, spec.name, value, &["off", "normal", "testing"])?
+        }
+        ("core", "format" | "default_format") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &[
+                "config",
+                "default",
+                "disable",
+                "flattened",
+                "json",
+                "list",
+                "none",
+                "object",
+                "text",
+            ],
+        )?,
+        ("core", "show_structured_logs") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["always", "log", "terminal", "never"],
+        )?,
+        ("core", "console_log_format") => {
+            validate_choice(spec.section, spec.name, value, &["standard", "detailed"])?
+        }
+        ("declarative", "client_type") => {
+            validate_choice(spec.section, spec.name, value, &["dcl", "kcc"])?
+        }
+        ("declarative", "format") => {
+            validate_choice(spec.section, spec.name, value, &["krm", "terraform"])?
+        }
+        ("metastore", "tier") => {
+            validate_choice(spec.section, spec.name, value, &["developer", "enterprise"])?
+        }
+        ("proxy", "type") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["http", "http_no_tunnel", "socks4", "socks5"],
+        )?,
+        ("regional", "endpoint_mode") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["global", "regional", "regional-preferred"],
+        )?,
+        ("regional", "endpoint_compatibility") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["supported", "required", "not-supported"],
+        )?,
+        ("run", "platform") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["gke", "managed", "kubernetes"],
+        )?,
+        ("secrets", "replication-policy") => {
+            validate_choice(spec.section, spec.name, value, &["automatic", "user-managed"])?
+        }
+        ("storage", "check_hashes") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["if_fast_else_fail", "if_fast_else_skip", "always", "never"],
+        )?,
+        ("storage", "multiprocessing_default_method") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["fork", "spawn", "forkserver"],
+        )?,
+        ("storage", "preferred_api") => validate_choice(
+            spec.section,
+            spec.name,
+            value,
+            &["json", "grpc_with_json_fallback"],
+        )?,
+        _ => {}
     }
     Ok(spec)
 }
@@ -1181,6 +1854,9 @@ pub(crate) fn set_property(
         return Err(ConfigError::InvalidValue(format!(
             "The property [{sec}/{prop}] value cannot contain newline or NUL characters."
         )));
+    }
+    if find_property(&sec, &prop).is_ok() {
+        validate_property_value(&sec, &prop, value)?;
     }
     let lock = ConfigLock::acquire(config_dir)?;
     let target_name = effective_active_name(config_dir, configuration, configuration.is_none())?;

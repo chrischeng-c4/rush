@@ -152,7 +152,10 @@ fn config_set_unset_get_list_without_original_gcloud() {
     let (rc, out, err) = h.run("gcloud config set core/disable_prompts notabool");
     assert_eq!(rc, 1, "out={out} err={err}");
     assert!(out.is_empty());
-    assert!(err.contains("boolean"), "err={err}");
+    assert!(
+        err.contains("Possible values:") && err.contains("bool.html"),
+        "err={err}"
+    );
 
     // Percent sign escaping for Python ConfigParser compatibility, round-tripped cleanly.
     let (rc, _, err) = h.run("gcloud config set proxy/password 'p%w'");
