@@ -1,6 +1,6 @@
 # 022c gcloud 擴充
 
-[022 總表](022-google-cli.md) · P0 · 依賴 022b
+[022 總表](022-google-cli.md) · P0 · 依賴 022b · 完整原生支援見 [040](040-gcloud-native.md)
 
 ## 範圍與設計
 
