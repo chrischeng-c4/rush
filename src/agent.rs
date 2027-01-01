@@ -1512,18 +1512,57 @@ fn known_grep_function(text: &str, home: &str) -> Option<([String; 2], &'static 
     Some(([programs.next()?, programs.next()?], ver))
 }
 
-/// Check a snapshot file's `function grep` hash against `KNOWN_GREP_VERSIONS`.
-pub(crate) fn grep_hash_check(snapshot: &str) -> Option<(u64, bool)> {
+/// Fallback hash for diagnostics (`rush agent status` and `--agent-grep-hash`) when a
+/// snapshot contains `function grep { ... }` that fails strict verification.
+/// Never consulted for runtime routing and never treated as a known version.
+fn grep_diagnostic_hash(body: &[&str], home: &str) -> u64 {
+    let home_norm = home
+        .rfind('/')
+        .filter(|i| *i > 0 && *i + 1 < home.len())
+        .map(|cut| (&home[..cut], format!("{}/", &home[cut..])));
+    // Domain-separated FNV-1a seed so unverified diagnostic hashes stay distinct
+    // from strict verified hashes.
+    let mut h: u64 = 0xaf63_dc4c_8601_ec8c;
+    for line in body {
+        let norm = match &home_norm {
+            Some((parent, base)) => line
+                .replace(home, "~")
+                .replace(base.as_str(), "&/")
+                .replace(parent, "^"),
+            None => (*line).to_string(),
+        };
+        for b in norm.bytes().chain(std::iter::once(b'\n')) {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn grep_hash_status(snapshot: &str) -> Option<(u64, Option<&'static KnownGrepVersion>)> {
     let (data, _) = read_file(snapshot, false)?;
     let text = String::from_utf8_lossy(&data).into_owned();
     let home = std::env::var("HOME").unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines.iter().position(|l| *l == "function grep {")?;
-    let hash = lines[start..]
+    let mut starts = lines
         .iter()
-        .position(|l| *l == "}")
-        .and_then(|len| grep_function_hash(&lines[start..=start + len], &home))?;
-    Some((hash, lookup_grep_version(hash).is_some()))
+        .enumerate()
+        .filter(|(_, l)| **l == "function grep {")
+        .map(|(i, _)| i);
+    let start = starts.next()?;
+    let unique = starts.next().is_none();
+    let len = lines[start..].iter().position(|l| *l == "}")?;
+    let body = &lines[start..=start + len];
+    if unique {
+        if let Some(h) = grep_function_hash(body, &home) {
+            return Some((h, lookup_grep_version(h)));
+        }
+    }
+    Some((grep_diagnostic_hash(body, &home), None))
+}
+
+/// Check a snapshot file's `function grep` hash against `KNOWN_GREP_VERSIONS`.
+pub(crate) fn grep_hash_check(snapshot: &str) -> Option<(u64, bool)> {
+    grep_hash_status(snapshot).map(|(h, ver)| (h, ver.is_some()))
 }
 
 /// Locate the most recently modified `~/.claude/shell-snapshots/snapshot-zsh-*.sh`.
@@ -1553,9 +1592,9 @@ pub(crate) fn latest_claude_snapshot() -> Option<std::path::PathBuf> {
 /// Prints the hash of the `function grep` of a snapshot: `rush --agent-grep-hash <snapshot>`.
 /// Add verified hashes and their versioned fixtures to `KNOWN_GREP_VERSIONS`.
 pub fn print_grep_hash(snapshot: &str) -> i32 {
-    match grep_hash_check(snapshot) {
-        Some((h, _)) => {
-            let status = match lookup_grep_version(h) {
+    match grep_hash_status(snapshot) {
+        Some((h, ver)) => {
+            let status = match ver {
                 Some(v) => format!("known ({}, {})", v.version, v.fixture),
                 None => "function not known".to_string(),
             };
