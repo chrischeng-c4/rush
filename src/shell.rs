@@ -1,5 +1,6 @@
 //! Shell state and command execution.
 
+mod agy_shell;
 mod fusion;
 mod hangar;
 
@@ -3268,6 +3269,16 @@ impl Shell {
         if self.interactive {
             hangar::append_context(self, argv, temp, &mut cargs);
         }
+        let agy_temp = agy_shell::env_overrides(self, argv, &cargs, temp);
+        let agy_eff_temp: Vec<(String, String)>;
+        let eff_temp: &[(String, String)] = if agy_temp.is_empty() {
+            eff_temp
+        } else {
+            let mut merged = eff_temp.to_vec();
+            merged.extend(agy_temp);
+            agy_eff_temp = merged;
+            &agy_eff_temp
+        };
         let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         let reset_sigs = self.reset_sigs;
