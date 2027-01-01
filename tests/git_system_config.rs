@@ -1883,6 +1883,9 @@ fn apple_developer_dir_raw_spelling_and_normal_paths() {
     ];
     if Path::new("/library/developer/commandlinetools").is_dir() {
         bad_dirs.push(("/library/developer/commandlinetools".to_string(), true));
+        // Only the last component differs, so the path still starts with an approved root.
+        bad_dirs.push(("/Library/Developer/commandlinetools".to_string(), true));
+        bad_dirs.push(("/Library/Developer/commandlinetools/".to_string(), true));
     }
     if xcode_dev.is_dir() {
         bad_dirs.push((format!("{}/.", xcode_app.display()), false));
