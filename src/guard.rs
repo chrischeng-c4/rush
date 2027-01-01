@@ -2997,10 +2997,18 @@ impl<'a> Guard<'a> {
                     return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
                 }
             };
-            let set = protected.get_or_insert_with(|| {
-                let root_refs: Vec<&Path> = git_roots.iter().map(PathBuf::as_path).collect();
-                ProtectedSet::new(&root_refs, home, rules)
-            });
+            let set = match protected {
+                Some(ref s) => s,
+                None => {
+                    let root_refs: Vec<&Path> = git_roots.iter().map(PathBuf::as_path).collect();
+                    match ProtectedSet::new(&root_refs, home, rules) {
+                        Ok(s) => protected.insert(s),
+                        Err(reason) => {
+                            return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
+                        }
+                    }
+                }
+            };
             if let Some(reason) = set.check(program, op, &target) {
                 return Verdict::Deny(reason);
             }
@@ -4653,7 +4661,11 @@ struct ProtectedSet<'a> {
 }
 
 impl<'a> ProtectedSet<'a> {
-    fn new(git_roots: &[&Path], home: Option<&Path>, rules: ProtectedRules<'a>) -> Self {
+    fn new(
+        git_roots: &[&Path],
+        home: Option<&Path>,
+        rules: ProtectedRules<'a>,
+    ) -> Result<Self, String> {
         let mut root_ids = Vec::new();
         collect_path_ids(&mut root_ids, Path::new("/"));
 
@@ -4666,6 +4678,9 @@ impl<'a> ProtectedSet<'a> {
             if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
                 let home_entry = match resolve_path(home_p, true) {
                     Ok(h) => Some((h.path, h.target_id)),
+                    Err(e) if e.contains("too many levels of symbolic links") => {
+                        return Err(format!("cannot verify home directory ({e})"));
+                    }
                     Err(_) if home_p.is_absolute() => Some((lexical_normalize(home_p), None)),
                     Err(_) => None,
                 };
@@ -4719,7 +4734,7 @@ impl<'a> ProtectedSet<'a> {
             collect_path_ids(&mut exact_ids, Path::new(exact));
         }
 
-        Self {
+        Ok(Self {
             rules,
             root_ids,
             git_roots,
@@ -4727,7 +4742,7 @@ impl<'a> ProtectedSet<'a> {
             trash: trash_entry,
             prefix_ids,
             exact_ids,
-        }
+        })
     }
 
     fn check(&self, program: &str, raw_op: &str, resolved: &ResolvedPath) -> Option<String> {
