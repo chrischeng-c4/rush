@@ -2072,16 +2072,13 @@ fn snapshot_pattern_braces_mid_drift_and_scan_failure_preserve_definitions() {
 
     for (label, before, after) in recognized_cases {
         // 1a. Verified 2.1.358 grep collision (`./-n`), find rejection, and `alias -- cat='wc -l'`.
-        env.write_snap(&format!("{before}\n{find_ok}\n{grep_ok}\n{cat_alias}\n{after}\n"));
+        env.write_snap(&format!(
+            "{before}\n{find_ok}\n{grep_ok}\n{cat_alias}\n{after}\n"
+        ));
         for _pass in 0..2 {
             env.compare(&work, "grep -n hello f", "rush", "C");
             env.compare(&work, "cat f", "zsh", "C");
-            env.compare(
-                &work,
-                "find . -name 'a -prune b -delete c'",
-                "rush",
-                "C",
-            );
+            env.compare(&work, "find . -name 'a -prune b -delete c'", "rush", "C");
         }
 
         // 1b. Mutated unknown grep (`-i -G`): must fall back to zsh with `function not known`
@@ -2106,14 +2103,19 @@ fn snapshot_pattern_braces_mid_drift_and_scan_failure_preserve_definitions() {
             "",
         ),
         (
-            "subshell-body-func",
-            "f ()\n(\n\techo hi\n)",
-            "",
-        ),
-        (
             "ambiguous-standalone-open-brace-arg",
             "f1 () {\n\techo {\n}",
             "f2 () {\n\ta=}\n}",
+        ),
+        (
+            "ambiguous-repeat-short-brace",
+            "f1 () {\n\trepeat 2 { echo hi; }\n}",
+            "",
+        ),
+        (
+            "ambiguous-case-short-brace",
+            "f1 () {\n\tcase $1 { (a) echo hi ;; }\n}",
+            "",
         ),
     ];
 
@@ -2134,5 +2136,27 @@ fn snapshot_pattern_braces_mid_drift_and_scan_failure_preserve_definitions() {
         ));
         env.compare(&work, "grep -c hello mixed", "zsh", "C");
         env.compare(&work, "cat f", "zsh", "C");
+    }
+
+    // Subshell-body function (`f ()\n(...)`) has no `{ ... }` so both our scanner and
+    // `guard::defined` treat its boundary conservatively: `alias -- cat='wc -l'` and `echo ok`
+    // fall back to zsh matching zsh, while `grep` is preserved in `idx.names` and blocked by
+    // `guard::defined` (`Definition::Unknown`) rather than bypassing the snapshot in rush.
+    env.write_snap(&format!("f ()\n(\n\techo hi\n)\n{grep_ok}\n{cat_alias}\n"));
+    env.compare(&work, "cat f", "zsh", "C");
+    env.compare(&work, "echo ok", "zsh", "C");
+    for (bin, flag) in [
+        (Path::new(RUSH), "--agent-prefix"),
+        (env.zsh_shim.as_path(), "-c"),
+    ] {
+        let got = env.run_one(bin, flag, &work, "grep -n hello f", "C", &env.daemon);
+        assert_eq!(
+            route_of(&got.trace),
+            "blocked",
+            "subshell-body-func: expected conservative guard block on {}, trace={:?}",
+            bin.display(),
+            got.trace
+        );
+        assert_eq!(got.res.code, Some(126));
     }
 }
