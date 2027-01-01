@@ -3,12 +3,15 @@
 
 mod common;
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1383,4 +1386,552 @@ fn single_heavy_cmd_bg_child_and_live_nested_behavior() {
         );
         daemon.wait_gate_idle(Duration::from_secs(3));
     }
+}
+
+/// Minimal in-process mock of the pre-group (6ccdee5) protocol-2 daemon with
+/// `gate_limit = 1`. Ignores `group`, `join`, and `lease` fields and replies
+/// `{"ok":true,"wait_us":0}\n` (omitting `"group":true`) on both UDS and FIFO.
+struct LegacyDaemonGuard {
+    dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
+    queued: Arc<AtomicUsize>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+fn extract_json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":\"");
+    let rest = json.split_once(&needle)?.1;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn write_fifo_reply_raw(dir: &Path, reply_name: &str, data: &[u8]) -> bool {
+    let p = dir.join(reply_name);
+    let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+    unsafe { libc::close(fd) };
+    n as usize == data.len()
+}
+
+impl LegacyDaemonGuard {
+    fn start(dir: &Path, use_fifo: bool) -> Self {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::new(AtomicUsize::new(0));
+
+        let stop_bg = Arc::clone(&stop);
+        let active_bg = Arc::clone(&active);
+        let queued_bg = Arc::clone(&queued);
+        let dir_bg = dir.to_path_buf();
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_bg = Arc::clone(&ready);
+
+        let handle = thread::spawn(move || {
+            let listener = if !use_fifo {
+                let l = UnixListener::bind(dir_bg.join("rpc.sock")).expect("bind legacy rpc.sock");
+                l.set_nonblocking(true).unwrap();
+                Some(l)
+            } else {
+                None
+            };
+            let fifo_fd = if use_fifo {
+                let p = dir_bg.join("rpc.fifo");
+                let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                let fd = unsafe {
+                    libc::open(
+                        c.as_ptr(),
+                        libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                assert!(fd >= 0);
+                fd
+            } else {
+                -1
+            };
+            ready_bg.store(true, Ordering::Release);
+
+            struct Client {
+                stream: UnixStream,
+                buf: Vec<u8>,
+                holding: bool,
+                queued: bool,
+            }
+
+            let mut clients: Vec<Option<Client>> = Vec::new();
+            let mut uds_queue: VecDeque<usize> = VecDeque::new();
+            let mut fifo_holders: HashSet<u32> = HashSet::new();
+            let mut fifo_queue: VecDeque<(u32, String)> = VecDeque::new();
+            let mut fifo_buf: Vec<u8> = Vec::new();
+            let mut gate_active: usize = 0;
+
+            let drain = |gate_active: &mut usize,
+                         clients: &mut [Option<Client>],
+                         uds_queue: &mut VecDeque<usize>,
+                         fifo_holders: &mut HashSet<u32>,
+                         fifo_queue: &mut VecDeque<(u32, String)>| {
+                while *gate_active < 1 {
+                    if let Some(idx) = uds_queue.pop_front() {
+                        if let Some(c) = clients.get_mut(idx).and_then(|slot| slot.as_mut()) {
+                            if !c.queued {
+                                continue;
+                            }
+                            c.queued = false;
+                            if c.stream.write_all(b"{\"ok\":true,\"wait_us\":0}\n").is_ok() {
+                                c.holding = true;
+                                *gate_active += 1;
+                                continue;
+                            }
+                        }
+                        if let Some(slot) = clients.get_mut(idx) {
+                            *slot = None;
+                        }
+                        continue;
+                    }
+                    if let Some((pid, reply)) = fifo_queue.pop_front() {
+                        if write_fifo_reply_raw(&dir_bg, &reply, b"{\"ok\":true,\"wait_us\":0}\n") {
+                            if fifo_holders.insert(pid) {
+                                *gate_active += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let mut tmp_buf = [0u8; 4096];
+            while !stop_bg.load(Ordering::Relaxed) {
+                let mut progressed = false;
+
+                if let Some(ref l) = listener {
+                    loop {
+                        match l.accept() {
+                            Ok((s, _)) => {
+                                let _ = s.set_nonblocking(true);
+                                clients.push(Some(Client {
+                                    stream: s,
+                                    buf: Vec::new(),
+                                    holding: false,
+                                    queued: false,
+                                }));
+                                progressed = true;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                }
+
+                for idx in 0..clients.len() {
+                    let mut closed = false;
+                    let mut lines = Vec::new();
+                    if let Some(c) = clients[idx].as_mut() {
+                        loop {
+                            match c.stream.read(&mut tmp_buf) {
+                                Ok(0) => {
+                                    closed = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    c.buf.extend_from_slice(&tmp_buf[..n]);
+                                    progressed = true;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        while let Some(pos) = c.buf.iter().position(|&b| b == b'\n') {
+                            let raw: Vec<u8> = c.buf.drain(..=pos).collect();
+                            lines.push(String::from_utf8_lossy(&raw).trim().to_string());
+                        }
+                    }
+                    for line in lines {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let op = extract_json_str(&line, "op").unwrap_or("");
+                        match op {
+                            "gate_acquire" => {
+                                if let Some(c) = clients[idx].as_mut() {
+                                    if c.holding || c.queued {
+                                        let _ =
+                                            c.stream.write_all(b"{\"ok\":true,\"wait_us\":0}\n");
+                                    } else if gate_active < 1 {
+                                        c.holding = true;
+                                        gate_active += 1;
+                                        let _ =
+                                            c.stream.write_all(b"{\"ok\":true,\"wait_us\":0}\n");
+                                    } else {
+                                        c.queued = true;
+                                        uds_queue.push_back(idx);
+                                    }
+                                }
+                            }
+                            "status" => {
+                                if let Some(c) = clients[idx].as_mut() {
+                                    let q = uds_queue.len() + fifo_queue.len();
+                                    let resp = format!(
+                                        "{{\"ok\":true,\"gate_limit\":1,\"gate_active\":{gate_active},\"gate_queued\":{q}}}\n"
+                                    );
+                                    let _ = c.stream.write_all(resp.as_bytes());
+                                }
+                            }
+                            _ => {
+                                if let Some(c) = clients[idx].as_mut() {
+                                    let _ = c.stream.write_all(b"{\"ok\":true}\n");
+                                }
+                            }
+                        }
+                    }
+                    if closed {
+                        if let Some(c) = clients[idx].take() {
+                            if c.holding {
+                                gate_active = gate_active.saturating_sub(1);
+                            }
+                            if c.queued {
+                                uds_queue.retain(|&x| x != idx);
+                            }
+                            drain(
+                                &mut gate_active,
+                                &mut clients,
+                                &mut uds_queue,
+                                &mut fifo_holders,
+                                &mut fifo_queue,
+                            );
+                        }
+                        progressed = true;
+                    }
+                }
+
+                if fifo_fd >= 0 {
+                    loop {
+                        let n = unsafe {
+                            libc::read(
+                                fifo_fd,
+                                tmp_buf.as_mut_ptr() as *mut libc::c_void,
+                                tmp_buf.len(),
+                            )
+                        };
+                        if n > 0 {
+                            fifo_buf.extend_from_slice(&tmp_buf[..n as usize]);
+                            progressed = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    while let Some(pos) = fifo_buf.iter().position(|&b| b == b'\n') {
+                        let raw: Vec<u8> = fifo_buf.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&raw).trim().to_string();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let op = extract_json_str(&line, "op").unwrap_or("");
+                        match op {
+                            "gate_release" => {
+                                if let Some(pid) = extract_u64(&line, "\"pid\":") {
+                                    let pid = pid as u32;
+                                    if fifo_holders.remove(&pid) {
+                                        gate_active = gate_active.saturating_sub(1);
+                                    }
+                                    fifo_queue.retain(|(p, _)| *p != pid);
+                                    drain(
+                                        &mut gate_active,
+                                        &mut clients,
+                                        &mut uds_queue,
+                                        &mut fifo_holders,
+                                        &mut fifo_queue,
+                                    );
+                                }
+                            }
+                            "gate_acquire" => {
+                                let pid = extract_u64(&line, "\"pid\":").unwrap_or(0) as u32;
+                                let Some(reply) = extract_json_str(&line, "reply") else {
+                                    continue;
+                                };
+                                if fifo_holders.contains(&pid) {
+                                    let _ = write_fifo_reply_raw(
+                                        &dir_bg,
+                                        reply,
+                                        b"{\"ok\":true,\"wait_us\":0}\n",
+                                    );
+                                } else if gate_active < 1 {
+                                    fifo_holders.insert(pid);
+                                    gate_active += 1;
+                                    let _ = write_fifo_reply_raw(
+                                        &dir_bg,
+                                        reply,
+                                        b"{\"ok\":true,\"wait_us\":0}\n",
+                                    );
+                                } else {
+                                    fifo_queue.push_back((pid, reply.to_string()));
+                                }
+                            }
+                            "status" => {
+                                if let Some(reply) = extract_json_str(&line, "reply") {
+                                    let q = uds_queue.len() + fifo_queue.len();
+                                    let resp = format!(
+                                        "{{\"ok\":true,\"gate_limit\":1,\"gate_active\":{gate_active},\"gate_queued\":{q}}}\n"
+                                    );
+                                    let _ = write_fifo_reply_raw(&dir_bg, reply, resp.as_bytes());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                active_bg.store(gate_active, Ordering::Relaxed);
+                queued_bg.store(uds_queue.len() + fifo_queue.len(), Ordering::Relaxed);
+                if !progressed {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if fifo_fd >= 0 {
+                unsafe { libc::close(fifo_fd) };
+            }
+        });
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !ready.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < dl,
+                "legacy mock daemon did not become ready"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        Self {
+            dir: dir.to_path_buf(),
+            stop,
+            active,
+            queued,
+            handle: Some(handle),
+        }
+    }
+
+    fn gate_counts(&self) -> (usize, usize) {
+        (
+            self.active.load(Ordering::Relaxed),
+            self.queued.load(Ordering::Relaxed),
+        )
+    }
+
+    fn wait_gate_idle(&self, timeout: Duration) {
+        let dl = Instant::now() + timeout;
+        while Instant::now() < dl {
+            if self.gate_counts() == (0, 0) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (a, q) = self.gate_counts();
+        panic!("legacy daemon gate not idle within {timeout:?}: active={a} queued={q}");
+    }
+}
+
+impl Drop for LegacyDaemonGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn new_client_against_legacy_daemon_uds_and_fifo() {
+    for use_fifo in [false, true] {
+        let tag = if use_fifo {
+            "legacy-d-fifo"
+        } else {
+            "legacy-d-uds"
+        };
+        let tmp = TempDir::new(tag);
+        let bin_dir = tmp.path().join("bin");
+        let _ = write_fake_cargo(&bin_dir);
+        let path_env = rush_in_path(&bin_dir);
+        let legacy = LegacyDaemonGuard::start(tmp.path(), use_fifo);
+
+        for (label, script, expected) in [
+            ("rush emit | wc", "rush -c 'cargo emit' | wc -c", "270336"),
+            (
+                "echo | rush consume",
+                "echo hello | rush -c 'cargo consume'",
+                "BYTES=6",
+            ),
+            ("echo | cargo consume", "echo hello | cargo consume", "BYTES=6"),
+            (
+                "dynamic outer + nested heavy",
+                "s='cargo nested'; echo hello | rush -c \"$s\"",
+                "fake-cargo 1.0 HELD=1",
+            ),
+            (
+                "single nested heavy",
+                "cargo nested",
+                "fake-cargo 1.0 HELD=1",
+            ),
+            (
+                "non-heavy stage no HELD",
+                "cargo emit | /bin/sh -c 'cat >/dev/null; printf \"STAGE_HELD=%s\\n\" \"${RUSH_GATE_HELD:-0}\"'",
+                "STAGE_HELD=0",
+            ),
+        ] {
+            let out = run_rush_timeout(
+                &legacy.dir,
+                &path_env,
+                &["-c", script],
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| {
+                let (a, q) = legacy.gate_counts();
+                panic!("[{tag} {label}] {e} (active={a}, queued={q})")
+            });
+            assert!(
+                out.status.success(),
+                "[{tag} {label}] failed: {:?}\nstdout={}\nstderr={}",
+                out.status,
+                out.stdout,
+                out.stderr
+            );
+            assert!(
+                out.stdout.contains(expected),
+                "[{tag} {label}] expected {expected:?}, got:\n{}",
+                out.stdout
+            );
+            legacy.wait_gate_idle(Duration::from_secs(2));
+        }
+    }
+}
+
+#[test]
+fn legacy_client_against_new_daemon_uds_and_fifo() {
+    // 1. UDS: raw pre-group client (no group/join/lease fields) + interop with new pipeline
+    let tmp_u = TempDir::new("legacy-c-uds");
+    let path_u = write_fake_cargo(&tmp_u.path().join("bin"));
+    let daemon_u = DaemonGuard::start(tmp_u.path(), 1);
+
+    let mut c1 = UnixStream::connect(tmp_u.path().join("rpc.sock")).unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    c1.write_all(b"{\"op\":\"gate_acquire\",\"pid\":1001,\"session_id\":\"old\",\"tool\":\"cargo\",\"weight\":1}\n")
+        .unwrap();
+    let mut r1 = BufReader::new(c1.try_clone().unwrap());
+    let mut l1 = String::new();
+    r1.read_line(&mut l1).unwrap();
+    assert!(l1.contains("\"ok\":true"), "legacy UDS c1: {l1}");
+    assert_eq!(daemon_u.gate_counts(), (1, 0));
+
+    // Second legacy client queues behind c1
+    let mut c2 = UnixStream::connect(tmp_u.path().join("rpc.sock")).unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    c2.write_all(b"{\"op\":\"gate_acquire\",\"pid\":1002,\"session_id\":\"old\",\"tool\":\"cargo\",\"weight\":1}\n")
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl && daemon_u.gate_counts() != (1, 1) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon_u.gate_counts(), (1, 1));
+
+    // Drop c1 -> c2 wakes and gets slot
+    drop(r1);
+    drop(c1);
+    let mut r2 = BufReader::new(c2.try_clone().unwrap());
+    let mut l2 = String::new();
+    r2.read_line(&mut l2).unwrap();
+    assert!(l2.contains("\"ok\":true"), "legacy UDS c2: {l2}");
+    assert_eq!(daemon_u.gate_counts(), (1, 0));
+
+    // New rush pipeline queues behind legacy client c2, then completes once c2 releases
+    let d_u = tmp_u.path().to_path_buf();
+    let p_u = path_u.clone();
+    let pipe_h = thread::spawn(move || {
+        run_rush_timeout(
+            &d_u,
+            &p_u,
+            &["-c", "cargo emit | cargo consume"],
+            Duration::from_secs(5),
+        )
+    });
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl2 && daemon_u.gate_counts().1 == 0 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(daemon_u.gate_counts(), (1, 1));
+    drop(r2);
+    drop(c2);
+    let pipe_out = pipe_h
+        .join()
+        .unwrap()
+        .expect("new pipeline hung after legacy UDS release");
+    assert!(pipe_out.status.success(), "{}", pipe_out.stderr);
+    assert!(pipe_out.stdout.contains(expected_emit_bytes()));
+    daemon_u.wait_gate_idle(Duration::from_secs(2));
+
+    // 2. FIFO: raw pre-group client (no lease/group fields) + interop with new rush
+    let tmp_f = TempDir::new("legacy-c-fifo");
+    let path_f = write_fake_cargo(&tmp_f.path().join("bin"));
+    let daemon_f = DaemonGuard::start(tmp_f.path(), 1);
+    std::fs::remove_file(tmp_f.path().join("rpc.sock")).unwrap();
+
+    let my_pid = std::process::id();
+    let g1 = daemon_f.rpc_fifo(&format!(
+        "{{\"op\":\"gate_acquire\",\"pid\":{my_pid},\"session_id\":\"old\",\"tool\":\"cargo\",\"weight\":1}}"
+    ));
+    assert!(g1.contains("\"ok\":true"), "legacy FIFO acquire: {g1}");
+    // Duplicate acquire on same pid stays idempotent
+    let g1_dup = daemon_f.rpc_fifo(&format!(
+        "{{\"op\":\"gate_acquire\",\"pid\":{my_pid},\"session_id\":\"old\",\"tool\":\"cargo\",\"weight\":1}}"
+    ));
+    assert!(g1_dup.contains("\"ok\":true"), "legacy FIFO dup: {g1_dup}");
+    assert_eq!(daemon_f.gate_counts(), (1, 0));
+
+    // New rush command queues behind legacy FIFO holder
+    let d_f = tmp_f.path().to_path_buf();
+    let p_f = path_f.clone();
+    let new_h = thread::spawn(move || {
+        run_rush_timeout(&d_f, &p_f, &["-c", "cargo version"], Duration::from_secs(5))
+    });
+    let dl3 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl3 && daemon_f.gate_counts().1 == 0 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(daemon_f.gate_counts(), (1, 1));
+
+    // Legacy FIFO release (without `lease`) frees the slot and wakes new client
+    let c_rpc = std::ffi::CString::new(tmp_f.path().join("rpc.fifo").to_str().unwrap()).unwrap();
+    let wfd = unsafe {
+        libc::open(
+            c_rpc.as_ptr(),
+            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    assert!(wfd >= 0);
+    let rel = format!("{{\"op\":\"gate_release\",\"pid\":{my_pid}}}\n");
+    assert_eq!(
+        unsafe { libc::write(wfd, rel.as_ptr() as *const libc::c_void, rel.len()) } as usize,
+        rel.len()
+    );
+    unsafe { libc::close(wfd) };
+
+    let new_out = new_h
+        .join()
+        .unwrap()
+        .expect("new client hung after legacy FIFO release");
+    assert!(new_out.status.success(), "{}", new_out.stderr);
+    assert!(new_out.stdout.contains("fake-cargo 1.0 HELD=1"));
+    daemon_f.wait_gate_idle(Duration::from_secs(2));
 }
