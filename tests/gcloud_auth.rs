@@ -2159,3 +2159,124 @@ fn activate_service_account_validates_before_writing_no_partial_state() {
         "credentials.db must not be written for nonexistent named configuration"
     );
 }
+
+#[test]
+fn classify_rejects_unsupported_flags_and_forms_on_auth_commands() {
+    let classify = |cmd: &str| -> String {
+        let mut c = common::command(RUSH);
+        common::isolated(&mut c)
+            .env("PATH", "")
+            .env("RUSH_TOOL_STRICT", "1")
+            .stdin(Stdio::null())
+            .args(["--agent-coverage", cmd]);
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("cmd=gcloud\t")
+                    .and_then(|r| r.rsplit_once("\tstatus="))
+                    .map(|(_, s)| s.to_string())
+            })
+            .unwrap_or_else(|| panic!("no cmd=gcloud status line for {cmd:?} in {stdout:?}"))
+    };
+
+    for unsupported in [
+        "gcloud auth list --billing-project=demo-proj",
+        "gcloud auth list --filter=name=a",
+        "gcloud auth list --filter=(status:ACTIVE)",
+        "gcloud auth list --filter='status:ACTIVE OR account:a'",
+        "gcloud auth list --limit=1",
+        "gcloud auth list --sort-by=account",
+        "gcloud auth list --format=table",
+        "gcloud auth list extra",
+        "gcloud auth list --verbosity=warning",
+        "gcloud auth revoke --billing-project=demo-proj",
+        "gcloud auth revoke --all alice@example.invalid",
+        "gcloud auth revoke --format=json",
+        "gcloud auth activate-service-account --key-file=key.json --billing-project=demo-proj",
+        "gcloud auth activate-service-account --key-file=key.json --password-file=pw.txt",
+        "gcloud auth activate-service-account --key-file=key.json --prompt-for-password",
+        "gcloud auth activate-service-account --key-file=key.json --format=json",
+        "gcloud auth activate-service-account a b --key-file=key.json",
+        "gcloud auth print-access-token --billing-project=demo-proj",
+        "gcloud auth print-access-token --lifetime=60s",
+        "gcloud auth print-access-token --scopes=https://www.googleapis.com/auth/cloud-platform",
+        "gcloud auth print-access-token --impersonate-service-account=a@b.invalid",
+        "gcloud auth print-access-token --format=json",
+        "gcloud auth print-access-token a b",
+        "gcloud auth print-identity-token --billing-project=demo-proj",
+        "gcloud auth print-identity-token --token-format=full",
+        "gcloud auth print-identity-token --include-license",
+        "gcloud auth print-identity-token --include-email",
+        "gcloud auth print-identity-token --format=json",
+        "gcloud auth print-identity-token a b",
+        "gcloud auth application-default print-access-token --billing-project=demo-proj",
+        "gcloud auth application-default print-access-token --lifetime=60s",
+        "gcloud auth application-default print-access-token --format=json",
+        "gcloud auth application-default print-access-token extra",
+        "gcloud auth application-default revoke --billing-project=demo-proj",
+        "gcloud auth application-default revoke --all",
+        "gcloud auth application-default revoke --format=json",
+        "gcloud auth application-default revoke extra",
+        "gcloud auth application-default set-quota-project demo-proj --billing-project=demo-proj",
+        "gcloud auth application-default set-quota-project p1 p2",
+        "gcloud auth application-default set-quota-project --format=json",
+        "gcloud auth login",
+    ] {
+        assert_eq!(
+            classify(unsupported),
+            "external",
+            "must classify unsupported `{unsupported}` as external"
+        );
+    }
+
+    for (supported, expected) in [
+        ("gcloud auth list", "in-process"),
+        ("gcloud auth list --format=json", "in-process"),
+        (
+            "gcloud auth list --filter=status:ACTIVE --format=value(account)",
+            "in-process",
+        ),
+        (
+            "gcloud auth list --filter-account=alice@example.invalid",
+            "in-process",
+        ),
+        ("gcloud auth revoke", "in-process"),
+        ("gcloud auth revoke --all", "in-process"),
+        ("gcloud auth revoke alice@example.invalid", "in-process"),
+        (
+            "gcloud auth activate-service-account --key-file=key.json --project=demo-proj",
+            "in-process",
+        ),
+        ("gcloud auth print-access-token", "daemon"),
+        (
+            "gcloud auth print-access-token --format=value(token)",
+            "in-process",
+        ),
+        (
+            "gcloud auth print-identity-token --audiences=https://svc.example.invalid",
+            "in-process",
+        ),
+        (
+            "gcloud auth application-default print-access-token --scopes=https://www.googleapis.com/auth/cloud-platform",
+            "in-process",
+        ),
+        ("gcloud auth application-default revoke --quiet", "in-process"),
+        (
+            "gcloud auth application-default set-quota-project demo-proj",
+            "in-process",
+        ),
+    ] {
+        assert_eq!(
+            classify(supported),
+            expected,
+            "must classify `{supported}` as {expected}"
+        );
+    }
+}
