@@ -3,7 +3,8 @@
 //!
 //! The rules are those of `cap`'s agent guard (`cap/src/agent_guard.rs`):
 //!
-//! - `sudo`, `doas`, `dd`, `diskutil`, `mkfs*`
+//! - `sudo`, `doas`, `dd`, `mkfs*`
+//! - `diskutil`, except the forms that only read ([`diskutil`])
 //! - `rm`, `rmdir`, `unlink` with a target that is not below the Git root of the
 //!   current directory (the root itself is not below it)
 //! - `find -delete`
@@ -28,6 +29,7 @@
 
 mod again;
 mod defined;
+mod plain;
 mod remote;
 mod values;
 mod work;
@@ -182,6 +184,11 @@ fn in_any_case(name: &str) -> Option<&'static str> {
         .find(|known| *known == folded)
 }
 
+thread_local! {
+    /// The command of this judgement is simple text, for the rule of `diskutil`.
+    static PLAIN: Cell<bool> = const { Cell::new(false) };
+}
+
 const ALWAYS_DENIED: &[&str] = &["sudo", "doas", "dd", "diskutil"];
 const REMOVES: &[&str] = &["rm", "rmdir", "unlink"];
 /// Other programs that a rule names.
@@ -195,6 +202,47 @@ fn always_denied(program: &str) -> Option<String> {
         p if p.starts_with("mkfs") => Some(format!("`{p}' creates a file system")),
         _ => None,
     }
+}
+
+/// The verbs of `diskutil` that only read, each with the options that `man diskutil` gives
+/// for it. Aliases such as `information` or `ap` are not in the list.
+const DISKUTIL_READS: &[(&[&str], &[&str])] = &[
+    (&["list"], &["-plist"]),
+    (&["info"], &["-plist", "-all"]),
+    (&["apfs", "list"], &["-plist"]),
+    (&["apfs", "listSnapshots"], &["-plist"]),
+];
+
+/// `diskutil` is denied, but for the verbs that only read, written out in front. The words
+/// after the verb are the devices and options of it. `indirect`: another program gives
+/// some of the words.
+fn diskutil(args: Words, indirect: bool) -> Verdict {
+    let written = |verb: &[&str]| {
+        args.len() >= verb.len() && verb.iter().zip(args).all(|(v, a)| a.as_deref() == Some(*v))
+    };
+    let read = DISKUTIL_READS.iter().find(|(verb, _)| written(verb));
+    let Some((verb, options)) = read.filter(|_| !indirect) else {
+        return Verdict::Deny(
+            "`diskutil' can destroy data; only `list', `info', `apfs list' and `apfs listSnapshots', written out in front, are let through".into(),
+        );
+    };
+    let mut v = Verdict::Allow;
+    for arg in &args[verb.len()..] {
+        match arg.as_deref() {
+            Some(a) if a.starts_with('-') && !options.contains(&a) => {
+                return Verdict::Deny(format!(
+                    "`diskutil {}' is let through only with the options {}",
+                    verb.join(" "),
+                    options.join(" and ")
+                ));
+            }
+            Some(_) => {}
+            None => {
+                v = Verdict::Runtime("an argument of `diskutil' is known only when it runs".into());
+            }
+        }
+    }
+    v
 }
 
 fn is_remove(program: &str) -> bool {
@@ -1604,6 +1652,8 @@ impl<'a> Guard<'a> {
     fn first(list: List<'a>, unrun: bool) -> Guard<'a> {
         values::reset();
         defined::reset();
+        PLAIN.set(matches!(list, List::Program(prog)
+            if prog.diskutil_text.as_deref().is_some_and(plain::diskutil_is_plain)));
         Guard {
             unrun,
             ..Guard::first_within(list, std::env::current_dir().ok())
@@ -1733,9 +1783,18 @@ impl<'a> Guard<'a> {
                 args,
                 wrapped,
                 ..
-            } => self.after_wrappers(&words[..args], || {
-                self.one_program(name, &words[args..], wrapped, indirect)
-            }),
+            } => {
+                // the read-only forms are let through for the name as it is only
+                let written = words[args - 1].as_deref().map(last_part);
+                if name == "diskutil" && written != Some(name) {
+                    return Verdict::Deny(
+                        "`diskutil' can destroy data; write its name in lower case".into(),
+                    );
+                }
+                self.after_wrappers(&words[..args], || {
+                    self.one_program(name, &words[args..], wrapped, indirect)
+                })
+            }
         }
     }
 
@@ -1801,6 +1860,18 @@ impl<'a> Guard<'a> {
     }
 
     fn one_program(&self, program: &str, args: Words, wrapped: bool, indirect: bool) -> Verdict {
+        if program == "diskutil" {
+            let v = diskutil(args, indirect);
+            // A program that rush starts is judged by its final words. Text for another
+            // shell has to be simple.
+            let simple = self.depth == 0 && !self.trap && PLAIN.get();
+            if v != Verdict::Allow || self.runtime || simple {
+                return v;
+            }
+            return Verdict::Runtime(
+                "`diskutil' is let through as a simple command, or when rush starts it".into(),
+            );
+        }
         if let Some(reason) = always_denied(program) {
             return Verdict::Deny(reason);
         }
@@ -3544,15 +3615,22 @@ fn deny_controls(text: &str) -> Option<String> {
     if !parser::has_control_key(text) {
         return None;
     }
-    let split = |c: char| c.is_whitespace() || "'\"`\\$;|&()<>{}=/".contains(c);
-    let runs = |w: &&str| {
-        let name = base(w);
-        RUNS_TEXT.contains(&name) || SHELLS.contains(&name) || WRAPPERS.contains(&name)
+    let runs =
+        |name: &&str| RUNS_TEXT.contains(name) || SHELLS.contains(name) || WRAPPERS.contains(name);
+    let names = || text.split(plain::parts).map(base).filter(runs);
+    // `.` and `-` are also a directory and the standard input
+    let name = match names().find(|name| !matches!(*name, "." | "-")) {
+        Some(name) => name,
+        None => {
+            let name = names().next()?;
+            if plain::dots_are_arguments(text) {
+                return None;
+            }
+            name
+        }
     };
-    let name = text.split(split).find(runs)?;
     Some(format!(
-        "the command has `{}' and a control character such as `\\C-x' or `\\cx' in a $'...' string, which shells read in different ways; write that character in another way, for example `\\x18'",
-        base(name)
+        "the command has `{name}' and a control character such as `\\C-x' or `\\cx' in a $'...' string, which shells read in different ways; write that character in another way, for example `\\x18'"
     ))
 }
 
