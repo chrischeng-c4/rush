@@ -2200,13 +2200,27 @@ fn diagnostics_report_not_known_for_mutated_or_custom_grep_while_runtime_falls_b
     // 3. Minimal custom `function grep` with no `-x` branches at all
     let custom_fn = "function grep {\n  /usr/bin/grep -i \"$@\"\n}".to_string();
 
+    // 4. Duplicate `function grep` definition (must be diagnostic only, never eligible)
+    let duplicate_fn = format!("{base_358}\n{base_358}");
+
+    // 5. Strict candidate: unique `function grep` passing strict verification with a
+    //    comment line added (unknown hash, but eligible to be registered after parity checks).
+    let strict_candidate = base_358.replacen(
+        "function grep {\n",
+        "function grep {\n  # future-version-comment\n",
+        1,
+    );
+    assert_ne!(strict_candidate, base_358);
+
     let settings = env.home.join(".claude").join("settings.json");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/check-claude-snapshot.sh");
 
-    for (idx, (label, body)) in [
-        ("extra-option", &extra_opt),
-        ("swapped-paths", &swapped_paths),
-        ("custom-body", &custom_fn),
+    for (idx, (label, body, is_strict_candidate)) in [
+        ("extra-option", &extra_opt, false),
+        ("swapped-paths", &swapped_paths, false),
+        ("custom-body", &custom_fn, false),
+        ("duplicate-grep", &duplicate_fn, false),
+        ("strict-candidate", &strict_candidate, true),
     ]
     .into_iter()
     .enumerate()
@@ -2218,7 +2232,8 @@ fn diagnostics_report_not_known_for_mutated_or_custom_grep_while_runtime_falls_b
         let status_snap = claude_snaps.join(format!("snapshot-zsh-diag-{idx}.sh"));
         fs::write(&status_snap, format!("{body}\n")).unwrap();
 
-        // `rush agent status` must show a hex hash + `not known`, never `no recognized function grep`.
+        // `rush agent status` must show a hex hash + `not known` and clearly distinguish
+        // strict candidates from diagnostic-only hashes.
         let status_out = common::isolated(&mut common::command(RUSH))
             .args(["agent", "status", "--settings"])
             .arg(&settings)
@@ -2235,8 +2250,19 @@ fn diagnostics_report_not_known_for_mutated_or_custom_grep_while_runtime_falls_b
                 && status_s.contains("0x"),
             "{label}: expected hex hash + `not known` in agent status, got {status_s:?}"
         );
+        if is_strict_candidate {
+            assert!(
+                status_s.contains("strict candidate") && !status_s.contains("diagnostic only"),
+                "{label}: expected strict candidate label in agent status, got {status_s:?}"
+            );
+        } else {
+            assert!(
+                status_s.contains("diagnostic only") && !status_s.contains("strict candidate"),
+                "{label}: expected diagnostic only label in agent status, got {status_s:?}"
+            );
+        }
 
-        // `rush --agent-grep-hash` must exit 0 with `<hex> function not known` (never `known (`).
+        // `rush --agent-grep-hash` must exit 0 with `<hex> function not known` and explicit kind.
         let hash_out = common::isolated(&mut common::command(RUSH))
             .args(["--agent-grep-hash", status_snap.to_str().unwrap()])
             .env("HOME", &env.home)
@@ -2256,8 +2282,22 @@ fn diagnostics_report_not_known_for_mutated_or_custom_grep_while_runtime_falls_b
                 && !hash_s.contains("known ("),
             "{label}: unexpected --agent-grep-hash output: {hash_s:?}"
         );
+        if is_strict_candidate {
+            assert!(
+                hash_s.contains("strict candidate") && !hash_s.contains("diagnostic only"),
+                "{label}: expected strict candidate label in --agent-grep-hash, got {hash_s:?}"
+            );
+        } else {
+            assert!(
+                hash_s.contains("diagnostic only")
+                    && hash_s.contains("not eligible for KNOWN_GREP_VERSIONS")
+                    && !hash_s.contains("strict candidate"),
+                "{label}: expected diagnostic only label in --agent-grep-hash, got {hash_s:?}"
+            );
+        }
 
-        // `scripts/check-claude-snapshot.sh` must exit 1 and print `<hex> function not known`.
+        // `scripts/check-claude-snapshot.sh` must exit 1 and give accurate registration hints
+        // referencing KNOWN_GREP_VERSIONS (never the obsolete GREP_FUNCTION_HASH).
         let chk_out = common::command(&script)
             .arg(&status_snap)
             .env("RUSH", RUSH)
@@ -2269,9 +2309,28 @@ fn diagnostics_report_not_known_for_mutated_or_custom_grep_while_runtime_falls_b
         let chk_s = String::from_utf8_lossy(&chk_out.stdout);
         assert_eq!(chk_out.status.code(), Some(1), "{label}: chk={chk_s:?}");
         assert!(
-            chk_s.contains("function not known") && !chk_s.contains("missing or unrecognized"),
+            chk_s.contains("function not known")
+                && !chk_s.contains("missing or unrecognized")
+                && chk_s.contains("KNOWN_GREP_VERSIONS")
+                && !chk_s.contains("GREP_FUNCTION_HASH"),
             "{label}: unexpected check-claude-snapshot.sh output: {chk_s:?}"
         );
+        if is_strict_candidate {
+            assert!(
+                chk_s.contains("strict candidate")
+                    && chk_s.contains("claude_grep_function_v")
+                    && !chk_s.contains("CANNOT be added directly"),
+                "{label}: expected strict candidate registration steps, got {chk_s:?}"
+            );
+        } else {
+            assert!(
+                chk_s.contains("diagnostic only")
+                    && chk_s.contains("CANNOT be added directly")
+                    && chk_s.contains("grep_function_hash")
+                    && !chk_s.contains("Save the new"),
+                "{label}: expected diagnostic-only non-registration warning, got {chk_s:?}"
+            );
+        }
 
         // Runtime execution must still fall back to zsh on both `--agent-prefix` and zsh shim.
         let trace = env.compare(&work, "grep -c hello mixed", "zsh", "C");
