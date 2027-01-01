@@ -965,3 +965,132 @@ fn single_ungated_and_no_daemon_unchanged() {
     assert!(nod.stdout.contains(expected_emit_bytes()));
     assert!(nod.stdout.contains("HELD=0"));
 }
+
+#[test]
+fn wrapper_prefix_and_dynamic_pipelines_uds_and_fifo() {
+    for use_fifo in [false, true] {
+        let tag = if use_fifo { "dyn-fifo" } else { "dyn-uds" };
+        let tmp = TempDir::new(tag);
+        let bin_dir = tmp.path().join("bin");
+        let _ = write_fake_cargo(&bin_dir);
+        let path_env = rush_in_path(&bin_dir);
+        let daemon = DaemonGuard::start(tmp.path(), 1);
+        if use_fifo {
+            std::fs::remove_file(tmp.path().join("rpc.sock")).unwrap();
+        }
+
+        for (label, script) in [
+            ("command prefix", "command cargo emit | command cargo consume"),
+            (
+                "command and env prefix",
+                "command -- cargo emit | env FOO=1 cargo consume",
+            ),
+            ("var command", "cmd=cargo; $cmd emit | $cmd consume"),
+            (
+                "dynamic rush -c",
+                "s='cargo emit'; t='cargo consume'; rush -c \"$s\" | rush -c \"$t\"",
+            ),
+        ] {
+            assert_pipeline_ok(
+                &daemon,
+                &path_env,
+                script,
+                expected_emit_bytes(),
+                &format!("{tag} {label}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn dynamic_non_heavy_pipelines_do_not_queue_and_heavy_still_serialize() {
+    let tmp = TempDir::new("dyn-nonheavy");
+    let bin_dir = tmp.path().join("bin");
+    let _ = write_fake_cargo(&bin_dir);
+    let path_env = rush_in_path(&bin_dir);
+    let daemon = DaemonGuard::start(tmp.path(), 1);
+
+    // Occupy the single gate slot with `cargo hold`
+    let mut hold_cmd = common::command(rush_bin());
+    hold_cmd
+        .args(["-c", "cargo hold"])
+        .env("PATH", &path_env)
+        .env("RUSH_DAEMON_DIR", tmp.path());
+    let mut holder = spawn_rush_pgrp(&mut hold_cmd);
+    let dl = Instant::now() + Duration::from_secs(3);
+    let mut saw_held = false;
+    while Instant::now() < dl {
+        if daemon.gate_counts().0 == 1 {
+            saw_held = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_held, "holder did not acquire gate");
+
+    let wait_before = daemon.total_gate_wait_us();
+    for (label, script) in [
+        ("var echo", "cmd=echo; $cmd hello | wc -c"),
+        ("command echo", "command echo hello | command wc -c"),
+        (
+            "dynamic rush echo",
+            "s='echo hello'; t='wc -c'; rush -c \"$s\" | rush -c \"$t\"",
+        ),
+    ] {
+        let out = run_rush_timeout(
+            tmp.path(),
+            &path_env,
+            &["-c", script],
+            Duration::from_secs(2),
+        )
+        .unwrap_or_else(|e| panic!("[{label}] queued unexpectedly while gate busy: {e}"));
+        assert!(out.status.success(), "[{label}] failed: {}", out.stderr);
+        assert!(
+            out.stdout.trim() == "6",
+            "[{label}] unexpected stdout: {:?}",
+            out.stdout
+        );
+    }
+    assert_eq!(
+        daemon.total_gate_wait_us(),
+        wait_before,
+        "non-heavy dynamic pipelines must not wait on gate"
+    );
+
+    kill_pgrp(holder.id(), libc::SIGKILL);
+    let _ = holder.wait();
+    daemon.wait_gate_idle(Duration::from_secs(3));
+
+    // Two separate dynamic heavy pipelines must still serialize under gate_limit=1
+    let d1 = tmp.path().to_path_buf();
+    let d2 = tmp.path().to_path_buf();
+    let p1 = path_env.clone();
+    let p2 = path_env.clone();
+    let t0 = Instant::now();
+    let h1 = thread::spawn(move || {
+        run_rush_timeout(
+            &d1,
+            &p1,
+            &["-c", "cmd=cargo; $cmd emit | $cmd slow_consume"],
+            Duration::from_secs(6),
+        )
+    });
+    let h2 = thread::spawn(move || {
+        run_rush_timeout(
+            &d2,
+            &p2,
+            &["-c", "cmd=cargo; $cmd emit | $cmd slow_consume"],
+            Duration::from_secs(6),
+        )
+    });
+    let r1 = h1.join().unwrap().expect("dynamic pipeline 1 timed out");
+    let r2 = h2.join().unwrap().expect("dynamic pipeline 2 timed out");
+    let elapsed = t0.elapsed();
+    assert!(r1.status.success(), "p1 failed: {}", r1.stderr);
+    assert!(r2.status.success(), "p2 failed: {}", r2.stderr);
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "expected serialized dynamic pipelines >= 500ms, got {elapsed:?}"
+    );
+    daemon.wait_gate_idle(Duration::from_secs(2));
+}
