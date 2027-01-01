@@ -256,6 +256,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - P0 固定為 `gws`、`gcloud`、`gsutil`、`kubectl`、`kustomize`。其餘 CLI 依 [022l](issues/022l-ecosystem.md) 延後。保留 017 成果、原語法、已登入的身分與必要回退。
 - 先完成 M0 文件，M1 量測，M2 共用基礎，再同步推進 M3 五項首批讀取與渲染。M4 登入與管線、M5 串流與進階讀取、M6 經逐項驗證的寫入、M7 其他生態。各階段出口見 [022 矩陣](issues/022-google-cli.md)。
 - 2026-12-17 使用者決定 `gws` 完整原生支援，含登入與寫入，不需安裝原版。見 [024](issues/024-gws-native.md)。2026-12-18 決定：`gws` 的憑證加密可加入經審查的 Rust crate，其他部分仍只相依 `libc`。
+- 2027-01-01 維護者同意把內建 CLI 各自拆成一個 crate，留在同一個 repo，不新增外部相依。設計與步驟見 [041](issues/041-cli-crates.md)。
 - 沿用 D4、D5；相依除 `libc` 外是 `gws` 的加密 crate，以及 2026-12-20 同意的 `crypto_box`（只用於 `gh secret set`，尚未加入）。移植 faberline/core 的適用邏輯、測試與授權。分開量測外部取證、完整外部執行和完全原生，逐項更新 [子議題](issues/README.md) 與效能證據。
 
 原始排程的理由如下，數字沿用當時的量測。
