@@ -739,6 +739,8 @@ fn tty_stdout_runs_supported_reads_natively_without_original_gcloud() {
     let mut dcmd = common::command(RUSH);
     dcmd.args(["--daemon", "--dir"])
         .arg(&ddir)
+        .env("HOME", h.root())
+        .env("CLOUDSDK_CONFIG", h.cfg())
         .env("PATH", "/usr/bin:/bin")
         .env("RUSH_GCLOUD_API_BASE", &base)
         .stdin(Stdio::null())
@@ -1062,5 +1064,17 @@ fn config_set_enforces_all_sdk_local_validators_and_choices() {
         let cmd = format!("gcloud config set {prop} '{val}'");
         let (rc, _, err) = h.run(&cmd);
         assert_eq!(rc, 0, "{cmd}: err={err}");
+    }
+}
+
+#[test]
+fn isolated_path_has_no_non_stub_gcloud_gsutil_or_bq() {
+    for dir in "/usr/bin:/bin".split(':') {
+        for bin in ["gcloud", "gsutil", "bq"] {
+            assert!(
+                !Path::new(dir).join(bin).exists(),
+                "isolated PATH unexpectedly contains {bin} in {dir}"
+            );
+        }
     }
 }
