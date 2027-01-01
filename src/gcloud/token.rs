@@ -1120,6 +1120,8 @@ mod tests {
             "https://oauth2.googleapis.com/token",
             "https://accounts.google.com/o/oauth2/token",
             "https://oauth2.googleapis.com/revoke",
+            "https://www.googleapis.com/oauth2/v3/token",
+            "https://www.googleapis.com/oauth2/v4/token",
         ] {
             assert_eq!(resolve_token_endpoint(ok, None).as_deref(), Ok(ok));
         }
@@ -1130,6 +1132,11 @@ mod tests {
             "https://oauth2.googleapis.com.evil.invalid/token",
             "https://user@oauth2.googleapis.com/token",
             "https://oauth2.googleapis.com:8443/token",
+            "https://storage.googleapis.com/token",
+            "https://iamcredentials.googleapis.com/token",
+            "https://www.googleapis.com/drive/v3/files",
+            "https://www.googleapis.com/oauth2/v3/token?x=1",
+            "http://127.0.0.1:9999/token",
             "file:///etc/passwd",
         ] {
             assert!(
@@ -1140,7 +1147,16 @@ mod tests {
                 "{bad}"
             );
         }
-        // Debug loopback override works for loopback only
+        // Credential file specifying loopback URI must be rejected even when test override is set
+        assert!(matches!(
+            resolve_token_endpoint("http://127.0.0.1:8888/token", Some("http://127.0.0.1:9999")),
+            Err(TokenError::DisallowedHost(_))
+        ));
+        assert!(matches!(
+            resolve_token_endpoint("http://127.0.0.1:9999/token", Some("http://127.0.0.1:9999")),
+            Err(TokenError::DisallowedHost(_))
+        ));
+        // Debug loopback override rewrites validated Google endpoints only
         assert_eq!(
             resolve_token_endpoint(DEFAULT_TOKEN_URI, Some("http://127.0.0.1:9999")).as_deref(),
             Ok("http://127.0.0.1:9999/token")

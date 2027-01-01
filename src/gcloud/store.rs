@@ -1278,6 +1278,16 @@ mod tests {
             assert!(store.credential(bad).is_err(), "{bad:?}");
         }
 
+        // Overwriting an existing tighter-mode file preserves its mode (never widens)
+        let ro_file = dir.join("tight.json");
+        write_private_file(&ro_file, b"{}").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o400)).unwrap();
+        write_private_file(&ro_file, b"{\"ok\":true}").unwrap();
+        assert_eq!(
+            fs::metadata(&ro_file).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

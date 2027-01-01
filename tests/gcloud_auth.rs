@@ -698,7 +698,7 @@ for i in range(15):
     });
 
     let mut handles = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..8 {
         let h = home.clone();
         let c = cfg.clone();
         let d = daemon.clone();
@@ -720,15 +720,34 @@ for i in range(15):
         assert_eq!(*rc, 0, "stderr={stderr}");
         assert_eq!(
             stdout, "ya29.coalesced-tok-1\n",
-            "all callers share single refresh"
+            "all 8 callers share single refresh"
         );
     }
     assert_eq!(
         counter.load(Ordering::SeqCst),
         1,
-        "expected exactly 1 OAuth refresh across 6 concurrent processes"
+        "expected exactly 1 OAuth refresh across 8 concurrent processes"
     );
     assert_eq!(mode(&cfg.join("access_tokens.db")), 0o600);
+    // Verify Python's concurrent writes for other accounts were not overwritten
+    let py_check = run_python(
+        r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1] + "/access_tokens.db")
+assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+rows = dict(c.execute('SELECT account_id, access_token FROM "access_tokens"').fetchall())
+assert rows.get("alice@example.com") == "ya29.coalesced-tok-1", rows
+for i in range(3):
+    assert f"other-{i}@example.com" in rows, f"missing other-{i}: {rows}"
+c.close()
+print("ALL_OK")
+"#,
+        &[cfg.to_str().unwrap()],
+    );
+    assert!(
+        py_check.status.success() && String::from_utf8_lossy(&py_check.stdout).contains("ALL_OK"),
+        "{py_check:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,4 +1674,365 @@ fn issue_345_no_login_telemetry_and_offline_auth_list() {
         "expected login fallback reason for #345 telemetry, got: {resp}"
     );
     daemon.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 6. PR #397 review fixes: expiry-aware daemon RAM cache, strict OAuth hosts,
+//    no redirects, exit 3 for unsupported types, config_write failure safety,
+//    ps secrecy, and SIGKILL integrity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn daemon_ram_cache_respects_token_expiry() {
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let refresh_bg = Arc::clone(&refresh_count);
+    let seen_bearers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_bearers);
+
+    let Some(mock) = MockServer::start(move |req| {
+        let path_only = req.path.split('?').next().unwrap_or("");
+        match (req.method.as_str(), path_only) {
+            ("POST", "/token") => {
+                let n = refresh_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"ya29.short-lived-{n}","expires_in":1,"token_type":"Bearer"}}"#
+                    ),
+                )
+            }
+            ("GET", "/v1/projects") => {
+                let auth = req
+                    .headers
+                    .get("authorization")
+                    .cloned()
+                    .unwrap_or_default();
+                seen_bg.lock().unwrap().push(auth);
+                (
+                    200,
+                    r#"{"projects":[{"projectId":"demo-proj","lifecycleState":"ACTIVE"}]}"#.into(),
+                )
+            }
+            _ => (404, "{}".into()),
+        }
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("daemon-expiry");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon_dir = tmp.path().join("daemon");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&daemon_dir).unwrap();
+    write_active_config(&cfg, Some("short@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "short@example.com",
+        &user_cred_json("cid", "csec", "1//short-refresh"),
+    );
+
+    let daemon = DaemonGuard::start(
+        &daemon_dir,
+        &[
+            ("RUSH_GCLOUD_API_BASE", &mock.base),
+            ("RUSH_GCLOUD_OAUTH_BASE", &mock.base),
+        ],
+    );
+    let env = [
+        ("RUSH_GCLOUD_API_BASE", mock.base.as_str()),
+        ("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str()),
+    ];
+
+    let (rc1, out1, err1) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon_dir,
+        "gcloud projects list --format=json",
+        &env,
+    ));
+    assert_eq!(rc1, 0, "first read failed: {err1}");
+    assert!(out1.contains("demo-proj"));
+
+    thread::sleep(Duration::from_millis(1500));
+
+    let (rc2, out2, err2) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon_dir,
+        "gcloud projects list --format=json",
+        &env,
+    ));
+    assert_eq!(rc2, 0, "second read failed: {err2}");
+    assert!(out2.contains("demo-proj"));
+
+    daemon.stop();
+
+    assert_eq!(
+        refresh_count.load(Ordering::SeqCst),
+        2,
+        "daemon RAM cache must NOT reuse a token past expiry"
+    );
+    let bearers = seen_bearers.lock().unwrap();
+    assert_eq!(bearers.len(), 2);
+    assert_ne!(
+        bearers[0], bearers[1],
+        "second call must use refreshed token"
+    );
+}
+
+#[test]
+fn oauth_host_allowlist_no_redirect_and_unsupported_exit_3() {
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_bg = Arc::clone(&redirect_hits);
+    let Some(target) = MockServer::start(move |_| {
+        redirect_hits_bg.fetch_add(1, Ordering::SeqCst);
+        (
+            200,
+            r#"{"access_token":"ya29.redirected","expires_in":3600}"#.into(),
+        )
+    }) else {
+        return;
+    };
+    let redirect_url = format!("{}/stolen-token", target.base);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    listener.set_nonblocking(true).unwrap();
+    let redir_srv = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = read_http_request(&mut stream);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {redirect_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let redir_base = format!("http://{addr}");
+
+    let tmp = TempDir::new("oauth-security");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&home).unwrap();
+    write_active_config(&cfg, Some("alice@example.com"), Some("demo-proj"));
+
+    // 1. 302 redirect on OAuth token endpoint must NOT be followed
+    seed_sqlite_credential(
+        &cfg,
+        "alice@example.com",
+        &user_cred_json("cid", "csec", "1//redir-secret"),
+    );
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &[("RUSH_GCLOUD_OAUTH_BASE", &redir_base)],
+    ));
+    assert_eq!(rc, 1, "redirect must fail, stdout={out} stderr={err}");
+    assert_eq!(out, "");
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "OAuth redirect must NEVER be followed"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = redir_srv.join();
+
+    // 2. Credential file specifying a loopback token_uri must be rejected even with RUSH_GCLOUD_OAUTH_BASE set
+    let (loop_sa, _) = make_service_account_key(
+        tmp.path(),
+        "loop@demo-proj.iam.gserviceaccount.com",
+        &format!("{}/token", target.base),
+    );
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!(
+            "gcloud auth activate-service-account --key-file={}",
+            loop_sa.display()
+        ),
+        &[("RUSH_GCLOUD_OAUTH_BASE", &target.base)],
+    ));
+    assert_eq!(
+        rc, 1,
+        "credential file must not specify loopback token_uri: {err}"
+    );
+    assert_eq!(
+        target.take_requests().len(),
+        0,
+        "disallowed token_uri must be rejected before sending"
+    );
+
+    // 3. external_account credential type exits 3 (unsupported), not 1
+    write_active_config(&cfg, Some("ext@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "ext@example.com",
+        r#"{"type":"external_account","audience":"//iam.googleapis.com/projects/1"}"#,
+    );
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &[],
+    ));
+    assert_eq!(
+        rc, 3,
+        "external_account must exit 3, stdout={out} stderr={err}"
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("not supported"),
+        "expected unsupported message: {err}"
+    );
+
+    // 4. --impersonate-service-account exits 3 without original gcloud
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token --impersonate-service-account=sa@demo-proj.iam.gserviceaccount.com",
+        &[],
+    ));
+    assert_eq!(
+        rc, 3,
+        "impersonation must exit 3, stdout={out} stderr={err}"
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("not supported"),
+        "err={err}"
+    );
+}
+
+#[test]
+fn ps_hides_secrets_and_sigkill_preserves_sqlite_and_unreadable_config_stays_intact() {
+    let arrived = Arc::new(AtomicBool::new(false));
+    let arrived_bg = Arc::clone(&arrived);
+    let Some(slow_oauth) = MockServer::start(move |_| {
+        arrived_bg.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_secs(2));
+        (
+            200,
+            r#"{"access_token":"ya29.never-committed","expires_in":3600,"token_type":"Bearer"}"#
+                .into(),
+        )
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("ps-sigkill");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&home).unwrap();
+    let acct = "killtest@example.com";
+    let secret_rt = "1//super-secret-refresh-ps-check";
+    let secret_cs = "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";
+    write_active_config(&cfg, Some(acct), Some("demo-proj"));
+    seed_sqlite_credential(&cfg, acct, &user_cred_json("cid", secret_cs, secret_rt));
+    seed_sqlite_access_token(&cfg, acct, "ya29.old-valid", "2020-01-01 00:00:00", None);
+
+    let mut cmd = common::command(RUSH);
+    cmd.env_clear()
+        .env("HOME", &home)
+        .env("CLOUDSDK_CONFIG", &cfg)
+        .env("RUSH_DAEMON_DIR", &daemon)
+        .env("PATH", "")
+        .env("LC_ALL", "C")
+        .env("RUSH_GCLOUD_OAUTH_BASE", &slow_oauth.base)
+        .args(["-c", "gcloud auth print-access-token"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn rush");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !arrived.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        arrived.load(Ordering::SeqCst),
+        "OAuth request did not arrive"
+    );
+
+    // Inspect process command line via `ps` while refresh is in flight
+    let ps_out = common::command("/bin/ps")
+        .args(["-ww", "-o", "args=", "-p", &child.id().to_string()])
+        .output()
+        .expect("run ps");
+    let ps_text = String::from_utf8_lossy(&ps_out.stdout);
+    assert_no_secrets_in_text("ps args", &ps_text, &[secret_rt, secret_cs, "ya29."]);
+
+    // Kill process mid-refresh with SIGKILL
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = child.wait();
+
+    // Old credential must remain readable and both SQLite databases must pass integrity_check
+    let py = run_python(
+        r#"
+import json, sqlite3, sys
+cfg, acct = sys.argv[1], sys.argv[2]
+c1 = sqlite3.connect(cfg + "/credentials.db")
+assert c1.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+row = c1.execute('SELECT value FROM "credentials" WHERE account_id = ?', (acct,)).fetchone()
+assert row is not None and json.loads(row[0])["type"] == "authorized_user"
+c1.close()
+c2 = sqlite3.connect(cfg + "/access_tokens.db")
+assert c2.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+trow = c2.execute('SELECT access_token FROM "access_tokens" WHERE account_id = ?', (acct,)).fetchone()
+assert trow is not None and trow[0] == "ya29.old-valid", trow
+c2.close()
+print("INTEGRITY_OK")
+"#,
+        &[cfg.to_str().unwrap(), acct],
+    );
+    assert!(
+        py.status.success() && String::from_utf8_lossy(&py.stdout).contains("INTEGRITY_OK"),
+        "{py:?}"
+    );
+
+    // Corrupt/unparseable config file must NOT be overwritten with an empty map on auth revoke
+    // Use a service account so revoke reaches config persistence without needing OAuth network.
+    let sa_corrupt = "corrupt@demo-proj.iam.gserviceaccount.com";
+    seed_sqlite_credential(
+        &cfg,
+        sa_corrupt,
+        r#"{"type":"service_account","client_email":"corrupt@demo-proj.iam.gserviceaccount.com"}"#,
+    );
+    let bad_cfg = cfg.join("configurations/config_default");
+    let corrupt_content = "NOT VALID INI {{{[\n";
+    fs::write(&bad_cfg, corrupt_content).unwrap();
+    fs::set_permissions(&bad_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!("gcloud auth revoke {sa_corrupt}"),
+        &[("CLOUDSDK_CORE_ACCOUNT", sa_corrupt)],
+    ));
+    assert_ne!(
+        rc, 0,
+        "revoke with corrupt config must not succeed silently: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&bad_cfg).unwrap(),
+        corrupt_content,
+        "corrupt config file must remain intact"
+    );
+    assert_eq!(mode(&bad_cfg), 0o600, "config file permissions preserved");
 }
