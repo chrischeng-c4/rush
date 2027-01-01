@@ -97,8 +97,8 @@ const SPELLINGS: &[&str] = &[
     "g``it reset --hard",
     "g${unset_x}it reset --ha${unset_x}rd",
     "git reset --ha${x:-}rd",
-    "\\r\\m -rf \"$TARGET\"",
-    "\\r$'\\x6d' -rf \"$TARGET\"",
+    "\\r\\m -rf \"$HOME/.Trash/saved\"",
+    "\\r$'\\x6d' -rf \"$HOME/.Trash/saved\"",
 ];
 
 /// The command has syntax that rush cannot read.
