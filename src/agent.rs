@@ -801,6 +801,10 @@ impl Index {
         self.soft("grep()")
     }
 
+    fn grep_opt_guard(&self) -> bool {
+        self.soft("grep(opt-guard)")
+    }
+
     fn find_function(&self) -> bool {
         self.soft.contains(" find() ")
     }
@@ -917,10 +921,118 @@ fn harmless_option(name: &str) -> bool {
         )
 }
 
+fn push_unique_name(names: &mut String, name: &str) {
+    if !name.is_empty() && !name.contains('\n') && !names.contains(&format!("\n{name}\n")) {
+        names.push_str(name);
+        names.push('\n');
+    }
+}
+
+/// Conservative fallback name collector: scan every line without skipping function
+/// bodies so a failed or incomplete boundary scan never omits any alias or function name.
+fn collect_all_names_conservatively(text: &str, names: &mut String) {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("alias ") {
+            let mut r = rest.trim_start();
+            while r.starts_with('-') {
+                let end = r.find(char::is_whitespace).unwrap_or(r.len());
+                let flag = &r[..end];
+                r = r[end..].trim_start();
+                if flag == "--" {
+                    break;
+                }
+            }
+            if let Some(eq) = r.find('=') {
+                let raw_name = r[..eq].trim();
+                let name = unquote_value(raw_name).unwrap_or_else(|| raw_name.to_string());
+                push_unique_name(names, &name);
+            }
+        } else if let Some((name, _)) = guard::encoded_function(trimmed) {
+            push_unique_name(names, &name);
+        } else if let Some((name, _)) = parse_func_header(trimmed) {
+            push_unique_name(names, name);
+        } else if let Some(r) = trimmed.strip_prefix("function ") {
+            let name = r
+                .trim_start()
+                .split(|c: char| c.is_whitespace() || matches!(c, '(' | '{'))
+                .next()
+                .unwrap_or("");
+            let name = name.trim_matches(['\'', '"']);
+            push_unique_name(names, name);
+        } else if let Some(paren) = trimmed.find("()") {
+            let before = trimmed[..paren].trim_end();
+            if !before.is_empty()
+                && !before.contains(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '=' | ';' | '|' | '&' | '#')
+                })
+            {
+                push_unique_name(names, before);
+            }
+        }
+    }
+}
+
 fn build_index(text: &str, home: &str) -> Index {
     let mut idx = Index::empty();
     let mut soft = Vec::new();
+    let mut st = ScanState::default();
+    let mut waiting_brace = false;
+    let mut scan_uncertain = false;
     for line in text.lines() {
+        let mut at_top = true;
+        if let Some((delim, strip_tabs)) = st.heredocs.first() {
+            let cmp = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if cmp == delim {
+                st.heredocs.remove(0);
+            }
+            at_top = false;
+        } else if st.in_function() {
+            if !scan_code_line(line, &mut st) {
+                scan_uncertain = true;
+                break;
+            }
+            at_top = false;
+        } else {
+            let trimmed = line.trim_start();
+            if waiting_brace && !trimmed.is_empty() && !trimmed.starts_with('#') {
+                waiting_brace = false;
+                if trimmed.starts_with('{') {
+                    if !scan_code_line(trimmed, &mut st) {
+                        scan_uncertain = true;
+                        break;
+                    }
+                    at_top = false;
+                } else {
+                    scan_uncertain = true;
+                    break;
+                }
+            } else if !trimmed.starts_with("alias ") && !trimmed.starts_with('#') {
+                if let Some((_, brace_pos)) = parse_func_header(trimmed) {
+                    if let Some(pos) = brace_pos {
+                        if !scan_code_line(&trimmed[pos..], &mut st) {
+                            scan_uncertain = true;
+                            break;
+                        }
+                    } else {
+                        waiting_brace = true;
+                    }
+                } else if trimmed.starts_with("function ") {
+                    scan_uncertain = true;
+                    break;
+                }
+            }
+        }
+        if !at_top {
+            continue;
+        }
         if let Some(r) = line.strip_prefix("alias -- ") {
             if let Some(eq) = r.find('=') {
                 let name = &r[..eq];
@@ -951,6 +1063,13 @@ fn build_index(text: &str, home: &str) -> Index {
                     idx.funcs.push_str(name);
                     idx.funcs.push(' ');
                 }
+            }
+        } else if let Some((name, _)) = parse_func_header(line.trim_start()) {
+            idx.names.push_str(name);
+            idx.names.push('\n');
+            if !idx.has_func(name) {
+                idx.funcs.push_str(name);
+                idx.funcs.push(' ');
             }
         } else if let Some((name, _)) = guard::encoded_function(line) {
             idx.names.push_str(&name);
@@ -986,26 +1105,60 @@ fn build_index(text: &str, home: &str) -> Index {
             }
         }
     }
+    if waiting_brace || !st.is_clean() {
+        scan_uncertain = true;
+    }
+    let env_check = check_snapshot_env(text);
+    if scan_uncertain || env_check.uncertain {
+        idx.ok = false;
+        idx.soft = String::from(" ");
+        idx.funcs = String::from(" ");
+        idx.claude = None;
+        collect_all_names_conservatively(text, &mut idx.names);
+        return idx;
+    }
     // how many definitions a name has
     let count = |name: &str| idx.names.split('\n').filter(|n| *n == name).count();
     // `grep`: the function that rush knows, and no other definition but one soft alias
     let aliases = soft.iter().filter(|n| **n == "grep").count();
-    // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then
-    let mut programs = known_grep_function(text, home)
-        .filter(|_| aliases <= 1 && count("grep") == aliases + 1 && !sets_pipefail(text));
+    let raw_grep = known_grep_function(text, home);
+    let raw_find = if idx.has_func("find") && count("find") == 1 {
+        crate::agent_find::programs(text, home)
+    } else {
+        None
+    };
+    // rush does not apply `pipefail` from the snapshot, so it must not take `grep` then.
+    // `function grep` calls `printf` for guard/skip messages, so fall back if `printf`
+    // is redefined or an unsafe top-level command / uncertain function boundary exists.
+    let matched_grep = raw_grep.filter(|_| {
+        aliases <= 1
+            && count("grep") == aliases + 1
+            && !env_check.grep_unsafe
+            && !sets_pipefail(text)
+    });
+    let mut programs = matched_grep.as_ref().map(|(p, _)| p.clone());
     let soft: Vec<&str> = soft.into_iter().filter(|n| count(n) == 1).collect();
-    if programs.is_some() {
+    if let Some((_, ver)) = matched_grep {
         idx.soft.push_str("grep() ");
+        if ver.opt_guard {
+            idx.soft.push_str("grep(opt-guard) ");
+        }
         // Claude Code removes the alias before it defines the function
         if aliases == 1 && !removes_grep_alias(text) {
             idx.soft.push_str("grep-alias ");
         }
     }
-    if idx.has_func("find") && count("find") == 1 {
-        if let Some(paths) = crate::agent_find::programs(text, home) {
-            if programs.as_ref().is_none_or(|p| p == &paths) {
-                programs = Some(paths);
+    let mut find_reject_prune_delete = false;
+    // `function find` calls `echo` / `printf` for messages and joins `$*` using `IFS`.
+    if !env_check.find_unsafe {
+        if let Some(matched) = raw_find {
+            if programs.as_ref().is_none_or(|p| p == &matched.paths) {
+                programs = Some(matched.paths);
+                find_reject_prune_delete = matched.reject_prune_delete;
                 idx.soft.push_str("find() ");
+                if matched.reject_prune_delete {
+                    idx.soft.push_str("find(prune-delete) ");
+                }
             }
         }
     }
@@ -1013,6 +1166,7 @@ fn build_index(text: &str, home: &str) -> Index {
         std::rc::Rc::new(crate::agent_find::Programs {
             paths,
             home: home.to_owned(),
+            reject_prune_delete: find_reject_prune_delete,
         })
     });
     for name in soft {
@@ -1099,7 +1253,7 @@ fn load_index(snapshot: &str) -> Index {
         .filter(|h| !h.contains('\n'))
         .unwrap_or_default();
     let stamp = format!(
-        "rush-agent-index 12 {} {} {} {} {} {home}",
+        "rush-agent-index 20 {} {} {} {} {} {home}",
         st.st_dev, st.st_ino, st.st_mtime, st.st_mtime_nsec, st.st_size
     );
     let base = snapshot.rsplit('/').next().unwrap_or("snapshot");
@@ -1149,6 +1303,7 @@ fn load_index(snapshot: &str) -> Index {
                                     std::rc::Rc::new(crate::agent_find::Programs {
                                         paths: [first.to_string(), second.to_string()],
                                         home,
+                                        reject_prune_delete: soft.contains(" find(prune-delete) "),
                                     })
                                 }),
                                 extended_glob: gb[0] == b'1',
@@ -1223,11 +1378,21 @@ fn load_index(snapshot: &str) -> Index {
 /// The flags that the function gives to ugrep.
 const UGREP_FLAGS: &str = " -G --ignore-files --hidden -I --encoding=UTF-8 --exclude-dir=.git --exclude-dir=.svn --exclude-dir=.hg --exclude-dir=.bzr --exclude-dir=.jj --exclude-dir=.sl ${1+\"$@\"}";
 
+/// Verified Claude Code `function grep` metadata held in `ShellOpts`.
+#[derive(Clone)]
+pub(crate) struct GrepFn {
+    pub zsh: String,
+    pub snapshot: String,
+    pub alias: bool,
+    pub opt_guard: bool,
+}
+
 /// One verified Claude Code snapshot `function grep` version backed by a fixture in `tests/fixtures/`.
 pub struct KnownGrepVersion {
     pub version: &'static str,
     pub hash: u64,
     pub fixture: &'static str,
+    pub opt_guard: bool,
 }
 
 /// Known Claude Code `function grep` hashes (Issue 003c). Unknown versions never guess:
@@ -1237,11 +1402,19 @@ pub const KNOWN_GREP_VERSIONS: &[KnownGrepVersion] = &[
         version: "2.1.346",
         hash: 0x9e5d_d834_82bf_c69a,
         fixture: "tests/fixtures/claude_grep_function_v2.1.346.txt",
+        opt_guard: false,
     },
     KnownGrepVersion {
         version: "2.1.350",
         hash: 0x5d88_cd35_3ff7_91a3,
         fixture: "tests/fixtures/claude_grep_function_v2.1.350.txt",
+        opt_guard: false,
+    },
+    KnownGrepVersion {
+        version: "2.1.358",
+        hash: 0x64b2_f58f_0b9d_8778,
+        fixture: "tests/fixtures/claude_grep_function_v2.1.358.txt",
+        opt_guard: true,
     },
 ];
 
@@ -1251,18 +1424,45 @@ fn lookup_grep_version(hash: u64) -> Option<&'static KnownGrepVersion> {
 
 /// The hash of the lines of the function, from `function grep {` to `}`. The path of the
 /// `claude` program and the home directory are not part of it.
+///
+/// Only the exact tested program word from each `-x` branch may be normalized on the
+/// corresponding `ugrep` lines; any extra option, reordered flag, swapped program, or
+/// extra `-x` branch fails verification and returns `None`.
 fn grep_function_hash(body: &[&str], home: &str) -> Option<u64> {
     let cut = home.rfind('/').filter(|i| *i > 0 && *i + 1 < home.len())?;
     let (parent, base) = (&home[..cut], format!("{}/", &home[cut..]));
+    let mut tested: [Option<&str>; 2] = [None, None];
+    let mut branch: Option<usize> = None;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for line in body {
-        let norm = if (line.starts_with("  if [[ -x ") || line.starts_with("  elif [[ -x "))
-            && line.ends_with(" ]]; then")
-        {
+        let norm = if let Some(rest) = line.strip_prefix("  if [[ -x ") {
+            let word = rest.strip_suffix(" ]]; then")?;
+            if tested[0].is_some() || tested[1].is_some() {
+                return None;
+            }
+            if !unquote_value(word).is_some_and(|p| p.starts_with('/')) {
+                return None;
+            }
+            tested[0] = Some(word);
+            branch = Some(0);
+            "X".to_string()
+        } else if let Some(rest) = line.strip_prefix("  elif [[ -x ") {
+            let word = rest.strip_suffix(" ]]; then")?;
+            if tested[0].is_none() || tested[1].is_some() {
+                return None;
+            }
+            if !unquote_value(word).is_some_and(|p| p.starts_with('/')) {
+                return None;
+            }
+            tested[1] = Some(word);
+            branch = Some(1);
             "X".to_string()
         } else if let Some(u) = line.find("ugrep ") {
+            let expected = tested[branch?]?;
             match line.find(UGREP_FLAGS) {
-                Some(f) if f > u => format!("{}@{}", &line[..u + 6], &line[f..]),
+                Some(f) if f > u + 6 && &line[u + 6..f] == expected => {
+                    format!("{}@{}", &line[..u + 6], &line[f..])
+                }
                 _ => return None,
             }
         } else if line.contains("ugrep") {
@@ -1275,6 +1475,9 @@ fn grep_function_hash(body: &[&str], home: &str) -> Option<u64> {
         for b in norm.bytes().chain(std::iter::once(b'\n')) {
             h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
         }
+    }
+    if tested[0].is_none() || tested[1].is_none() {
+        return None;
     }
     Some(h)
 }
@@ -1291,7 +1494,7 @@ fn tested_program(line: &str) -> Option<String> {
 
 /// The programs that `function grep` tests, if the snapshot has one such function and it
 /// is the one that rush knows.
-fn known_grep_function(text: &str, home: &str) -> Option<[String; 2]> {
+fn known_grep_function(text: &str, home: &str) -> Option<([String; 2], &'static KnownGrepVersion)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut starts = lines
         .iter()
@@ -1304,23 +1507,80 @@ fn known_grep_function(text: &str, home: &str) -> Option<[String; 2]> {
     };
     let len = lines[start..].iter().position(|l| *l == "}")?;
     let body = &lines[start..=start + len];
-    grep_function_hash(body, home).and_then(lookup_grep_version)?;
+    let ver = grep_function_hash(body, home).and_then(lookup_grep_version)?;
     let mut programs = body.iter().filter_map(|l| tested_program(l));
-    Some([programs.next()?, programs.next()?])
+    Some(([programs.next()?, programs.next()?], ver))
 }
 
-/// Check a snapshot file's `function grep` hash against `KNOWN_GREP_VERSIONS`.
-pub(crate) fn grep_hash_check(snapshot: &str) -> Option<(u64, bool)> {
+/// Fallback hash for diagnostics (`rush agent status` and `--agent-grep-hash`) when a
+/// snapshot contains `function grep { ... }` that fails strict verification.
+/// Never consulted for runtime routing and never treated as a known version.
+fn grep_diagnostic_hash(body: &[&str], home: &str) -> u64 {
+    let home_norm = home
+        .rfind('/')
+        .filter(|i| *i > 0 && *i + 1 < home.len())
+        .map(|cut| (&home[..cut], format!("{}/", &home[cut..])));
+    // Domain-separated FNV-1a seed so unverified diagnostic hashes stay distinct
+    // from strict verified hashes.
+    let mut h: u64 = 0xaf63_dc4c_8601_ec8c;
+    for line in body {
+        let norm = match &home_norm {
+            Some((parent, base)) => line
+                .replace(home, "~")
+                .replace(base.as_str(), "&/")
+                .replace(parent, "^"),
+            None => (*line).to_string(),
+        };
+        for b in norm.bytes().chain(std::iter::once(b'\n')) {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Result of inspecting a snapshot's `function grep` block for diagnostics.
+///
+/// Only `Known` and `UnknownStrict` come from a unique `function grep { ... }` that
+/// passed strict verification (`grep_function_hash`). `DiagnosticOnly` is computed
+/// strictly for operator visibility and must never be registered in `KNOWN_GREP_VERSIONS`
+/// or consulted for runtime routing.
+#[derive(Clone, Copy)]
+pub(crate) enum GrepHashStatus {
+    Known(u64, &'static KnownGrepVersion),
+    UnknownStrict(u64),
+    DiagnosticOnly(u64),
+}
+
+fn grep_hash_status(snapshot: &str) -> Option<GrepHashStatus> {
     let (data, _) = read_file(snapshot, false)?;
     let text = String::from_utf8_lossy(&data).into_owned();
     let home = std::env::var("HOME").unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines.iter().position(|l| *l == "function grep {")?;
-    let hash = lines[start..]
+    let mut starts = lines
         .iter()
-        .position(|l| *l == "}")
-        .and_then(|len| grep_function_hash(&lines[start..=start + len], &home))?;
-    Some((hash, lookup_grep_version(hash).is_some()))
+        .enumerate()
+        .filter(|(_, l)| **l == "function grep {")
+        .map(|(i, _)| i);
+    let start = starts.next()?;
+    let unique = starts.next().is_none();
+    let len = lines[start..].iter().position(|l| *l == "}")?;
+    let body = &lines[start..=start + len];
+    if unique {
+        if let Some(h) = grep_function_hash(body, &home) {
+            return Some(match lookup_grep_version(h) {
+                Some(v) => GrepHashStatus::Known(h, v),
+                None => GrepHashStatus::UnknownStrict(h),
+            });
+        }
+    }
+    Some(GrepHashStatus::DiagnosticOnly(grep_diagnostic_hash(
+        body, &home,
+    )))
+}
+
+/// Check a snapshot file's `function grep` hash against `KNOWN_GREP_VERSIONS`.
+pub(crate) fn grep_hash_check(snapshot: &str) -> Option<GrepHashStatus> {
+    grep_hash_status(snapshot)
 }
 
 /// Locate the most recently modified `~/.claude/shell-snapshots/snapshot-zsh-*.sh`.
@@ -1348,15 +1608,31 @@ pub(crate) fn latest_claude_snapshot() -> Option<std::path::PathBuf> {
 }
 
 /// Prints the hash of the `function grep` of a snapshot: `rush --agent-grep-hash <snapshot>`.
-/// Add verified hashes and their versioned fixtures to `KNOWN_GREP_VERSIONS`.
+/// Only strict candidate hashes may be registered with versioned fixtures in `KNOWN_GREP_VERSIONS`.
 pub fn print_grep_hash(snapshot: &str) -> i32 {
-    match grep_hash_check(snapshot) {
-        Some((h, _)) => {
-            let status = match lookup_grep_version(h) {
-                Some(v) => format!("known ({}, {})", v.version, v.fixture),
-                None => "function not known".to_string(),
-            };
-            sys::write_all(1, format!("{h:#018x} {status}\n").as_bytes());
+    match grep_hash_status(snapshot) {
+        Some(GrepHashStatus::Known(h, v)) => {
+            sys::write_all(
+                1,
+                format!("{h:#018x} known ({}, {})\n", v.version, v.fixture).as_bytes(),
+            );
+            0
+        }
+        Some(GrepHashStatus::UnknownStrict(h)) => {
+            sys::write_all(
+                1,
+                format!("{h:#018x} function not known: strict candidate\n").as_bytes(),
+            );
+            0
+        }
+        Some(GrepHashStatus::DiagnosticOnly(h)) => {
+            sys::write_all(
+                1,
+                format!(
+                    "{h:#018x} function not known: diagnostic only; not eligible for KNOWN_GREP_VERSIONS\n"
+                )
+                .as_bytes(),
+            );
             0
         }
         None => 1,
@@ -1596,10 +1872,76 @@ impl GrepArgs<'_> {
     }
 }
 
+/// Arguments that Claude Code's `function grep` forwards to `command grep` instead of ugrep.
+/// `v358` enables the 5 patterns newly added in Claude Code 2.1.358.
+fn matches_command_grep_case(a: &str, v358: bool) -> bool {
+    if matches!(a, "--null" | "--null-data") || a.starts_with("---") || a.starts_with("-@") {
+        return true;
+    }
+    let Some(rest) = a.strip_prefix('-') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    if let Some(first) = chars.next() {
+        if matches!(first, 'Z' | 'z') || (first != '-' && chars.as_str().contains(['Z', 'z'])) {
+            return true;
+        }
+    }
+    if v358
+        && (rest.ends_with("-decompress")
+            || rest.ends_with("-fuzzy")
+            || rest.contains("-fuzzy=")
+            || rest.ends_with("-hexdump")
+            || rest.contains("-hexdump="))
+    {
+        return true;
+    }
+    rest.contains("-filter")
+        || rest.contains("-pager")
+        || rest.contains("-view")
+        || rest.contains("-format-open")
+        || rest.contains("-config")
+        || rest.contains("-save-config")
+}
+
+/// Claude Code 2.1.358's option-vs-filename collision guard.
+/// Returns the first offending argument that matches an entry in `.` before an effective `--`.
+pub(crate) fn grep_opt_guard_collision<'a>(args: &[&'a str]) -> Option<&'a str> {
+    grep_opt_guard_collision_in(std::path::Path::new("."), args)
+}
+
+fn grep_opt_guard_collision_in<'a>(dir: &std::path::Path, args: &[&'a str]) -> Option<&'a str> {
+    let mut s_is_y = true;
+    for &arg in args {
+        if s_is_y && arg == "--" {
+            break;
+        }
+        if !s_is_y && arg == "--" {
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-').filter(|r| !r.is_empty()) {
+            let head = arg.split('/').next().unwrap_or(arg);
+            let check = dir.join(head);
+            let check_s = check.to_string_lossy();
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::lstat(sys::plain(&check_s).as_ptr(), &mut st) } == 0 {
+                return Some(arg);
+            }
+            s_is_y = !rest.bytes().any(|b| !b"EFGHLPRchilnoqrsvwx".contains(&b));
+        } else {
+            s_is_y = true;
+        }
+    }
+    None
+}
+
 /// `grep [flags] pattern [files]`, with `--include`, `--exclude` and `--exclude-dir` at
 /// any place, and flags from a list: no group of flags for which the two programs do not
 /// print the same.
-fn grep_args<'a>(args: &[&'a str]) -> Option<GrepArgs<'a>> {
+fn grep_args<'a>(args: &[&'a str], v358: bool) -> Option<GrepArgs<'a>> {
+    if v358 && args.iter().any(|a| matches_command_grep_case(a, true)) {
+        return None;
+    }
     let mut a_ = GrepArgs {
         flags: String::new(),
         flag_args: Vec::new(),
@@ -1726,8 +2068,8 @@ impl GrepForm<'_> {
 }
 
 /// `grep [flags] pattern [file]`.
-fn grep_form<'a>(args: &[&'a str]) -> Option<GrepForm<'a>> {
-    let a = grep_args(args)?;
+fn grep_form<'a>(args: &[&'a str], v358: bool) -> Option<GrepForm<'a>> {
+    let a = grep_args(args, v358)?;
     if a.operands.len() > 1 || a.filtered() || a.recursive() || a.has('L') {
         return None;
     }
@@ -1762,6 +2104,26 @@ fn search_ok(a: &GrepArgs) -> bool {
         .iter()
         .any(|f| f.starts_with('-') || f.contains(['$', '^']))
         || a.pattern_args.iter().any(|p| p.starts_with("-e^"))
+    {
+        return false;
+    }
+    // Recursive/filtered searches forwarded to BSD `command grep` ignore `.gitignore`,
+    // which diverges from ugrep/agent_grep (e.g. `grep -r -efoo-filter sub`).
+    if (a.recursive() || a.filtered())
+        && (a
+            .flag_args
+            .iter()
+            .chain(&a.pattern_args)
+            .any(|arg| matches_command_grep_case(arg, false))
+            || a.include
+                .iter()
+                .any(|g| matches_command_grep_case(&format!("--include={g}"), false))
+            || a.exclude
+                .iter()
+                .any(|g| matches_command_grep_case(&format!("--exclude={g}"), false))
+            || a.exclude_dir
+                .iter()
+                .any(|g| matches_command_grep_case(&format!("--exclude-dir={g}"), false)))
     {
         return false;
     }
@@ -1825,8 +2187,8 @@ fn literal_args(args: &[Option<String>]) -> Option<Vec<&str>> {
 
 /// `grep [flags] pattern file`, with a file for which rush can run the search itself.
 /// Returns the already-read file bytes so callers do not read the file twice.
-fn grep_one_file(args: &[&str]) -> Option<Vec<u8>> {
-    let form = grep_form(args)?;
+fn grep_one_file(args: &[&str], v358: bool) -> Option<Vec<u8>> {
+    let form = grep_form(args, v358)?;
     let file = form.file?;
     // the function reads some names as flags, and gives others to `command grep`
     if file.is_empty() || file.starts_with('-') || file.contains(['$', '^', '\n']) {
@@ -1871,8 +2233,8 @@ pub(crate) struct GrepStdin {
 }
 
 impl GrepStdin {
-    pub(crate) fn new(words: &[&str]) -> Option<Self> {
-        let form = grep_form(words)?;
+    pub(crate) fn new(words: &[&str], v358: bool) -> Option<Self> {
+        let form = grep_form(words, v358)?;
         if form.file.is_some()
             || (form.has('c') && form.has('q'))
             || word_of_many_lengths(form.has('w'), form.has('F'), form.pattern)
@@ -1906,9 +2268,9 @@ impl GrepStdin {
     }
 }
 
-fn grep_stdin_form(args: &[Option<String>]) -> bool {
+fn grep_stdin_form(args: &[Option<String>], v358: bool) -> bool {
     literal_args(args)
-        .and_then(|a| GrepStdin::new(&a))
+        .and_then(|a| GrepStdin::new(&a, v358))
         .is_some()
 }
 
@@ -1967,8 +2329,14 @@ pub(crate) fn input_fd(data: &[u8]) -> Option<i32> {
 }
 
 /// A `grep` runs, and the snapshot has the function of Claude Code (`Check` let the
-/// command through). `alias`: the alias of `grep` is in force too.
-pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> GrepRun {
+/// command through). `alias`: the alias of `grep` is in force too. `opt_guard`:
+/// Claude Code 2.1.358's option-vs-filename collision check is active.
+pub fn grep_run(
+    args: &[String],
+    alias: bool,
+    opt_guard: bool,
+    child: &mut agent_grep::Child,
+) -> GrepRun {
     let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
     let zsh = |why: &str| {
         trace("grep", &format!("zsh: {why}"));
@@ -1977,16 +2345,27 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
     if words.iter().any(|w| raw::has(w)) {
         return zsh("an argument is not UTF-8");
     }
-    let mut a = match grep_args(&words) {
+    if opt_guard {
+        if alias {
+            return zsh("the alias of `grep' with option guard");
+        }
+        if let Some(bad) = grep_opt_guard_collision(&words) {
+            sys::err_raw(&format!(
+                "grep: {bad}: not run: a file here has the name of this option; put ./ before file names (./* for *), or spell the option another way"
+            ));
+            return GrepRun::Ran(2);
+        }
+    }
+    let mut a = match grep_args(&words, opt_guard) {
         Some(a) => a,
         None => return zsh("the flags"),
     };
     let single = !a.recursive() && !a.filtered() && !a.has('L');
     if single && a.operands.is_empty() {
-        return grep_stdin(&words);
+        return grep_stdin(&words, opt_guard);
     }
     if single && a.operands.len() == 1 {
-        if let Some(data) = grep_one_file(&words) {
+        if let Some(data) = grep_one_file(&words, opt_guard) {
             // ugrep does not search its own output, and a closed output changes its status
             return match agent_grep::own_output(a.operands[0]) {
                 Ok(false) => {
@@ -2025,7 +2404,9 @@ pub fn grep_run(args: &[String], alias: bool, child: &mut agent_grep::Child) -> 
     if std::env::var_os("GREP_OPTIONS").is_some() {
         return zsh("GREP_OPTIONS");
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent_grep::run(&a, child))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        agent_grep::run(&a, opt_guard, child)
+    })) {
         Ok(Ok(status)) => GrepRun::Ran(status),
         Ok(Err(why)) => zsh(why),
         Err(_) => zsh("internal panic in agent_grep"),
@@ -2046,8 +2427,8 @@ fn null_output() -> bool {
 
 /// A search of standard input: rush reads the input first, because the two programs
 /// print the same only for text. For other input zsh runs the function.
-fn grep_stdin(words: &[&str]) -> GrepRun {
-    let Some(form) = GrepStdin::new(words) else {
+fn grep_stdin(words: &[&str], v358: bool) -> GrepRun {
+    let Some(form) = GrepStdin::new(words, v358) else {
         trace("grep", "zsh: a form that rush does not take");
         return GrepRun::Zsh(None);
     };
@@ -2276,6 +2657,1513 @@ fn sets_pipefail(text: &str) -> bool {
             l.split(|c: char| c.is_whitespace() || c == ';')
                 .any(is_pipefail)
         })
+}
+
+#[derive(Default)]
+struct SnapshotEnvCheck {
+    grep_unsafe: bool,
+    find_unsafe: bool,
+    uncertain: bool,
+}
+
+fn contains_standalone_word(line: &str, word: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = line.as_bytes();
+    let w = word.as_bytes();
+    bytes.len() >= w.len()
+        && line.match_indices(word).any(|(i, _)| {
+            let before_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let after = i + w.len();
+            let after_ok = after == bytes.len() || !is_ident(bytes[after]);
+            before_ok && after_ok
+        })
+}
+
+/// Extract the name from a top-level function header and the byte offset of its `{` if present.
+fn parse_func_header(trimmed: &str) -> Option<(&str, Option<usize>)> {
+    if let Some(rest) = trimmed.strip_prefix("function ") {
+        let rest = rest.trim_start();
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '(' | '{'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if name.is_empty() || name.contains(['\'', '"', '$', '=']) {
+            return None;
+        }
+        let brace = rest[name_end..].find('{').map(|i| {
+            let base = trimmed.len() - rest.len();
+            base + name_end + i
+        });
+        return Some((name, brace));
+    }
+    if let Some(paren) = trimmed.find("()") {
+        let before = trimmed[..paren].trim_end();
+        if !before.is_empty()
+            && !before.contains(|c: char| {
+                c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '=' | ';' | '|' | '&' | '#')
+            })
+        {
+            let after = trimmed[paren + 2..].trim_start();
+            if after.is_empty() {
+                return Some((before, None));
+            }
+            if after.starts_with('{') {
+                let brace = trimmed[paren + 2..].find('{').map(|i| paren + 2 + i);
+                return Some((before, brace));
+            }
+        }
+    }
+    None
+}
+
+/// Extract a heredoc delimiter after `<<` (excluding `<<<`). Returns `None` if dynamic/uncertain.
+fn parse_heredoc_delim(rest: &[u8]) -> Option<(String, bool, usize)> {
+    let mut i = 0;
+    let mut strip_tabs = false;
+    if i < rest.len() && rest[i] == b'-' {
+        strip_tabs = true;
+        i += 1;
+    }
+    while i < rest.len() && matches!(rest[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= rest.len() {
+        return None;
+    }
+    let delim = if rest[i] == b'\'' || rest[i] == b'"' {
+        let q = rest[i];
+        i += 1;
+        let start = i;
+        while i < rest.len() && rest[i] != q {
+            i += 1;
+        }
+        if i >= rest.len() {
+            return None;
+        }
+        let d = String::from_utf8(rest[start..i].to_vec()).ok()?;
+        i += 1;
+        d
+    } else {
+        let mut d = Vec::new();
+        while i < rest.len() && !matches!(rest[i], b' ' | b'\t' | b';' | b'&' | b'|' | b')' | b'>')
+        {
+            if rest[i] == b'\\' {
+                if i + 1 >= rest.len() {
+                    return None;
+                }
+                i += 1;
+                d.push(rest[i]);
+                i += 1;
+                continue;
+            }
+            if matches!(rest[i], b'$' | b'`') {
+                return None;
+            }
+            d.push(rest[i]);
+            i += 1;
+        }
+        String::from_utf8(d).ok()?
+    };
+    if delim.is_empty() {
+        return None;
+    }
+    Some((delim, strip_tabs, i))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanCtx {
+    /// Function or compound body `{ ... }`.
+    Brace,
+    /// Double-quoted string `"..."` (allows `$(...)`, `${...}`, `` `...` ``).
+    DoubleQuote,
+    /// Parameter expansion `${...}` (`#` is never a comment, `<<` is never a heredoc).
+    Param,
+    /// Command substitution `$(...)` with nested unquoted parenthesis depth.
+    CmdSubst(usize),
+    /// Arithmetic expansion `$((...))` or command `((...))` (`<<` is shift, `#` is not comment).
+    Arith(usize),
+    /// Backtick command substitution `` `...` ``.
+    Backtick,
+    /// Single-quoted string `'...'` (literal until `'`).
+    SingleQuote,
+    /// ANSI-C quoted string `$'...'` (`\` escapes next byte).
+    DollarSingleQuote,
+    /// Conditional expression `[[ ... ]]` (`{`/`}` are pattern chars, `#` is not comment, `<<` is not heredoc).
+    Cond,
+    /// Between `case` and `in` (tracks whether the subject word has been seen).
+    CaseWord(bool),
+    /// Inside a `case` pattern list before `)` (or `esac`).
+    CasePattern { started: bool, depth: usize },
+    /// Inside a `case` arm body after `)` until `;;`, `;&`, `;|`, or `esac`.
+    CaseBody,
+}
+
+#[derive(Default)]
+struct ScanState {
+    stack: Vec<ScanCtx>,
+    heredocs: Vec<(String, bool)>,
+    pending_escape: bool,
+}
+
+impl ScanState {
+    fn in_function(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    fn is_clean(&self) -> bool {
+        self.stack.is_empty() && self.heredocs.is_empty() && !self.pending_escape
+    }
+
+    fn in_param_or_arith(&self) -> bool {
+        matches!(self.stack.last(), Some(ScanCtx::Param | ScanCtx::Arith(_)))
+    }
+}
+
+fn is_word_delim(b: Option<u8>) -> bool {
+    match b {
+        None => true,
+        Some(c) => matches!(
+            c,
+            b' ' | b'\t' | b';' | b'&' | b'|' | b')' | b'>' | b'<' | b'}'
+        ),
+    }
+}
+
+fn is_keyword_end(b: &[u8], end: usize) -> bool {
+    end >= b.len()
+        || matches!(
+            b[end],
+            b' ' | b'\t' | b';' | b'&' | b'|' | b')' | b'}' | b'#'
+        )
+}
+
+/// Skip a bracket character class `[...]` inside a `case` pattern so `)` inside `[)]`
+/// does not terminate the pattern. Returns `None` if unclosed on this line (e.g. literal `[`).
+fn skip_bracket_expr(b: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if j < b.len() && matches!(b[j], b'^' | b'!') {
+        j += 1;
+    }
+    if j < b.len() && b[j] == b']' {
+        j += 1;
+    }
+    while j < b.len() {
+        if b[j] == b'\\' && j + 1 < b.len() {
+            j += 2;
+            continue;
+        }
+        if b[j] == b'[' && j + 1 < b.len() && matches!(b[j + 1], b':' | b'.' | b'=') {
+            let kind = b[j + 1];
+            j += 2;
+            while j + 1 < b.len() && !(b[j] == kind && b[j + 1] == b']') {
+                j += 1;
+            }
+            if j + 1 < b.len() {
+                j += 2;
+                continue;
+            }
+            return None;
+        }
+        if b[j] == b']' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Skip a single-word balanced brace expansion/argument (e.g. `{}`, `{a,b}`, `{1..10}`,
+/// `{0..$(( ${#msgs} - 1 ))}`, `{-i,--ignore-case}`) at non-command position.
+/// Returns `None` if `{` is followed by unquoted whitespace/separators or unbalanced on this
+/// line (e.g. `echo {` or `repeat 2 { ... }`).
+fn skip_brace_expansion(b: &[u8], start: usize) -> Option<usize> {
+    if b.get(start) != Some(&b'{') {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Inner {
+        Brace,
+        SingleQuote,
+        DollarSingleQuote,
+        DoubleQuote,
+        Param,
+        CmdSubst(usize),
+        Arith(usize),
+        Backtick,
+    }
+    let mut stack = vec![Inner::Brace];
+    let mut j = start + 1;
+    while j < b.len() {
+        let c = b[j];
+        match stack.last().copied() {
+            Some(Inner::SingleQuote) => {
+                if c == b'\'' {
+                    stack.pop();
+                }
+                j += 1;
+            }
+            Some(Inner::DollarSingleQuote) => {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'\'' {
+                    stack.pop();
+                }
+                j += 1;
+            }
+            Some(Inner::DoubleQuote) => {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    stack.pop();
+                    j += 1;
+                } else if c == b'$' && j + 1 < b.len() {
+                    if b[j + 1] == b'{' {
+                        stack.push(Inner::Param);
+                        j += 2;
+                    } else if b[j + 1] == b'(' {
+                        if j + 2 < b.len() && b[j + 2] == b'(' {
+                            stack.push(Inner::Arith(0));
+                            j += 3;
+                        } else {
+                            stack.push(Inner::CmdSubst(0));
+                            j += 2;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                } else if c == b'`' {
+                    stack.push(Inner::Backtick);
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(Inner::Backtick) => {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'`' {
+                    stack.pop();
+                } else if c == b'\'' {
+                    stack.push(Inner::SingleQuote);
+                } else if c == b'"' {
+                    stack.push(Inner::DoubleQuote);
+                }
+                j += 1;
+            }
+            Some(Inner::Arith(p)) => {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'\'' {
+                    stack.push(Inner::SingleQuote);
+                    j += 1;
+                } else if c == b'"' {
+                    stack.push(Inner::DoubleQuote);
+                    j += 1;
+                } else if c == b'$' && j + 1 < b.len() && b[j + 1] == b'{' {
+                    stack.push(Inner::Param);
+                    j += 2;
+                } else if c == b'$' && j + 1 < b.len() && b[j + 1] == b'(' {
+                    if j + 2 < b.len() && b[j + 2] == b'(' {
+                        stack.push(Inner::Arith(0));
+                        j += 3;
+                    } else {
+                        stack.push(Inner::CmdSubst(0));
+                        j += 2;
+                    }
+                } else if c == b'(' {
+                    if let Some(Inner::Arith(n)) = stack.last_mut() {
+                        *n += 1;
+                    }
+                    j += 1;
+                } else if c == b')' {
+                    if p > 0 {
+                        if let Some(Inner::Arith(n)) = stack.last_mut() {
+                            *n -= 1;
+                        }
+                        j += 1;
+                    } else if j + 1 < b.len() && b[j + 1] == b')' {
+                        stack.pop();
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            Some(Inner::CmdSubst(p)) => {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'\'' {
+                    stack.push(Inner::SingleQuote);
+                    j += 1;
+                } else if c == b'"' {
+                    stack.push(Inner::DoubleQuote);
+                    j += 1;
+                } else if c == b'`' {
+                    stack.push(Inner::Backtick);
+                    j += 1;
+                } else if c == b'$' && j + 1 < b.len() && b[j + 1] == b'\'' {
+                    stack.push(Inner::DollarSingleQuote);
+                    j += 2;
+                } else if c == b'$' && j + 1 < b.len() && b[j + 1] == b'{' {
+                    stack.push(Inner::Param);
+                    j += 2;
+                } else if c == b'$' && j + 1 < b.len() && b[j + 1] == b'(' {
+                    if j + 2 < b.len() && b[j + 2] == b'(' {
+                        stack.push(Inner::Arith(0));
+                        j += 3;
+                    } else {
+                        stack.push(Inner::CmdSubst(0));
+                        j += 2;
+                    }
+                } else if c == b'(' {
+                    if let Some(Inner::CmdSubst(n)) = stack.last_mut() {
+                        *n += 1;
+                    }
+                    j += 1;
+                } else if c == b')' {
+                    if p > 0 {
+                        if let Some(Inner::CmdSubst(n)) = stack.last_mut() {
+                            *n -= 1;
+                        }
+                    } else {
+                        stack.pop();
+                    }
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(Inner::Param) => {
+                let in_dq = stack.iter().rev().any(|x| *x == Inner::DoubleQuote);
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'$' && j + 1 < b.len() {
+                    if b[j + 1] == b'\'' {
+                        stack.push(Inner::DollarSingleQuote);
+                        j += 2;
+                    } else if b[j + 1] == b'{' {
+                        stack.push(Inner::Param);
+                        j += 2;
+                    } else if b[j + 1] == b'(' {
+                        if j + 2 < b.len() && b[j + 2] == b'(' {
+                            stack.push(Inner::Arith(0));
+                            j += 3;
+                        } else {
+                            stack.push(Inner::CmdSubst(0));
+                            j += 2;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                } else if c == b'\'' && !in_dq {
+                    stack.push(Inner::SingleQuote);
+                    j += 1;
+                } else if c == b'"' {
+                    stack.push(Inner::DoubleQuote);
+                    j += 1;
+                } else if c == b'`' {
+                    stack.push(Inner::Backtick);
+                    j += 1;
+                } else if c == b'{' && !in_dq {
+                    stack.push(Inner::Param);
+                    j += 1;
+                } else if c == b'}' {
+                    stack.pop();
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(Inner::Brace) => {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == b'$' && j + 1 < b.len() {
+                    if b[j + 1] == b'\'' {
+                        stack.push(Inner::DollarSingleQuote);
+                        j += 2;
+                        continue;
+                    } else if b[j + 1] == b'{' {
+                        stack.push(Inner::Param);
+                        j += 2;
+                        continue;
+                    } else if b[j + 1] == b'(' {
+                        if j + 2 < b.len() && b[j + 2] == b'(' {
+                            stack.push(Inner::Arith(0));
+                            j += 3;
+                        } else {
+                            stack.push(Inner::CmdSubst(0));
+                            j += 2;
+                        }
+                        continue;
+                    }
+                }
+                match c {
+                    b'\'' => {
+                        stack.push(Inner::SingleQuote);
+                        j += 1;
+                    }
+                    b'"' => {
+                        stack.push(Inner::DoubleQuote);
+                        j += 1;
+                    }
+                    b'`' => {
+                        stack.push(Inner::Backtick);
+                        j += 1;
+                    }
+                    b' ' | b'\t' | b';' | b'&' | b'|' | b'\n' | b'\r' => {
+                        return None;
+                    }
+                    b'{' => {
+                        stack.push(Inner::Brace);
+                        j += 1;
+                    }
+                    b'}' => {
+                        stack.pop();
+                        j += 1;
+                        if stack.is_empty() {
+                            return Some(j);
+                        }
+                    }
+                    _ => j += 1,
+                }
+            }
+            None => return Some(j),
+        }
+    }
+    None
+}
+
+fn bare_arith_closes_on_line(b: &[u8]) -> bool {
+    if b.len() < 4 || b[0] != b'(' || b[1] != b'(' {
+        return false;
+    }
+    let mut i = 2;
+    let mut p = 0usize;
+    let mut q: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        match q {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    q = None;
+                }
+            }
+            Some(b'"') => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    q = None;
+                }
+            }
+            _ => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'\'' || c == b'"' {
+                    q = Some(c);
+                } else if c == b'(' {
+                    p += 1;
+                } else if c == b')' {
+                    if p > 0 {
+                        p -= 1;
+                    } else {
+                        return i + 1 < b.len() && b[i + 1] == b')';
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scan braces, quotes, escapes, parameter/command/arithmetic expansions, `[[ ... ]]`,
+/// `case ... in ... esac`, comments, and here-doc starts on one line using an explicit
+/// nesting stack. Returns `false` if syntax is ambiguous/malformed or a here-doc
+/// delimiter cannot be determined.
+fn scan_code_line(line: &str, st: &mut ScanState) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut word_start = true;
+    let mut cmd_pos = true;
+    let mut after_close = false;
+    let mut after_brace_close = false;
+    let mut expect_func_brace = false;
+    if st.pending_escape {
+        st.pending_escape = false;
+        if b.is_empty() {
+            return true;
+        }
+        // Line continuation swallows the newline; not a fresh command start.
+        cmd_pos = false;
+    }
+    while i < b.len() {
+        let c = b[i];
+        match st.stack.last().copied() {
+            Some(ScanCtx::SingleQuote) => {
+                if c == b'\'' {
+                    st.stack.pop();
+                    word_start = false;
+                    cmd_pos = false;
+                    after_close = true;
+                }
+                i += 1;
+            }
+            Some(ScanCtx::DollarSingleQuote) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'\'' {
+                    st.stack.pop();
+                    word_start = false;
+                    cmd_pos = false;
+                    after_close = true;
+                }
+                i += 1;
+            }
+            Some(ScanCtx::DoubleQuote) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'"' {
+                    st.stack.pop();
+                    word_start = false;
+                    cmd_pos = false;
+                    after_close = true;
+                    i += 1;
+                } else if c == b'$' && i + 1 < b.len() {
+                    if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        i += 2;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst(0));
+                            word_start = true;
+                            cmd_pos = true;
+                            i += 2;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else if c == b'`' {
+                    st.stack.push(ScanCtx::Backtick);
+                    word_start = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::Arith(paren)) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'\'' {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    i += 1;
+                } else if c == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
+                    st.stack.push(ScanCtx::Param);
+                    i += 2;
+                } else if c == b'$' && i + 1 < b.len() && b[i + 1] == b'(' {
+                    if i + 2 < b.len() && b[i + 2] == b'(' {
+                        st.stack.push(ScanCtx::Arith(0));
+                        i += 3;
+                    } else {
+                        st.stack.push(ScanCtx::CmdSubst(0));
+                        word_start = true;
+                        cmd_pos = true;
+                        i += 2;
+                    }
+                } else if c == b'(' {
+                    if let Some(ScanCtx::Arith(p)) = st.stack.last_mut() {
+                        *p += 1;
+                    }
+                    i += 1;
+                } else if c == b')' {
+                    if paren > 0 {
+                        if let Some(ScanCtx::Arith(p)) = st.stack.last_mut() {
+                            *p -= 1;
+                        }
+                        i += 1;
+                    } else if i + 1 < b.len() && b[i + 1] == b')' {
+                        st.stack.pop();
+                        i += 2;
+                        word_start = false;
+                        cmd_pos = false;
+                        after_close = true;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    // Inside `(( ... ))` / `$(( ... ))`, `#` is never a comment and `<<` is shift.
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::Backtick) => {
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'`' {
+                    st.stack.pop();
+                    word_start = false;
+                    cmd_pos = false;
+                    after_close = true;
+                    i += 1;
+                } else if c == b'\'' {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::Param) => {
+                let in_dquote = st.stack.iter().rev().any(|c| *c == ScanCtx::DoubleQuote);
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'$' && i + 1 < b.len() {
+                    if b[i + 1] == b'\'' {
+                        st.stack.push(ScanCtx::DollarSingleQuote);
+                        i += 2;
+                    } else if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        i += 2;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst(0));
+                            word_start = true;
+                            cmd_pos = true;
+                            i += 2;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else if c == b'\'' && !in_dquote {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    i += 1;
+                } else if c == b'`' {
+                    st.stack.push(ScanCtx::Backtick);
+                    i += 1;
+                } else if c == b'{' && !in_dquote {
+                    st.stack.push(ScanCtx::Param);
+                    i += 1;
+                } else if c == b'}' {
+                    st.stack.pop();
+                    i += 1;
+                    word_start = false;
+                    cmd_pos = false;
+                    after_close = true;
+                } else {
+                    // Inside `${...}`, `#` is never a comment and `<<` is never a heredoc.
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::Cond) => {
+                after_close = false;
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                        word_start = false;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'$' && i + 1 < b.len() {
+                    if b[i + 1] == b'\'' {
+                        st.stack.push(ScanCtx::DollarSingleQuote);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            word_start = false;
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst(0));
+                            word_start = true;
+                            cmd_pos = true;
+                            i += 2;
+                        }
+                        continue;
+                    }
+                }
+                if c == b'\'' {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'`' {
+                    st.stack.push(ScanCtx::Backtick);
+                    word_start = true;
+                    i += 1;
+                } else if word_start
+                    && c == b']'
+                    && i + 1 < b.len()
+                    && b[i + 1] == b']'
+                    && is_word_delim(b.get(i + 2).copied())
+                {
+                    st.stack.pop();
+                    word_start = false;
+                    cmd_pos = false;
+                    after_close = true;
+                    i += 2;
+                } else {
+                    // Inside `[[ ... ]]`, `{`/`}` are pattern/operand chars, `#` is not a comment.
+                    word_start = matches!(c, b' ' | b'\t' | b'(' | b')' | b'&' | b'|');
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::CaseWord(saw_word)) => {
+                after_close = false;
+                if c == b'\\' {
+                    if let Some(ScanCtx::CaseWord(w)) = st.stack.last_mut() {
+                        *w = true;
+                    }
+                    if i + 1 < b.len() {
+                        i += 2;
+                        word_start = false;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'$' && i + 1 < b.len() {
+                    if let Some(ScanCtx::CaseWord(w)) = st.stack.last_mut() {
+                        *w = true;
+                    }
+                    if b[i + 1] == b'\'' {
+                        st.stack.push(ScanCtx::DollarSingleQuote);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            word_start = false;
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst(0));
+                            word_start = true;
+                            cmd_pos = true;
+                            i += 2;
+                        }
+                        continue;
+                    }
+                }
+                if c == b'\'' {
+                    if let Some(ScanCtx::CaseWord(w)) = st.stack.last_mut() {
+                        *w = true;
+                    }
+                    st.stack.push(ScanCtx::SingleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'"' {
+                    if let Some(ScanCtx::CaseWord(w)) = st.stack.last_mut() {
+                        *w = true;
+                    }
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'`' {
+                    if let Some(ScanCtx::CaseWord(w)) = st.stack.last_mut() {
+                        *w = true;
+                    }
+                    st.stack.push(ScanCtx::Backtick);
+                    word_start = true;
+                    i += 1;
+                } else if matches!(c, b' ' | b'\t') {
+                    word_start = true;
+                    i += 1;
+                } else if c == b'#' && word_start {
+                    break;
+                } else if word_start
+                    && saw_word
+                    && b[i..].starts_with(b"in")
+                    && (i + 2 >= b.len() || matches!(b[i + 2], b' ' | b'\t' | b';' | b'#' | b'('))
+                {
+                    *st.stack.last_mut().unwrap() = ScanCtx::CasePattern {
+                        started: false,
+                        depth: 0,
+                    };
+                    word_start = true;
+                    i += 2;
+                } else if word_start && saw_word && c == b'{' {
+                    // Zsh short `case WORD { ... }` form: conservatively fall back.
+                    return false;
+                } else {
+                    if let Some(ScanCtx::CaseWord(w)) = st.stack.last_mut() {
+                        *w = true;
+                    }
+                    word_start = false;
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::CasePattern { started, depth }) => {
+                after_close = false;
+                if c == b'\\' {
+                    if let Some(ScanCtx::CasePattern { started: s, .. }) = st.stack.last_mut() {
+                        *s = true;
+                    }
+                    if i + 1 < b.len() {
+                        i += 2;
+                        word_start = false;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'$' && i + 1 < b.len() {
+                    if let Some(ScanCtx::CasePattern { started: s, .. }) = st.stack.last_mut() {
+                        *s = true;
+                    }
+                    if b[i + 1] == b'\'' {
+                        st.stack.push(ScanCtx::DollarSingleQuote);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        word_start = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            word_start = false;
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst(0));
+                            word_start = true;
+                            cmd_pos = true;
+                            i += 2;
+                        }
+                        continue;
+                    }
+                }
+                if c == b'\'' {
+                    if let Some(ScanCtx::CasePattern { started: s, .. }) = st.stack.last_mut() {
+                        *s = true;
+                    }
+                    st.stack.push(ScanCtx::SingleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'"' {
+                    if let Some(ScanCtx::CasePattern { started: s, .. }) = st.stack.last_mut() {
+                        *s = true;
+                    }
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    word_start = false;
+                    i += 1;
+                } else if c == b'`' {
+                    if let Some(ScanCtx::CasePattern { started: s, .. }) = st.stack.last_mut() {
+                        *s = true;
+                    }
+                    st.stack.push(ScanCtx::Backtick);
+                    word_start = true;
+                    i += 1;
+                } else if matches!(c, b' ' | b'\t') {
+                    word_start = true;
+                    i += 1;
+                } else if c == b'#' && word_start && !started {
+                    break;
+                } else if word_start
+                    && !started
+                    && b[i..].starts_with(b"esac")
+                    && is_keyword_end(b, i + 4)
+                {
+                    st.stack.pop();
+                    word_start = false;
+                    cmd_pos = false;
+                    i += 4;
+                } else if c == b'[' {
+                    if let Some(ScanCtx::CasePattern { started: s, .. }) = st.stack.last_mut() {
+                        *s = true;
+                    }
+                    word_start = false;
+                    i = skip_bracket_expr(b, i).unwrap_or(i + 1);
+                } else if c == b'(' {
+                    if let Some(ScanCtx::CasePattern {
+                        started: s,
+                        depth: d,
+                    }) = st.stack.last_mut()
+                    {
+                        if !*s {
+                            *s = true;
+                            // `(#i)` at pattern start is an extended-glob qualifier, not the leading `(`.
+                            *d = usize::from(b.get(i + 1) == Some(&b'#'));
+                        } else {
+                            *d += 1;
+                        }
+                    }
+                    word_start = false;
+                    i += 1;
+                } else if c == b')' {
+                    if depth > 0 {
+                        if let Some(ScanCtx::CasePattern { depth: d, .. }) = st.stack.last_mut() {
+                            *d -= 1;
+                        }
+                        word_start = false;
+                        i += 1;
+                    } else if i + 1 >= b.len()
+                        || matches!(b[i + 1], b' ' | b'\t' | b';' | b'&' | b'|' | b'#')
+                    {
+                        *st.stack.last_mut().unwrap() = ScanCtx::CaseBody;
+                        word_start = true;
+                        cmd_pos = true;
+                        i += 1;
+                    } else {
+                        // Closing a glob group like `(a|b)foo)` before the pattern's `)`.
+                        word_start = false;
+                        i += 1;
+                    }
+                } else {
+                    // Inside a `case` pattern, `{` and `}` are literal pattern chars.
+                    if let Some(ScanCtx::CasePattern { started: s, .. }) = st.stack.last_mut() {
+                        *s = true;
+                    }
+                    word_start = false;
+                    i += 1;
+                }
+            }
+            Some(ScanCtx::CmdSubst(_)) | Some(ScanCtx::Brace) | Some(ScanCtx::CaseBody) | None => {
+                let cur_after_close = after_close;
+                let cur_after_brace_close = after_brace_close;
+                after_close = false;
+                if !matches!(c, b' ' | b'\t') {
+                    after_brace_close = false;
+                }
+                if c == b'\\' {
+                    if i + 1 < b.len() {
+                        i += 2;
+                        word_start = false;
+                        cmd_pos = false;
+                    } else {
+                        st.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == b'$' && i + 1 < b.len() {
+                    if b[i + 1] == b'\'' {
+                        st.stack.push(ScanCtx::DollarSingleQuote);
+                        word_start = false;
+                        cmd_pos = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'{' {
+                        st.stack.push(ScanCtx::Param);
+                        word_start = false;
+                        cmd_pos = false;
+                        i += 2;
+                        continue;
+                    } else if b[i + 1] == b'(' {
+                        if i + 2 < b.len() && b[i + 2] == b'(' {
+                            st.stack.push(ScanCtx::Arith(0));
+                            word_start = false;
+                            cmd_pos = false;
+                            i += 3;
+                        } else {
+                            st.stack.push(ScanCtx::CmdSubst(0));
+                            word_start = true;
+                            cmd_pos = true;
+                            i += 2;
+                        }
+                        continue;
+                    }
+                }
+                if c == b'\'' {
+                    st.stack.push(ScanCtx::SingleQuote);
+                    word_start = false;
+                    cmd_pos = false;
+                    i += 1;
+                } else if c == b'"' {
+                    st.stack.push(ScanCtx::DoubleQuote);
+                    word_start = false;
+                    cmd_pos = false;
+                    i += 1;
+                } else if c == b'`' {
+                    st.stack.push(ScanCtx::Backtick);
+                    word_start = true;
+                    cmd_pos = false;
+                    i += 1;
+                } else if c == b'#' && word_start && !st.in_param_or_arith() {
+                    break;
+                } else if matches!(st.stack.last(), Some(ScanCtx::CaseBody))
+                    && c == b';'
+                    && i + 1 < b.len()
+                    && matches!(b[i + 1], b';' | b'&' | b'|')
+                {
+                    *st.stack.last_mut().unwrap() = ScanCtx::CasePattern {
+                        started: false,
+                        depth: 0,
+                    };
+                    word_start = true;
+                    cmd_pos = false;
+                    expect_func_brace = false;
+                    i += 2;
+                } else if c == b'('
+                    && i + 1 < b.len()
+                    && b[i + 1] == b'('
+                    && word_start
+                    && bare_arith_closes_on_line(&b[i..])
+                {
+                    st.stack.push(ScanCtx::Arith(0));
+                    word_start = false;
+                    cmd_pos = false;
+                    i += 2;
+                } else if c == b'(' {
+                    if let Some(ScanCtx::CmdSubst(p)) = st.stack.last_mut() {
+                        *p += 1;
+                    }
+                    word_start = true;
+                    // Subshell `(` at command position keeps command position; `a=(...)` does not.
+                    i += 1;
+                } else if c == b')' {
+                    if let Some(ScanCtx::CmdSubst(p)) = st.stack.last_mut() {
+                        if *p > 0 {
+                            *p -= 1;
+                            word_start = true;
+                            cmd_pos = i > 0 && b[i - 1] == b'(';
+                            after_close = true;
+                        } else {
+                            st.stack.pop();
+                            word_start = false;
+                            cmd_pos = false;
+                            after_close = true;
+                        }
+                    } else {
+                        // `foo() {` or `() {`: `()` puts `{` in command position.
+                        word_start = true;
+                        cmd_pos = i > 0 && b[i - 1] == b'(';
+                        after_close = true;
+                    }
+                    i += 1;
+                } else if c == b'<' && i + 1 < b.len() && b[i + 1] == b'<' {
+                    // Skip here-string `<<<`
+                    if i + 2 < b.len() && b[i + 2] == b'<' {
+                        i += 3;
+                        word_start = false;
+                        cmd_pos = false;
+                        continue;
+                    }
+                    let Some((delim, strip_tabs, used)) = parse_heredoc_delim(&b[i + 2..]) else {
+                        return false;
+                    };
+                    st.heredocs.push((delim, strip_tabs));
+                    i += 2 + used;
+                    word_start = false;
+                    cmd_pos = false;
+                } else if c == b'{' {
+                    if (word_start && cmd_pos) || expect_func_brace {
+                        st.stack.push(ScanCtx::Brace);
+                        word_start = true;
+                        cmd_pos = true;
+                        expect_func_brace = false;
+                        i += 1;
+                    } else if let Some(next) = skip_brace_expansion(b, i) {
+                        // Balanced single-word brace expansion/arg (e.g. `{}`, `{a,b}`,
+                        // `'...'{-i,--ignore-case}`, `{0..$((n - 1))}`).
+                        word_start = false;
+                        cmd_pos = false;
+                        i = next;
+                    } else if !word_start {
+                        // Mid-word `{` without a matching `}` (e.g. `a={`, `[^{]`) never opens a brace block.
+                        word_start = false;
+                        cmd_pos = false;
+                        i += 1;
+                    } else {
+                        // Ambiguous standalone `{` at non-command position (e.g. `echo {` or `repeat 2 {`).
+                        return false;
+                    }
+                } else if c == b'}' {
+                    if !is_word_delim(b.get(i + 1).copied()) {
+                        // Followed by non-delimiter (e.g. `echo x}y`, `echo }a`): cannot close block.
+                        word_start = false;
+                        cmd_pos = false;
+                        i += 1;
+                    } else if word_start || cur_after_close {
+                        if matches!(st.stack.last(), Some(ScanCtx::Brace)) {
+                            st.stack.pop();
+                            word_start = true;
+                            cmd_pos = false;
+                            after_brace_close = true;
+                            expect_func_brace = false;
+                            i += 1;
+                        } else {
+                            return false;
+                        }
+                    } else if i > 0 && b[i - 1] == b'=' {
+                        // Assignment value `a=}` does not close a brace block in zsh.
+                        word_start = false;
+                        cmd_pos = false;
+                        i += 1;
+                    } else {
+                        // Ambiguous `}` at end of word (e.g. `echo a}`).
+                        return false;
+                    }
+                } else if matches!(c, b' ' | b'\t') {
+                    word_start = true;
+                    i += 1;
+                } else if matches!(c, b';' | b'|' | b'&') {
+                    word_start = true;
+                    cmd_pos = true;
+                    expect_func_brace = false;
+                    i += 1;
+                } else if word_start && cmd_pos {
+                    if b[i..].starts_with(b"[[")
+                        && (i + 2 >= b.len() || matches!(b[i + 2], b' ' | b'\t' | b'(' | b'!'))
+                    {
+                        st.stack.push(ScanCtx::Cond);
+                        word_start = true;
+                        cmd_pos = false;
+                        i += 2;
+                    } else if b[i..].starts_with(b"case")
+                        && (i + 4 >= b.len() || matches!(b[i + 4], b' ' | b'\t'))
+                    {
+                        st.stack.push(ScanCtx::CaseWord(false));
+                        word_start = true;
+                        cmd_pos = false;
+                        i += 4;
+                    } else if matches!(st.stack.last(), Some(ScanCtx::CaseBody))
+                        && b[i..].starts_with(b"esac")
+                        && is_keyword_end(b, i + 4)
+                    {
+                        st.stack.pop();
+                        word_start = false;
+                        cmd_pos = false;
+                        i += 4;
+                    } else if b[i..].starts_with(b"function")
+                        && i + 8 < b.len()
+                        && matches!(b[i + 8], b' ' | b'\t')
+                    {
+                        expect_func_brace = true;
+                        word_start = false;
+                        cmd_pos = false;
+                        i += 8;
+                    } else {
+                        let mut end = i;
+                        while end < b.len()
+                            && !matches!(
+                                b[end],
+                                b' ' | b'\t'
+                                    | b';'
+                                    | b'&'
+                                    | b'|'
+                                    | b'('
+                                    | b')'
+                                    | b'{'
+                                    | b'}'
+                                    | b'<'
+                                    | b'>'
+                                    | b'#'
+                                    | b'\''
+                                    | b'"'
+                                    | b'`'
+                                    | b'\\'
+                                    | b'$'
+                            )
+                        {
+                            end += 1;
+                        }
+                        if end == i {
+                            word_start = false;
+                            cmd_pos = false;
+                            i += 1;
+                        } else {
+                            let w = &b[i..end];
+                            let keeps_cmd_pos = matches!(
+                                w,
+                                b"if"
+                                    | b"then"
+                                    | b"elif"
+                                    | b"else"
+                                    | b"do"
+                                    | b"while"
+                                    | b"until"
+                                    | b"!"
+                                    | b"time"
+                                    | b"coproc"
+                                    | b"always"
+                            ) && (end >= b.len()
+                                || matches!(b[end], b' ' | b'\t' | b';' | b'{' | b'('));
+                            word_start = false;
+                            cmd_pos = keeps_cmd_pos;
+                            i = end;
+                        }
+                    }
+                } else if word_start
+                    && cur_after_brace_close
+                    && b[i..].starts_with(b"always")
+                    && (i + 6 >= b.len() || matches!(b[i + 6], b' ' | b'\t' | b'{'))
+                {
+                    // `{ ...; } always { ...; }`: `always` puts the next `{` in command position.
+                    word_start = false;
+                    cmd_pos = true;
+                    i += 6;
+                } else {
+                    word_start = false;
+                    cmd_pos = false;
+                    i += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_unsafe_top_level_cmd(line: &str) -> bool {
+    let mut in_quote: Option<u8> = None;
+    let b = line.as_bytes();
+    let mut seg_start = 0;
+    let check_seg = |seg: &str| {
+        for tok in seg.split_whitespace() {
+            if tok.contains('=') && !tok.starts_with('-') {
+                continue;
+            }
+            let cmd = tok.strip_prefix('\\').unwrap_or(tok);
+            return matches!(
+                cmd,
+                "disable" | "unfunction" | "enable" | "zmodload" | "eval" | "source" | "."
+            );
+        }
+        false
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match in_quote {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    in_quote = None;
+                }
+            }
+            Some(b'"') => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                } else if c == b'"' {
+                    in_quote = None;
+                }
+            }
+            _ => {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                } else if c == b'\'' || c == b'"' {
+                    in_quote = Some(c);
+                } else if matches!(c, b';' | b'|' | b'&' | b'{' | b'}' | b'(' | b')') {
+                    if check_seg(&line[seg_start..i]) {
+                        return true;
+                    }
+                    seg_start = i + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    check_seg(&line[seg_start..])
+}
+
+/// Inspect the snapshot according to zsh sourcing semantics:
+/// - Function bodies do NOT execute during `source`, so `echo`/`printf`/`IFS` inside them
+///   are ignored. Function boundaries are tracked across nested braces, quotes, comments,
+///   here-documents, single-line functions, and `guard::encoded_function` lines.
+/// - Alias definitions only inspect the alias name (not its value); `alias -g` / `alias -s`
+///   conservatively fall back.
+/// - Top-level commands touching `IFS` fall back for `find`; top-level commands invoking
+///   `disable`/`unfunction`/`enable`/`zmodload`/`eval`/`source`/`.` fall back for both.
+fn check_snapshot_env(text: &str) -> SnapshotEnvCheck {
+    let mut redefines_printf = false;
+    let mut redefines_echo = false;
+    let mut top_level_ifs = false;
+    let mut top_level_unsafe = false;
+    let mut uncertain = false;
+
+    let mut st = ScanState::default();
+    let mut waiting_brace = false;
+
+    for line in text.lines() {
+        if let Some((delim, strip_tabs)) = st.heredocs.first() {
+            let cmp = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if cmp == delim {
+                st.heredocs.remove(0);
+            }
+            continue;
+        }
+        if st.in_function() {
+            if !scan_code_line(line, &mut st) {
+                uncertain = true;
+                break;
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if waiting_brace {
+            if trimmed.starts_with('{') {
+                waiting_brace = false;
+                if !scan_code_line(trimmed, &mut st) {
+                    uncertain = true;
+                    break;
+                }
+                continue;
+            }
+            uncertain = true;
+            break;
+        }
+        if let Some((name, _)) = guard::encoded_function(trimmed) {
+            if name == "printf" {
+                redefines_printf = true;
+            } else if name == "echo" {
+                redefines_echo = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("alias ") {
+            if trimmed.starts_with("alias -g ") || trimmed.starts_with("alias -s ") {
+                top_level_unsafe = true;
+                continue;
+            }
+            let rest = trimmed
+                .strip_prefix("alias -- ")
+                .or_else(|| trimmed.strip_prefix("alias "))
+                .unwrap_or("");
+            if let Some(eq) = rest.find('=') {
+                let name = rest[..eq].trim();
+                if name == "printf" {
+                    redefines_printf = true;
+                } else if name == "echo" {
+                    redefines_echo = true;
+                }
+            }
+            continue;
+        }
+        if let Some((name, brace_pos)) = parse_func_header(trimmed) {
+            if name == "printf" {
+                redefines_printf = true;
+            } else if name == "echo" {
+                redefines_echo = true;
+            }
+            if let Some(pos) = brace_pos {
+                if !scan_code_line(&trimmed[pos..], &mut st) {
+                    uncertain = true;
+                    break;
+                }
+            } else {
+                waiting_brace = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("function ") {
+            uncertain = true;
+            break;
+        }
+        if contains_standalone_word(trimmed, "IFS") {
+            top_level_ifs = true;
+        }
+        if is_unsafe_top_level_cmd(trimmed) {
+            top_level_unsafe = true;
+        }
+    }
+
+    if waiting_brace || !st.is_clean() {
+        uncertain = true;
+    }
+
+    SnapshotEnvCheck {
+        grep_unsafe: uncertain || redefines_printf || top_level_unsafe,
+        find_unsafe: uncertain
+            || redefines_printf
+            || redefines_echo
+            || top_level_ifs
+            || top_level_unsafe,
+        uncertain,
+    }
 }
 
 /// `set` with these arguments can turn on `pipefail`: the name is there, or an argument
@@ -2954,7 +4842,10 @@ impl Check<'_> {
         };
         self.state_of_grep(&name, &args)?;
         if self.index.has(&name) && !soft {
-            if self.index.has_func(&name) && !(name == "grep" && self.index.grep_function()) {
+            if self.index.has_func(&name)
+                && !(name == "grep" && self.index.grep_function())
+                && !(name == "find" && self.index.find_function())
+            {
                 return Err(format!(
                     "`{name}' is an alias or a function of the snapshot: function not known"
                 ));
@@ -3442,14 +5333,15 @@ impl Check<'_> {
             .iter()
             .map(|a| a.as_deref().unwrap_or(NOT_LITERAL))
             .collect();
-        let a = match grep_args(&words) {
+        let v358 = self.index.grep_opt_guard();
+        let a = match grep_args(&words, v358) {
             Some(a) => a,
             None => return Ok(false),
         };
         // no word that is sure to be a file: the search can read standard input
         let reads_input = !a.recursive() && a.operands.iter().all(|f| *f == NOT_LITERAL);
         if a.operands.is_empty() && !a.recursive() {
-            if !grep_stdin_form(args) {
+            if !grep_stdin_form(args, v358) {
                 return Ok(false);
             }
         } else {
@@ -3470,7 +5362,7 @@ impl Check<'_> {
             // one text file that is there now: rush is sure to run this itself
             let sure = single
                 && !reads_input
-                && grep_one_file(&words).is_some()
+                && grep_one_file(&words, v358).is_some()
                 && !redirected(a.operands[0]);
             // zsh can get this `grep` when it runs. In a loop that can be many starts of
             // zsh, which cost more than zsh for the whole command
@@ -4417,7 +6309,12 @@ pub(crate) fn execute_rush_prog(
     sh.noerrexit = 1;
     if index.grep_function() {
         if let Some(ref snap) = parsed.snapshot {
-            sh.opts.grep_fn = Some((shell.to_string(), snap.clone(), index.grep_alias()));
+            sh.opts.grep_fn = Some(GrepFn {
+                zsh: shell.to_string(),
+                snapshot: snap.clone(),
+                alias: index.grep_alias(),
+                opt_guard: index.grep_opt_guard(),
+            });
         }
     }
     if index.find_function() {
@@ -6509,6 +8406,7 @@ pub fn coverage(inv: &OsStr) -> i32 {
                 p,
                 index.is_some_and(Index::find_function),
                 index.is_some_and(Index::grep_function),
+                index.is_some_and(Index::grep_opt_guard),
             );
             buf.push_str(&format!("fusible={whole}\nfusible_edges={edges}\n"));
             for mut c in crate::form::classify_commands(p) {
@@ -6738,19 +8636,22 @@ mod tests {
         assert!(grep_pattern_ok("xa*b?", false, false, true));
 
         // `grep_args` with --include/--exclude/--exclude-dir/-e/-A/-B/-C/-m
-        let a = grep_args(&[
-            "--include=*.txt",
-            "--exclude=*.log",
-            "--exclude-dir=.git",
-            "-A",
-            "1",
-            "-B1",
-            "-C",
-            "2",
-            "-e",
-            "alpha",
-            &f_s,
-        ])
+        let a = grep_args(
+            &[
+                "--include=*.txt",
+                "--exclude=*.log",
+                "--exclude-dir=.git",
+                "-A",
+                "1",
+                "-B1",
+                "-C",
+                "2",
+                "-e",
+                "alpha",
+                &f_s,
+            ],
+            false,
+        )
         .unwrap();
         assert_eq!(a.include, vec!["*.txt"]);
         assert_eq!(a.exclude, vec!["*.log"]);
@@ -6758,29 +8659,97 @@ mod tests {
         assert_eq!(a.before, 2);
         assert_eq!(a.after, 2);
         assert!(search_ok(&a));
-        let am = grep_args(&["-m", "5", "alpha", &f_s]).unwrap();
+        let am = grep_args(&["-m", "5", "alpha", &f_s], false).unwrap();
         assert_eq!(am.max, Some(5));
-        assert!(grep_args(&["-m", "5", "-A", "1", "alpha", &f_s]).is_none());
+        assert!(grep_args(&["-m", "5", "-A", "1", "alpha", &f_s], false).is_none());
 
         // Invalid `grep_args` and `search_ok` rejection cases
-        assert!(grep_args(&["-e", "a", "-e", "b", &f_s]).is_none());
-        assert!(grep_args(&["-m", "0", "a", &f_s]).is_none());
-        assert!(grep_args(&["-m", "abc", "a", &f_s]).is_none());
-        assert!(grep_args(&["-Z", "a", &f_s]).is_none());
-        assert!(grep_args(&["--unknown", "a", &f_s]).is_none());
-        assert!(!search_ok(&grep_args(&["-L", "-l", "a", &f_s]).unwrap()));
-        assert!(grep_args(&["-o", "-c", "a", &f_s]).is_none());
-        assert!(!search_ok(&grep_args(&["-v", "-l", "a", &f_s]).unwrap()));
+        assert!(grep_args(&["-e", "a", "-e", "b", &f_s], false).is_none());
+        assert!(grep_args(&["-m", "0", "a", &f_s], false).is_none());
+        assert!(grep_args(&["-m", "abc", "a", &f_s], false).is_none());
+        assert!(grep_args(&["-Z", "a", &f_s], false).is_none());
+        assert!(grep_args(&["--unknown", "a", &f_s], false).is_none());
         assert!(!search_ok(
-            &grep_args(&["--include=a?b", "a", &f_s]).unwrap()
+            &grep_args(&["-L", "-l", "a", &f_s], false).unwrap()
         ));
-        assert!(!search_ok(&grep_args(&["-e^a", &f_s]).unwrap()));
-        assert!(!search_ok(&grep_args(&["a", "bad$name"]).unwrap()));
+        assert!(grep_args(&["-o", "-c", "a", &f_s], false).is_none());
+        assert!(!search_ok(
+            &grep_args(&["-v", "-l", "a", &f_s], false).unwrap()
+        ));
+        assert!(!search_ok(
+            &grep_args(&["--include=a?b", "a", &f_s], false).unwrap()
+        ));
+        assert!(!search_ok(&grep_args(&["-e^a", &f_s], false).unwrap()));
+        assert!(!search_ok(&grep_args(&["a", "bad$name"], false).unwrap()));
+
+        // Multi-byte UTF-8 after leading `-` must never panic, and 2.1.358 patterns stay scoped.
+        assert!(!matches_command_grep_case("-中文", false));
+        assert!(!matches_command_grep_case("-中文", true));
+        assert!(matches_command_grep_case("-中文z", false));
+        assert!(matches_command_grep_case("-中文Z", true));
+        assert!(matches_command_grep_case("-efoo-fuzzy", false));
+        assert!(matches_command_grep_case("-efoo-fuzzy", true));
+        assert!(!matches_command_grep_case("--include=*-fuzzy", false));
+        assert!(matches_command_grep_case("--include=*-fuzzy", true));
+        assert!(!matches_command_grep_case("--decompress", false));
+        assert!(matches_command_grep_case("--decompress", true));
+        assert!(!matches_command_grep_case("--hexdump=1", false));
+        assert!(matches_command_grep_case("--hexdump=1", true));
+        assert!(!matches_command_grep_case("--fuzzy=1", false));
+        assert!(matches_command_grep_case("--fuzzy=1", true));
+
+        // Option-collision state machine (`y--` breaks, `n--` continues, broken symlink, slash strip, UTF-8).
+        // Tested directly against an isolated temp directory without mutating process cwd.
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let og_dir = CleanupDir(temp_dir("opt-guard-sm"));
+        std::fs::write(og_dir.0.join("-n"), "").unwrap();
+        std::fs::write(og_dir.0.join("-中文"), "").unwrap();
+        std::fs::create_dir_all(og_dir.0.join("-efoo")).unwrap();
+        let _ = std::os::unix::fs::symlink("/nonexistent-369-unit", og_dir.0.join("-c"));
+        assert_eq!(grep_opt_guard_collision_in(&og_dir.0, &["--", "-n"]), None);
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-i", "--", "-n"]),
+            None
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-e", "--", "-n"]),
+            Some("-n")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-e", "--", "hello", "--", "-n"]),
+            None
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-c", "hello"]),
+            Some("-c")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-efoo/bar"]),
+            Some("-efoo/bar")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["-中文"]),
+            Some("-中文")
+        );
+        assert_eq!(
+            grep_opt_guard_collision_in(&og_dir.0, &["--", "-中文"]),
+            None
+        );
 
         // `grep_run` paths: bad flags, alias+recursive, search_ok fail, real match
         let mut child = |_: &[String]| None;
         assert!(matches!(
-            grep_run(&["-Z".into(), "a".into(), f_s.clone()], false, &mut child),
+            grep_run(
+                &["-Z".into(), "a".into(), f_s.clone()],
+                false,
+                false,
+                &mut child
+            ),
             GrepRun::Zsh(_)
         ));
         assert!(matches!(
@@ -6791,6 +8760,7 @@ mod tests {
                     dir.to_string_lossy().into_owned()
                 ],
                 true,
+                false,
                 &mut child
             ),
             GrepRun::Zsh(_)
@@ -6799,6 +8769,7 @@ mod tests {
             grep_run(
                 &["-o".into(), "-c".into(), "alpha".into(), f_s.clone()],
                 false,
+                false,
                 &mut child
             ),
             GrepRun::Zsh(_)
@@ -6806,6 +8777,7 @@ mod tests {
         assert!(matches!(
             grep_run(
                 &["-q".into(), "alpha".into(), f_s.clone()],
+                false,
                 false,
                 &mut child
             ),
@@ -6841,6 +8813,203 @@ mod tests {
 
     /// Claude Code writes a command of one word without quotes (#343). Only a word that
     /// a shell gives to `eval` as it is written counts.
+    #[test]
+    fn check_snapshot_env_handles_zsh_param_expansions_and_builtin_functions() {
+        let tricky = r#"
+tricky_hash () {
+  local a=${#name}
+  if (( ${#pipestatus:#0} > 0 )); then
+    local b=${$(cmd current)#v}
+    local c=${(P)#hook}
+    local d=${${(f)"$(cmd --format='"%(x)"')"}#refs/heads/}
+    local e=${x//#(#b)remote.(*).url */$match[1]}
+    local f=${(M)${"$(cmd)":7}##[^.]##.[^.]##}
+    local g=$((1 << 2))
+    local h=`echo '}'`
+    local i=$'it\'s } fine'
+    case "$a" in
+      foo|bar) echo "}" ;;
+    esac
+    if [[ $a == \} ]]; then
+      echo ok
+    fi
+  fi
+}
+"#;
+        let check = check_snapshot_env(tricky);
+        assert!(
+            !check.grep_unsafe && !check.find_unsafe,
+            "tricky expansions should be safe"
+        );
+
+        // Verify trailing top-level overrides after `tricky_hash` are still detected.
+        for tail in [
+            "printf () { builtin printf X; }",
+            "alias -- printf='echo X'",
+            "disable printf",
+        ] {
+            let c = check_snapshot_env(&format!("{tricky}\n{tail}\n"));
+            assert!(
+                c.grep_unsafe && c.find_unsafe,
+                "trailing override not detected: {tail}"
+            );
+        }
+        let c_ifs = check_snapshot_env(&format!("{tricky}\nIFS=:\n"));
+        assert!(c_ifs.find_unsafe, "trailing IFS not detected");
+
+        // Load all macOS built-in zsh functions in one `/bin/zsh -fc` call.
+        let out = std::process::Command::new("/bin/zsh")
+            .args([
+                "-fc",
+                r#"setopt null_glob
+dirs=(/usr/share/zsh/5*/functions)
+if (( ${#dirs} == 0 )); then
+  print -u2 "NO_ZSH_FUNCS"
+  exit 2
+fi
+for d in $dirs; do
+  fpath=($d $d/**/*(N/))
+  for f in $d/**/*(.N); do
+    n=${f:t}
+    autoload -Uz +X -- "$n" 2>/dev/null || continue
+    typeset -f -- "$n"
+    print -r -- "__RUSH_FUNC_END__:$n"
+  done
+done"#,
+            ])
+            .output()
+            .expect("run /bin/zsh");
+        if out.status.code() == Some(2) {
+            panic!("macOS /usr/share/zsh/5*/functions directory not found");
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut total = 0usize;
+        let mut failures = Vec::new();
+        let mut cur_body = String::new();
+        let mut all_concat = String::new();
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("__RUSH_FUNC_END__:") {
+                if !cur_body.trim().is_empty() {
+                    total += 1;
+                    all_concat.push_str(&cur_body);
+                    all_concat.push('\n');
+                    let c = check_snapshot_env(&cur_body);
+                    let tail_fn = check_snapshot_env(&format!(
+                        "{cur_body}\nprintf () {{ builtin printf X; }}\n"
+                    ));
+                    let tail_alias =
+                        check_snapshot_env(&format!("{cur_body}\nalias -- printf='echo X'\n"));
+                    let tail_dis = check_snapshot_env(&format!("{cur_body}\ndisable printf\n"));
+                    let tail_ifs = check_snapshot_env(&format!("{cur_body}\nIFS=:\n"));
+                    if c.grep_unsafe
+                        || c.find_unsafe
+                        || !tail_fn.grep_unsafe
+                        || !tail_alias.grep_unsafe
+                        || !tail_dis.grep_unsafe
+                        || !tail_ifs.find_unsafe
+                    {
+                        failures.push((
+                            name.to_string(),
+                            c.grep_unsafe,
+                            c.find_unsafe,
+                            tail_fn.grep_unsafe,
+                            tail_alias.grep_unsafe,
+                            tail_dis.grep_unsafe,
+                            tail_ifs.find_unsafe,
+                        ));
+                    }
+                }
+                cur_body.clear();
+            } else {
+                cur_body.push_str(line);
+                cur_body.push('\n');
+            }
+        }
+        assert!(
+            total > 1000,
+            "expected >1000 built-in zsh functions, got {total}"
+        );
+        assert!(
+            failures.is_empty(),
+            "{}/{} built-in zsh functions failed check_snapshot_env: {:?}",
+            failures.len(),
+            total,
+            &failures[..failures.len().min(25)]
+        );
+        let all_check = check_snapshot_env(&all_concat);
+        assert!(
+            !all_check.grep_unsafe && !all_check.find_unsafe,
+            "concatenated {total} built-in zsh functions failed check_snapshot_env"
+        );
+    }
+
+    #[test]
+    fn build_index_handles_pattern_braces_and_falls_back_conservatively_on_scan_error() {
+        let home = "/Users/tester";
+        let grep_tmpl = include_str!("../tests/fixtures/claude_grep_function_v2.1.358.txt");
+        let grep_body = grep_tmpl
+            .replace("@HOME@", home)
+            .replace("@PARENT@", "/Users")
+            .replace("@BASE@", "/tester")
+            .replace("@CLAUDE1@", "/nonexistent/claude1")
+            .replace("@CLAUDE2@", "/nonexistent/claude2");
+
+        // Recognized `[[ ]]` and `case` patterns with `{` and `}` must keep `idx.ok` and
+        // record every subsequent definition accurately.
+        for (label, snap) in [
+            (
+                "cond-open",
+                format!("f () {{\n\t[[ $1 == *{{* ]]\n}}\n{grep_body}\nalias -- cat='wc -l'\n"),
+            ),
+            (
+                "cond-split-balanced",
+                format!(
+                    "f1 () {{\n\t[[ $1 == *{{* ]]\n}}\n{grep_body}\nalias -- cat='wc -l'\nf2 () {{\n\t[[ $1 == *}}* ]]\n}}\n"
+                ),
+            ),
+            (
+                "case-split-balanced",
+                format!(
+                    "f1 () {{\n\tcase $1 in\n\t\t(*{{*) echo a ;;\n\tesac\n}}\n{grep_body}\nalias -- cat='wc -l'\nf2 () {{\n\tcase $1 in\n\t\t(*}}*) echo b ;;\n\tesac\n}}\n"
+                ),
+            ),
+        ] {
+            let idx = build_index(&snap, home);
+            assert!(idx.ok, "{label}: expected idx.ok");
+            assert!(idx.has("grep"), "{label}: missing grep");
+            assert!(idx.has("cat"), "{label}: missing cat");
+            assert!(idx.grep_function(), "{label}: expected verified grep_function");
+            assert!(!idx.soft("cat"), "{label}: cat alias must not be soft");
+        }
+
+        // Incomplete EOF state or scan failure must mark the whole index conservative:
+        // `!idx.ok`, no soft/verified functions, and zero omitted names after the failure.
+        for (label, prefix) in [
+            ("unclosed-brace", "broken () {\n\techo oops\n"),
+            (
+                "unclosed-single-quote",
+                "broken () {\n\techo 'unterminated\n}\n",
+            ),
+            ("unclosed-heredoc", "broken () {\n\tcat <<EOF\nhello\n}\n"),
+            ("dynamic-heredoc", "f () {\n\tcat <<$EOF\nhi\n$EOF\n}\n"),
+            ("subshell-body", "f ()\n(\n\techo hi\n)\n"),
+            ("ambiguous-open-brace", "f1 () {\n\techo {\n}\n"),
+        ] {
+            let snap = format!(
+                "{prefix}{grep_body}\nalias -- cat='wc -l'\nalias -- ls='ls -G'\nafter_fn () {{\n\techo hi\n}}\n"
+            );
+            let idx = build_index(&snap, home);
+            assert!(!idx.ok, "{label}: expected conservative !idx.ok");
+            assert!(!idx.grep_function(), "{label}: must disable grep_function");
+            assert!(!idx.find_function(), "{label}: must disable find_function");
+            assert!(!idx.soft("ls"), "{label}: must disable soft aliases");
+            assert!(idx.has("grep"), "{label}: must not omit grep");
+            assert!(idx.has("cat"), "{label}: must not omit cat");
+            assert!(idx.has("ls"), "{label}: must not omit ls");
+            assert!(idx.has("after_fn"), "{label}: must not omit after_fn");
+        }
+    }
+
     #[test]
     fn eval_takes_a_word_without_quotes() {
         for word in [

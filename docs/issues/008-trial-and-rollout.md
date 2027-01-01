@@ -14,7 +14,7 @@
 
 回退到 zsh 讓試行可以在 003 完成前開始。試行的 trace 提供各種回退原因的次數，搭配每次可省的 CPU 時間，依[效能與互動設計原則](../performance.md)排定 003a 至 003e 與 019 的順序。
 
-另一個風險：Claude Code 改版後，snapshot 裡的 `function grep` 會變。版本判斷見 [003c](003c-snapshot-functions-and-aliases.md) 的「Claude Code 更新後的 function」。在那之前，`GREP_FUNCTION_HASH` 不符時，所有 `grep` 都回到 zsh。這是安全的，但會失去速度，而且不會有任何錯誤訊息。
+另一個風險：Claude Code 改版後，snapshot 裡的 `function grep` 會變。版本判斷見 [003c](003c-snapshot-functions-and-aliases.md) 的「Claude Code 更新後的 function」。在那之前，`function grep` 的嚴格雜湊不在 `KNOWN_GREP_VERSIONS` 時（或未通過嚴格核對而只產生診斷雜湊時），所有 `grep` 都回到 zsh。這是安全的，但會失去速度，而且不會有任何錯誤訊息。
 
 ## 範圍
 
@@ -33,7 +33,7 @@
 - `RUSH_AGENT_TRACE` 的記錄：路線與原因，不含命令文字（或只含原因代碼）。001 的腳本可以用來彙總。
 - **結果比對（只限已知唯讀的命令）**：只有已知為唯讀的命令，才會用同一個 invocation 在 zsh 再執行一次，只比對 stdout、stderr、結束狀態；不一致的記錄下來。所有其他命令（會寫入、傳送或刪除的）**從不重跑**，不論它是由 rush 或 zsh 執行。
 - 關閉開關：用下面的「一步開啟與關閉」命令。`RUSH_EXTERNAL=1` 只供測試與找錯，不是關閉的方法（見路線圖的設計原則 3）。
-- **版本檢查**：`rush --agent-grep-hash <snapshot>` 的 `known` 或 `not known`，寫成一個檢查腳本，在 Claude Code 更新後執行。`not known` 時，rush 的 `grep` 會全部回到 zsh；檢查要明確告訴使用者，並指出 README 的「Claude Code 改版後」步驟。
+- **版本檢查**：`rush --agent-grep-hash <snapshot>` 的 `known`、`function not known: strict candidate` 或 `function not known: diagnostic only; ...`，寫成一個檢查腳本，在 Claude Code 更新後執行。`not known` 時，rush 的 `grep` 會全部回到 zsh；檢查會明確區分可登錄的嚴格候選值與不可直接登錄的診斷值，並指出 README 的「Claude Code 改版後」步驟。
 
 ## 一步開啟與關閉（設計原則 5）
 

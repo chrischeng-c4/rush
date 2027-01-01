@@ -961,7 +961,7 @@ pub fn run_single_buffer(args: &GrepArgs, name: &str, data: &[u8]) -> Result<i32
 
 /// Runs the search and returns its status, or the reason why zsh runs it. Nothing is
 /// written before a reason is returned.
-pub fn run(args: &GrepArgs, child: &mut Child) -> Result<i32, Zsh> {
+pub fn run(args: &GrepArgs, opt_guard: bool, child: &mut Child) -> Result<i32, Zsh> {
     let stdout = output_file(1)?;
     output_file(2)?;
     let query = Query::new(args)?;
@@ -995,7 +995,7 @@ pub fn run(args: &GrepArgs, child: &mut Child) -> Result<i32, Zsh> {
         written: false,
     };
     let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        search(&printer, &walk, stdout, &mut out, child)
+        search(&printer, &walk, stdout, opt_guard, &mut out, child)
     }));
     let status = status.unwrap_or_else(|panic| {
         if !out.written {
@@ -1013,9 +1013,20 @@ fn search(
     printer: &Printer,
     walk: &Walk,
     stdout: Option<(u64, u64)>,
+    opt_guard: bool,
     out: &mut Output,
     child: &mut Child,
 ) -> Result<i32, Zsh> {
+    // Under Claude Code 2.1.358's option guard, verify before writing any output
+    // that single-file delegation flags (e.g. added `-H`, `-h`, `-c`) will not
+    // collide with files in `.`. If they could, let zsh run the original command.
+    if opt_guard {
+        let call = printer.child_args("x");
+        let refs: Vec<&str> = call[..call.len() - 1].iter().map(String::as_str).collect();
+        if crate::agent::grep_opt_guard_collision(&refs).is_some() {
+            return Err("a generated flag collides with a file name");
+        }
+    }
     let args = printer.args;
     let mode = printer.mode;
     // no messages about files with -q and -s
@@ -1464,12 +1475,12 @@ mod tests {
         args.exclude_dir = vec!["ignored_dir"];
         args.exclude = vec!["skip*"];
         let mut child_cb = |_a: &[String]| -> Option<(i32, Vec<u8>)> { None };
-        let st = run(&args, &mut child_cb).unwrap();
+        let st = run(&args, false, &mut child_cb).unwrap();
         assert_eq!(st, 2, "missing operands set failed=true -> status 2");
 
         // Non-recursive `-l` on folder -> Item::Folder warning
         let a_lf = make_args("l", "hit", vec![&dir_s]);
-        assert_eq!(run(&a_lf, &mut child_cb).unwrap(), 1);
+        assert_eq!(run(&a_lf, false, &mut child_cb).unwrap(), 1);
 
         // `-q` early exit + `check_remaining_access`
         let unreadable = dir.join("no_read.txt");
@@ -1477,9 +1488,9 @@ mod tests {
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
         let unread_s = unreadable.to_str().unwrap().to_string();
         let a_q = make_args("q", "hit", vec![&a_s, &unread_s]);
-        let _ = run(&a_q, &mut child_cb).unwrap();
+        let _ = run(&a_q, false, &mut child_cb).unwrap();
         let a_q2 = make_args("", "hit", vec![&unread_s]);
-        assert_eq!(run(&a_q2, &mut child_cb).unwrap(), 2);
+        assert_eq!(run(&a_q2, false, &mut child_cb).unwrap(), 2);
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         // Unreadable directory (`EACCES`)
@@ -1488,7 +1499,7 @@ mod tests {
         std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
         let locked_s = locked_dir.to_str().unwrap().to_string();
         let a_lock = make_args("r", "hit", vec![&locked_s]);
-        assert_eq!(run(&a_lock, &mut child_cb).unwrap(), 2);
+        assert_eq!(run(&a_lock, false, &mut child_cb).unwrap(), 2);
         std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // `-R` with symlink -> Err("a symbolic link in a search with -R")
@@ -1497,14 +1508,14 @@ mod tests {
         symlink(dir.join("a.txt"), sym_dir.join("link.txt")).unwrap();
         let sym_s = sym_dir.to_str().unwrap().to_string();
         let a_big_r = make_args("R", "hit", vec![&sym_s]);
-        assert!(run(&a_big_r, &mut child_cb).is_err());
+        assert!(run(&a_big_r, false, &mut child_cb).is_err());
 
         // Path validation errors: empty, `//`, `\n`, VCS folder
-        assert!(run(&make_args("", "hit", vec![""]), &mut child_cb).is_err());
-        assert!(run(&make_args("", "hit", vec!["a//b"]), &mut child_cb).is_err());
-        assert!(run(&make_args("", "hit", vec!["a\nb"]), &mut child_cb).is_err());
-        assert!(run(&make_args("r", "hit", vec![&vcs_s]), &mut child_cb).is_err());
-        assert!(run(&make_args("l", "hit", vec![&vcs_s]), &mut child_cb).is_err());
+        assert!(run(&make_args("", "hit", vec![""]), false, &mut child_cb).is_err());
+        assert!(run(&make_args("", "hit", vec!["a//b"]), false, &mut child_cb).is_err());
+        assert!(run(&make_args("", "hit", vec!["a\nb"]), false, &mut child_cb).is_err());
+        assert!(run(&make_args("r", "hit", vec![&vcs_s]), false, &mut child_cb).is_err());
+        assert!(run(&make_args("l", "hit", vec![&vcs_s]), false, &mut child_cb).is_err());
 
         // Partial child fallback after `out.written = true` (triggered by a missing operand message first):
         // bad UTF-16 triggers `Unsure`, invoking `child` callback for Lines, List, and failure paths!
@@ -1514,22 +1525,22 @@ mod tests {
 
         // Before anything written -> Err(why)
         let a_pre = make_args("", "hit", vec![&bad_u16_s]);
-        assert!(run(&a_pre, &mut child_cb).is_err());
+        assert!(run(&a_pre, false, &mut child_cb).is_err());
 
         // After `missing_s` writes a warning (`out.written == true`) -> invokes `child` callback!
         let mut child_ok =
             |_a: &[String]| -> Option<(i32, Vec<u8>)> { Some((0, b"child:1\n".to_vec())) };
         let a_post_lines = make_args("", "hit", vec![&missing_s, &bad_u16_s]);
-        assert_eq!(run(&a_post_lines, &mut child_ok).unwrap(), 2);
+        assert_eq!(run(&a_post_lines, false, &mut child_ok).unwrap(), 2);
         let a_post_list = make_args("l", "hit", vec![&missing_s, &bad_u16_s]);
-        assert_eq!(run(&a_post_list, &mut child_ok).unwrap(), 2);
+        assert_eq!(run(&a_post_list, false, &mut child_ok).unwrap(), 2);
         let a_post_fail = make_args("", "hit", vec![&missing_s, &bad_u16_s]);
-        assert_eq!(run(&a_post_fail, &mut child_cb).unwrap(), 2);
+        assert_eq!(run(&a_post_fail, false, &mut child_cb).unwrap(), 2);
 
         // a panic after output must not reach the caller, which would run zsh again;
         // before output it does
         let mut child_panic = |_a: &[String]| -> Option<(i32, Vec<u8>)> { panic!("child") };
-        assert_eq!(run(&a_post_lines, &mut child_panic).unwrap(), 2);
+        assert_eq!(run(&a_post_lines, false, &mut child_panic).unwrap(), 2);
 
         // `own_output` on regular file returns Ok(false)
         assert!(!own_output(&a_s).unwrap());
@@ -1545,9 +1556,9 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         let empty_s = empty.to_string_lossy().into_owned();
         let a_l = make_args("L", "hit", vec![&empty_s]);
-        assert_eq!(run(&a_l, &mut child_cb).unwrap(), 0);
+        assert_eq!(run(&a_l, false, &mut child_cb).unwrap(), 0);
         let a_c = make_args("c", "hit", vec![&empty_s]);
-        assert_eq!(run(&a_c, &mut child_cb).unwrap(), 1);
+        assert_eq!(run(&a_c, false, &mut child_cb).unwrap(), 1);
         let _ = input_is_null();
         assert!(output_file(-1).is_err());
 
@@ -1558,7 +1569,7 @@ mod tests {
         let multi_s = multi_f.to_string_lossy().into_owned();
         let mut a_multi = make_args("E", "alpha|gamma", vec![&multi_s]);
         a_multi.pattern_args = vec!["alpha", "gamma"];
-        assert_eq!(run(&a_multi, &mut child_cb).unwrap(), 0);
+        assert_eq!(run(&a_multi, false, &mut child_cb).unwrap(), 0);
         // Directly exercise `Query::find` on `Matcher::Re`
         let q_multi = Query::new(&a_multi).unwrap();
         assert!(q_multi.find(b"gamma three", 0).is_some());
@@ -1566,24 +1577,30 @@ mod tests {
         // 2. Inverted `-v` across Normal, Count (`-c`), List (`-l`), Without (`-L`), Quiet (`-q`)
         for fl in ["v", "vc", "vl", "vL", "vq", "vn"] {
             let a_inv = make_args(fl, "beta", vec![&multi_s]);
-            let _ = run(&a_inv, &mut child_cb);
+            let _ = run(&a_inv, false, &mut child_cb);
         }
         // 3. Odd filename starting with `-` (hits odd-file-name warning if fallback needed)
         let odd_f = dir.join("-odd.txt");
         std::fs::write(&odd_f, b"\xff\xfeA\x00\n").unwrap();
         let odd_s = odd_f.to_string_lossy().into_owned();
         let a_odd = make_args("n", "A", vec![&odd_s]);
-        let _ = run(&a_odd, &mut child_cb);
+        let _ = run(&a_odd, false, &mut child_cb);
 
         // Wave P: `search` empty-operands branches (-c, -Hc, -lv, -L, -qv, default), `odd_name` before & after
         // `out.written == true`, `walk` on FIFO (not regular file), `walk` on $HOME, `walk` with no operands & non-null stdin
         let odd_bad = dir.join("-bad_u16.txt");
         std::fs::write(&odd_bad, [0xffu8, 0xfe, 0x00, 0xd8]).unwrap();
         let odd_bad_s = odd_bad.to_string_lossy().into_owned();
-        assert!(run(&make_args("", "hit", vec![&odd_bad_s]), &mut child_cb).is_err());
+        assert!(run(
+            &make_args("", "hit", vec![&odd_bad_s]),
+            false,
+            &mut child_cb
+        )
+        .is_err());
         assert_eq!(
             run(
                 &make_args("", "hit", vec![&missing_s, &odd_bad_s]),
+                false,
                 &mut child_cb
             )
             .unwrap(),
@@ -1619,7 +1636,7 @@ mod tests {
                 failed: false,
                 written: false,
             };
-            let _ = search(&pr, &lw, None, &mut out, &mut child_cb);
+            let _ = search(&pr, &lw, None, false, &mut out, &mut child_cb);
         }
         // `walk` on FIFO -> Err("not a regular file")
         let fifo_p = dir.join("test.fifo");
@@ -1641,10 +1658,16 @@ mod tests {
         std::fs::create_dir_all(&nl_dir).unwrap();
         let _ = std::fs::write(nl_dir.join("bad\nname.txt"), "hit\n");
         let nl_dir_s = nl_dir.to_string_lossy().into_owned();
-        assert!(run(&make_args("r", "hit", vec![&nl_dir_s]), &mut child_cb).is_err());
+        assert!(run(
+            &make_args("r", "hit", vec![&nl_dir_s]),
+            false,
+            &mut child_cb
+        )
+        .is_err());
         // `walk` on "." prefix branch via relative path after `expand_dir`
         let _ = run(
             &make_args("r", "hit", vec![&dir.to_string_lossy()]),
+            false,
             &mut child_cb,
         );
         // `-R` on a clean directory with a file + `.gitignore`
@@ -1654,7 +1677,12 @@ mod tests {
         std::fs::write(clean_r.join("ok.txt"), "hit deref\n").unwrap();
         let clean_r_s = clean_r.to_string_lossy().into_owned();
         assert_eq!(
-            run(&make_args("R", "hit", vec![&clean_r_s]), &mut child_cb).unwrap(),
+            run(
+                &make_args("R", "hit", vec![&clean_r_s]),
+                false,
+                &mut child_cb
+            )
+            .unwrap(),
             0
         );
 

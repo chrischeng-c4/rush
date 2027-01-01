@@ -1,6 +1,6 @@
 #!/bin/sh
-# Check whether a Claude Code zsh snapshot's `function grep` matches rush's
-# known GREP_FUNCTION_HASH.
+# Check whether a Claude Code zsh snapshot's `function grep` matches a verified
+# entry in rush's KNOWN_GREP_VERSIONS.
 #
 # Usage:
 #   scripts/check-claude-snapshot.sh [snapshot-path]
@@ -123,17 +123,65 @@ else
     printf '%s: not known (missing or unrecognized `function grep`)\n' "$SNAPSHOT"
 fi
 
-cat <<'EOF'
+case "$RESULT" in
+    *"diagnostic only"*)
+        cat <<'EOF'
 
 Action required after Claude Code update (see README.md -> "Claude Code 改版後"):
-  When `not known` is reported, rush safely falls back all `grep` calls to zsh
-  (correct output, without in-process grep speedup). To re-enable rush grep:
-  1. Copy the new `function grep { ... }` into tests/fixtures/claude_grep_function.txt
-     (replacing paths with @HOME@, @BASE@, @PARENT@, @CLAUDE1@, @CLAUDE2@).
-  2. Update `GREP_FUNCTION_HASH` in src/agent.rs to the new hash printed above.
-  3. Re-run parity verification:
-     cargo test --test agent_prefix grep_function_of_claude_code
-  4. Commit the updated fixture and hash only after all parity tests pass.
+  This hash is diagnostic only and CANNOT be added directly to
+  `KNOWN_GREP_VERSIONS` in src/agent.rs: either `function grep` appears more
+  than once in the snapshot, or its structure did not pass strict verification
+  (`grep_function_hash`). Runtime routing safely falls back all `grep` calls
+  to zsh.
+  1. Ensure the snapshot has a single `function grep { ... }` definition, and
+     diff it against the latest fixture in tests/fixtures/.
+  2. If the new version changed program checks or `ugrep` flags, update the
+     strict verification rules in src/agent.rs (`grep_function_hash`) first.
+  3. Re-run scripts/check-claude-snapshot.sh to obtain a strict candidate hash
+     before adding a versioned fixture and `KNOWN_GREP_VERSIONS` entry.
 EOF
+        ;;
+    *"strict candidate"*)
+        cat <<'EOF'
+
+Action required after Claude Code update (see README.md -> "Claude Code 改版後"):
+  The hash above passed strict verification and is a strict candidate not yet
+  in `KNOWN_GREP_VERSIONS`. Runtime routing safely falls back all `grep` calls
+  to zsh until verified and registered.
+  1. Save the new `function grep { ... }` into
+     tests/fixtures/claude_grep_function_v<version>.txt (replacing paths with
+     @HOME@, @BASE@, @PARENT@, @CLAUDE1@, @CLAUDE2@).
+  2. Add a version-specific parity test (e.g., tests/snapshot_<version>.rs,
+     modeled on tests/snapshot_2_1_358.rs) that loads
+     tests/fixtures/claude_grep_function_v<version>.txt directly and asserts:
+     - stdout, stderr, exit status, and fallbacks match /bin/zsh running the
+       original function in both C and en_US.UTF-8 locales
+     - `RUSH_AGENT_TRACE` routes supported commands to `rush` (so a silent
+       fallback to `zsh` cannot pass by accident)
+     - a mutated copy of the candidate fixture falls back to `zsh` with
+       `function not known`
+  3. Register a `KnownGrepVersion` entry (version, strict hash, fixture path,
+     opt_guard) in `KNOWN_GREP_VERSIONS` in src/agent.rs, then run your new
+     candidate test (and confirm it fails if the candidate fixture is wrong):
+     cargo test --locked --test snapshot_<version> -- --nocapture
+     Also run the legacy ugrep regression test (uses the fixed legacy 2.1.346
+     fixture `tests/fixtures/claude_grep_function.txt`; does NOT test the new
+     candidate fixture):
+     cargo test --locked --test agent_prefix grep_function_of_claude_code
+  4. Commit the candidate fixture, `KNOWN_GREP_VERSIONS` entry, and new test
+     only after all checks above pass.
+EOF
+        ;;
+    *)
+        cat <<'EOF'
+
+Action required after Claude Code update (see README.md -> "Claude Code 改版後"):
+  No `function grep { ... }` block was recognized, so no strict candidate hash
+  is available for `KNOWN_GREP_VERSIONS` in src/agent.rs. Runtime routing
+  safely falls back all `grep` calls to zsh. Check the snapshot contents and
+  re-run scripts/check-claude-snapshot.sh once the function definition is found.
+EOF
+        ;;
+esac
 
 exit 1

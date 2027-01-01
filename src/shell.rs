@@ -80,7 +80,7 @@ pub struct Opts {
     /// Agent prefix mode, and the snapshot has the `grep` function of Claude Code: the
     /// path of zsh and of the snapshot, and true if the alias of `grep` is in force too.
     /// See `agent::grep_run`.
-    pub grep_fn: Option<(String, String, bool)>,
+    pub grep_fn: Option<crate::agent::GrepFn>,
     pub find_fn: Option<Rc<crate::agent_find::Programs>>,
 }
 
@@ -192,6 +192,8 @@ pub struct Shell {
     pub telem_route: &'static str,
     pub telem_gate_wait_us: u64,
     active_gates: Vec<(i32, crate::ipc::GateGuard)>,
+    pipe_gate_depth: usize,
+    gate_group: Option<String>,
     pub dir_stack: Vec<String>,
     pub history_entries: Vec<String>,
 }
@@ -207,6 +209,13 @@ fn static_name(sc: &SimpleCmd) -> Option<&str> {
     match sc.words.first()?.as_slice() {
         [Part::Lit(s)] if !pattern::word_has_glob(s) => Some(s),
         _ => None,
+    }
+}
+
+fn literal_cow(w: &Word) -> Option<std::borrow::Cow<'_, str>> {
+    match w.as_slice() {
+        [Part::Lit(s)] | [Part::Quoted(s)] => Some(std::borrow::Cow::Borrowed(s.as_str())),
+        _ => crate::guard::literal(w).map(std::borrow::Cow::Owned),
     }
 }
 
@@ -292,6 +301,10 @@ impl Shell {
             telem_route: "rush_inproc",
             telem_gate_wait_us: 0,
             active_gates: Vec::new(),
+            pipe_gate_depth: 0,
+            gate_group: std::env::var("RUSH_GATE_GROUP")
+                .ok()
+                .filter(|s| !s.is_empty()),
             dir_stack: Vec::new(),
             history_entries: Vec::new(),
         };
@@ -686,6 +699,9 @@ impl Shell {
                         libc::tcsetpgrp(self.tty_fd, libc::getpgrp());
                     }
                 }
+            }
+            for (_, g) in std::mem::take(&mut self.active_gates) {
+                std::mem::forget(g);
             }
             for fd in std::mem::take(&mut self.internal_fds) {
                 sys::close(fd);
@@ -1144,7 +1160,16 @@ impl Shell {
         }
         self.jobs.retain(|p| *p != pid);
         self.cur_pids.retain(|p| *p != pid);
-        self.active_gates.retain(|(p, _)| *p != pid);
+        self.active_gates.retain(|(p, g)| {
+            if *p == pid {
+                if let Some(fd) = g.uds_fd() {
+                    self.internal_fds.retain(|f| *f != fd);
+                }
+                false
+            } else {
+                true
+            }
+        });
         if !self.job_table.is_empty() {
             for j in self.job_table.iter_mut() {
                 j.pids.retain(|p| *p != pid);
@@ -1649,6 +1674,13 @@ impl Shell {
             self.cur_pids.clear();
         }
         if pid == 0 {
+            self.pipe_gate_depth = 0;
+            if let Some(ref mut gg) = self.gate_group {
+                if let Some(rest) = gg.strip_prefix("p:") {
+                    let first = rest.split_once(',').map_or(rest, |(a, _)| a);
+                    *gg = format!("j:{first}");
+                }
+            }
             // a shell without job control: the keys that end a command do not end its jobs
             if !job && !self.reset_sigs {
                 signal::ignore(libc::SIGINT);
@@ -1846,9 +1878,476 @@ impl Shell {
             if group.len() == cmds.len() {
                 return Ok(self.run_group(group, cmds));
             }
-            return self.run_pipe_groups(cmds, Some(group), None);
+            return self.run_pipe_with_gate(cmds, Some(group));
         }
-        self.run_pipe_groups(cmds, None, None)
+        self.run_pipe_with_gate(cmds, None)
+    }
+
+    fn run_pipe_with_gate(&mut self, cmds: &[Command], first: Option<fusion::Group>) -> R {
+        let prev_group = self.gate_group.clone();
+        let mut pipe_gate = if !self.interactive && self.pipe_gate_depth == 0 {
+            self.pipeline_heavy_tool(cmds).and_then(|tool| {
+                let ignore_held = self.gate_group.is_some();
+                let (grp, join) = self
+                    .gate_group
+                    .as_deref()
+                    .map(crate::ipc::parse_gate_group_env)
+                    .unwrap_or((None, None));
+                let fresh;
+                let req_group = match grp {
+                    Some(g) => g,
+                    None => {
+                        fresh = crate::ipc::new_gate_group_id();
+                        &fresh
+                    }
+                };
+                crate::ipc::acquire_gate_with_group(tool, Some(req_group), join, ignore_held)
+            })
+        } else {
+            None
+        };
+        let legacy_daemon = pipe_gate.as_ref().is_some_and(|g| !g.group_supported);
+        if legacy_daemon {
+            // An older protocol-2 daemon omits `"group":true` and cannot admit
+            // nested stages (such as `rush -c 'cargo ...'`) into a parent slot.
+            // Release the slot immediately and fall back to the pre-group
+            // per-stage behavior instead of holding a slot across stages.
+            drop(pipe_gate.take());
+            self.gate_group = None;
+        }
+        if let Some(ref g) = pipe_gate {
+            self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
+            self.pipe_gate_depth += 1;
+            if let Some(fd) = g.uds_fd() {
+                self.internal_fds.push(fd);
+            }
+            if let Some(ref active) = g.active_group {
+                self.gate_group = Some(format!("j:{active}"));
+            }
+        } else if !legacy_daemon
+            && !self.interactive
+            && self.pipe_gate_depth == 0
+            && crate::ipc::daemon_available()
+        {
+            let already_coop = self
+                .gate_group
+                .as_deref()
+                .is_some_and(|s| s.starts_with("p:"));
+            if !already_coop {
+                let id = crate::ipc::new_gate_group_id();
+                let anc = self
+                    .gate_group
+                    .as_deref()
+                    .and_then(|s| crate::ipc::parse_gate_group_env(s).1);
+                self.gate_group = Some(match anc {
+                    Some(a) => format!("p:{id},{a}"),
+                    None => format!("p:{id}"),
+                });
+            }
+        }
+        let res = self.run_pipe_groups(cmds, first, None);
+        if let Some(fd) = pipe_gate.as_ref().and_then(crate::ipc::GateGuard::uds_fd) {
+            self.internal_fds.retain(|f| *f != fd);
+        }
+        if pipe_gate.is_some() {
+            self.pipe_gate_depth -= 1;
+        }
+        self.gate_group = prev_group;
+        drop(pipe_gate);
+        res
+    }
+
+    fn pipeline_heavy_tool(&self, cmds: &[Command]) -> Option<&'static str> {
+        let mut visited = Vec::new();
+        for cmd in cmds {
+            if let Some(tool) = self.cmd_heavy_tool(cmd, &mut visited) {
+                return Some(tool);
+            }
+        }
+        None
+    }
+
+    fn prog_heavy_tool(&self, prog: &Program, visited: &mut Vec<String>) -> Option<&'static str> {
+        for item in &prog.items {
+            if let Some(tool) = self.pipe_heavy_tool(&item.andor.first, visited) {
+                return Some(tool);
+            }
+            for (_, p) in &item.andor.rest {
+                if let Some(tool) = self.pipe_heavy_tool(p, visited) {
+                    return Some(tool);
+                }
+            }
+        }
+        None
+    }
+
+    fn pipe_heavy_tool(&self, pipe: &Pipeline, visited: &mut Vec<String>) -> Option<&'static str> {
+        for cmd in &pipe.cmds {
+            if let Some(tool) = self.cmd_heavy_tool(cmd, visited) {
+                return Some(tool);
+            }
+        }
+        None
+    }
+
+    fn parts_heavy_tool(&self, parts: &[Part], visited: &mut Vec<String>) -> Option<&'static str> {
+        for part in parts {
+            match part {
+                Part::CmdSub(p) => {
+                    if let Some(tool) = self.prog_heavy_tool(p, visited) {
+                        return Some(tool);
+                    }
+                }
+                Part::DQ(inner) | Part::Arith(inner) => {
+                    if let Some(tool) = self.parts_heavy_tool(inner, visited) {
+                        return Some(tool);
+                    }
+                }
+                Part::Param(pe) => {
+                    let sub = match &pe.op {
+                        ParamOp::Default { word, .. }
+                        | ParamOp::Assign { word, .. }
+                        | ParamOp::Error { word, .. }
+                        | ParamOp::Alt { word, .. }
+                        | ParamOp::TrimPrefix { word, .. }
+                        | ParamOp::TrimSuffix { word, .. } => self.parts_heavy_tool(word, visited),
+                        ParamOp::Replace { pat, rep, .. } => self
+                            .parts_heavy_tool(pat, visited)
+                            .or_else(|| self.parts_heavy_tool(rep, visited)),
+                        ParamOp::Substr { off, len } => {
+                            self.parts_heavy_tool(off, visited).or_else(|| {
+                                len.as_deref()
+                                    .and_then(|l| self.parts_heavy_tool(l, visited))
+                            })
+                        }
+                        ParamOp::Plain | ParamOp::Length | ParamOp::Modify(_) => None,
+                    };
+                    if sub.is_some() {
+                        return sub;
+                    }
+                }
+                Part::Lit(_) | Part::Quoted(_) | Part::Tilde(_) => {}
+            }
+        }
+        None
+    }
+
+    fn redirs_heavy_tool(
+        &self,
+        redirs: &[Redirect],
+        visited: &mut Vec<String>,
+    ) -> Option<&'static str> {
+        for r in redirs {
+            if let Some(tool) = self.parts_heavy_tool(&r.word, visited) {
+                return Some(tool);
+            }
+            if let Some(here) = &r.here {
+                if let Some(tool) = self.parts_heavy_tool(&here.borrow(), visited) {
+                    return Some(tool);
+                }
+            }
+        }
+        None
+    }
+
+    fn cond_heavy_tool(&self, expr: &CondExpr, visited: &mut Vec<String>) -> Option<&'static str> {
+        match expr {
+            CondExpr::Word(w) | CondExpr::Unary(_, w) => self.parts_heavy_tool(w, visited),
+            CondExpr::Binary(a, _, b) => self
+                .parts_heavy_tool(a, visited)
+                .or_else(|| self.parts_heavy_tool(b, visited)),
+            CondExpr::Not(e) => self.cond_heavy_tool(e, visited),
+            CondExpr::And(a, b) | CondExpr::Or(a, b) => self
+                .cond_heavy_tool(a, visited)
+                .or_else(|| self.cond_heavy_tool(b, visited)),
+        }
+    }
+
+    fn cmd_heavy_tool(&self, cmd: &Command, visited: &mut Vec<String>) -> Option<&'static str> {
+        match cmd {
+            Command::Simple(sc) => {
+                for (_, w) in &sc.assigns {
+                    if let Some(tool) = self.parts_heavy_tool(w, visited) {
+                        return Some(tool);
+                    }
+                }
+                for w in &sc.words {
+                    if let Some(tool) = self.parts_heavy_tool(w, visited) {
+                        return Some(tool);
+                    }
+                }
+                if let Some(tool) = self.redirs_heavy_tool(&sc.redirs, visited) {
+                    return Some(tool);
+                }
+                let mut idx = 0;
+                let mut bypassed_funcs = false;
+                let name = loop {
+                    let word = sc.words.get(idx)?;
+                    let cow = literal_cow(word)?;
+                    let base = cow.rsplit('/').next().unwrap_or(cow.as_ref());
+                    match base {
+                        "command" => {
+                            bypassed_funcs = true;
+                            idx += 1;
+                            let mut query_only = false;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if !w.starts_with('-') || w == "-" {
+                                    break;
+                                }
+                                if w.contains('v') || w.contains('V') {
+                                    query_only = true;
+                                }
+                                idx += 1;
+                            }
+                            if query_only {
+                                return None;
+                            }
+                        }
+                        "exec" => {
+                            idx += 1;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if w == "-a" {
+                                    idx += 2;
+                                    continue;
+                                }
+                                if !w.starts_with('-') || w == "-" {
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                        }
+                        "env" => {
+                            idx += 1;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if matches!(w.as_ref(), "-u" | "-C" | "-S") {
+                                    idx += 2;
+                                    continue;
+                                }
+                                if w.starts_with('-') && w != "-" {
+                                    idx += 1;
+                                    continue;
+                                }
+                                if w.contains('=') {
+                                    idx += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        "nice" => {
+                            idx += 1;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if w == "-n" {
+                                    idx += 2;
+                                    continue;
+                                }
+                                if w.starts_with('-') && w != "-" {
+                                    idx += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        "nohup" | "time" | "noglob" | "nocorrect" | "setsid" => {
+                            idx += 1;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if !w.starts_with('-') || w == "-" {
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                        }
+                        "timeout" | "gtimeout" => {
+                            idx += 1;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if matches!(w.as_ref(), "-s" | "-k") {
+                                    idx += 2;
+                                    continue;
+                                }
+                                if w.starts_with('-') && w != "-" {
+                                    idx += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                            // Skip the duration operand
+                            idx += 1;
+                        }
+                        "caffeinate" | "stdbuf" => {
+                            idx += 1;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if matches!(w.as_ref(), "-t" | "-w" | "-i" | "-o" | "-e") {
+                                    idx += 2;
+                                    continue;
+                                }
+                                if w.starts_with('-') && w != "-" {
+                                    idx += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        "arch" => {
+                            idx += 1;
+                            while let Some(w) = sc.words.get(idx).and_then(literal_cow) {
+                                if w == "--" {
+                                    idx += 1;
+                                    break;
+                                }
+                                if w == "-arch" {
+                                    idx += 2;
+                                    continue;
+                                }
+                                if w.starts_with('-') && w != "-" {
+                                    idx += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        _ => break cow,
+                    }
+                };
+                let base = name.rsplit('/').next().unwrap_or(name.as_ref());
+                if let Some(tool) = match base {
+                    "cargo" => Some("cargo"),
+                    "rustc" => Some("rustc"),
+                    "tsc" => Some("tsc"),
+                    "pytest" => Some("pytest"),
+                    "xcodebuild" => Some("xcodebuild"),
+                    "swift" => Some("swift"),
+                    "go" | "npm" | "pnpm" | "yarn" | "bun" => {
+                        let mut sub = None;
+                        for w in sc.words.iter().skip(idx + 1).take(4) {
+                            let Some(arg) = literal_cow(w) else {
+                                break;
+                            };
+                            if !arg.starts_with('-') {
+                                sub = Some(arg);
+                                break;
+                            }
+                        }
+                        sub.as_deref().and_then(|s| {
+                            crate::ipc::classify_heavy_tool_iter(base, std::iter::once(s))
+                        })
+                    }
+                    _ => None,
+                } {
+                    return Some(tool);
+                }
+                if !bypassed_funcs && !self.funcs.is_empty() {
+                    if let Some(body) = self.funcs.get(name.as_ref()) {
+                        if !visited.iter().any(|v| v == name.as_ref()) {
+                            visited.push(name.as_ref().to_string());
+                            let found = self.cmd_heavy_tool(body, visited);
+                            visited.pop();
+                            if found.is_some() {
+                                return found;
+                            }
+                        }
+                    }
+                }
+                if matches!(base, "rush" | "sh" | "bash" | "zsh") {
+                    if let Some(rel) = sc
+                        .words
+                        .iter()
+                        .skip(idx + 1)
+                        .position(|w| literal_cow(w).is_some_and(|s| s == "-c"))
+                    {
+                        if let Some(script) = sc.words.get(idx + 1 + rel + 1).and_then(literal_cow)
+                        {
+                            let parsed = if self.opts.zsh {
+                                parser::parse_zsh(&script)
+                            } else {
+                                parser::parse(&script)
+                            };
+                            if let Ok(prog) = parsed {
+                                return self.prog_heavy_tool(&prog, visited);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Command::Compound(c, redirs) => {
+                if let Some(tool) = self.redirs_heavy_tool(redirs, visited) {
+                    return Some(tool);
+                }
+                match c {
+                    Compound::Brace(p) | Compound::Subshell(p) => self.prog_heavy_tool(p, visited),
+                    Compound::If { conds, els } => {
+                        for (cond, body) in conds {
+                            if let Some(tool) = self
+                                .prog_heavy_tool(cond, visited)
+                                .or_else(|| self.prog_heavy_tool(body, visited))
+                            {
+                                return Some(tool);
+                            }
+                        }
+                        els.as_ref().and_then(|p| self.prog_heavy_tool(p, visited))
+                    }
+                    Compound::While { cond, body, .. } => self
+                        .prog_heavy_tool(cond, visited)
+                        .or_else(|| self.prog_heavy_tool(body, visited)),
+                    Compound::For { words, body, .. } => {
+                        if let Some(ws) = words {
+                            for w in ws {
+                                if let Some(tool) = self.parts_heavy_tool(w, visited) {
+                                    return Some(tool);
+                                }
+                            }
+                        }
+                        self.prog_heavy_tool(body, visited)
+                    }
+                    Compound::Case { word, arms, .. } => {
+                        if let Some(tool) = self.parts_heavy_tool(word, visited) {
+                            return Some(tool);
+                        }
+                        for (pats, body) in arms {
+                            for p in pats {
+                                if let Some(tool) = self.parts_heavy_tool(p, visited) {
+                                    return Some(tool);
+                                }
+                            }
+                            if let Some(tool) = self.prog_heavy_tool(body, visited) {
+                                return Some(tool);
+                            }
+                        }
+                        None
+                    }
+                    Compound::Cond { expr, .. } => self.cond_heavy_tool(expr, visited),
+                }
+            }
+            Command::FuncDef(_, _, _) => None,
+        }
     }
 
     fn run_pipe_groups(
@@ -2580,6 +3079,11 @@ impl Shell {
                 // Even an exec-mode child must map the wrapper status.
                 // A directly launched pipeline stage is reaped by run_pipe_groups.
                 let launch = if let Some(path) = wrapper.executable() {
+                    if wrapper.rejects_prune_delete(&argv[1..], self.get_var("IFS").as_deref()) {
+                        sys::err_raw(crate::agent_find::PRUNE_DELETE_MSG);
+                        self.restore(saved);
+                        return Ok(Launch::Done(2));
+                    }
                     let bfs = wrapper.bfs_argv(&argv[1..]);
                     self.spawn_as(&bfs, &temp, Mode::Wait, Some(path))
                 } else {
@@ -2601,7 +3105,13 @@ impl Shell {
         // standard input of the shell, if this command has another one
         let mut keep0 = -1;
         if tool && argv[0] == "grep" {
-            if let Some((zsh, snapshot, alias)) = self.opts.grep_fn.clone() {
+            if let Some(crate::agent::GrepFn {
+                zsh,
+                snapshot,
+                alias,
+                opt_guard,
+            }) = self.opts.grep_fn.clone()
+            {
                 use crate::agent::GrepRun;
                 // a file that rush cannot read as ugrep does: the function
                 // searches it alone, and its output is read here
@@ -2609,7 +3119,7 @@ impl Shell {
                     let call = crate::agent::grep_zsh_argv(&zsh, &snapshot, call);
                     self.capture(&call, &temp)
                 };
-                let step = crate::agent::grep_run(&argv[1..], alias, &mut child);
+                let step = crate::agent::grep_run(&argv[1..], alias, opt_guard, &mut child);
                 let input = match step {
                     GrepRun::No | GrepRun::Rush(None) => -1,
                     GrepRun::Rush(Some(fd)) => fd,
@@ -3222,8 +3732,29 @@ impl Shell {
             }
         }
         self.telem_route = "rush_ext";
-        let gate_guard = if !self.interactive {
-            crate::ipc::classify_heavy_tool(argv).and_then(crate::ipc::acquire_gate)
+        let heavy_tool = if !self.interactive {
+            crate::ipc::classify_heavy_tool(argv)
+        } else {
+            None
+        };
+        let gate_guard = if self.pipe_gate_depth == 0 {
+            heavy_tool.and_then(|tool| {
+                let ignore_held = self.gate_group.is_some();
+                let (grp, join) = self
+                    .gate_group
+                    .as_deref()
+                    .map(crate::ipc::parse_gate_group_env)
+                    .unwrap_or((None, None));
+                let fresh;
+                let req_group = match grp {
+                    Some(g) => g,
+                    None => {
+                        fresh = crate::ipc::new_gate_group_id();
+                        &fresh
+                    }
+                };
+                crate::ipc::acquire_gate_with_group(tool, Some(req_group), join, ignore_held)
+            })
         } else {
             None
         };
@@ -3231,9 +3762,37 @@ impl Shell {
             self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
         }
         let mut gate_temp: Vec<(String, String)>;
-        let eff_temp: &[(String, String)] = if gate_guard.is_some() {
+        let pass_held = heavy_tool.is_some() && (gate_guard.is_some() || self.pipe_gate_depth > 0);
+        let (child_group, clear_group) = if let Some(ref g) = gate_guard {
+            if g.group_supported {
+                (
+                    g.active_group.as_ref().map(|active| format!("j:{active}")),
+                    false,
+                )
+            } else {
+                // Legacy daemon: rely on `RUSH_GATE_HELD=1` and clear any
+                // inherited `RUSH_GATE_GROUP` so nested heavy commands do not
+                // ignore `RUSH_GATE_HELD=1` and re-queue on the legacy daemon.
+                let has_env_group = self.gate_group.is_some()
+                    || self
+                        .vars
+                        .get("RUSH_GATE_GROUP")
+                        .is_some_and(|v| v.exported && !v.val.is_empty());
+                (None, has_env_group)
+            }
+        } else {
+            (self.gate_group.clone(), false)
+        };
+        let eff_temp: &[(String, String)] = if pass_held || child_group.is_some() || clear_group {
             gate_temp = temp.to_vec();
-            gate_temp.push(("RUSH_GATE_HELD".to_string(), "1".to_string()));
+            if pass_held {
+                gate_temp.push(("RUSH_GATE_HELD".to_string(), "1".to_string()));
+            }
+            if let Some(grp) = child_group {
+                gate_temp.push(("RUSH_GATE_GROUP".to_string(), grp));
+            } else if clear_group {
+                gate_temp.push(("RUSH_GATE_GROUP".to_string(), String::new()));
+            }
             &gate_temp
         } else {
             temp
@@ -3392,6 +3951,9 @@ impl Shell {
                     let st = self.wait_pid(pid);
                     drop(g);
                     return Launch::Done(st);
+                }
+                if let Some(fd) = g.uds_fd() {
+                    self.internal_fds.push(fd);
                 }
                 self.active_gates.push((pid, g));
             }
