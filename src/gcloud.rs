@@ -1,5 +1,8 @@
 //! Accelerated `gcloud` read-only subset (Issues 017 and 022).
 //!
+//! Ported in part from Google Cloud SDK 594.0.1 (Apache-2.0, Copyright Google LLC):
+//! property precedence, config/configurations command dispatch, and CLI messages.
+//!
 //! Two execution tiers:
 //! 1. In-process fast path (`try_run_gcloud`):
 //!    - `gcloud config get-value <section/property>` (and alias `config get`)
