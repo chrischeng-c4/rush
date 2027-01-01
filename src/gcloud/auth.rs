@@ -595,12 +595,15 @@ fn run_revoke(
         };
 
         let cred_type = cred.get_str("type").unwrap_or("");
+        let mut server_revoked = false;
         if cred_type == "authorized_user" {
             match token::revoke_user_credential(&cred, oauth_base) {
                 Ok(RevokeOutcome::Revoked) => {
                     revoked_user_cred = true;
+                    server_revoked = true;
                 }
                 Ok(RevokeOutcome::AlreadyRevoked) => {
+                    server_revoked = true;
                     stderr.push_str(&format!(
                         "WARNING: [{acct}] already inactive (previously revoked?)\n"
                     ));
@@ -619,6 +622,26 @@ fn run_revoke(
             ));
         }
 
+        // Remove local credential stores FIRST so a SQLite/file failure never
+        // clears `core/account` while the credential is still present.
+        if let Err(e) = store.remove(acct) {
+            if server_revoked {
+                invalidate_daemon_cache(&cfg.config_dir, env);
+                return err_out(
+                    "auth.revoke",
+                    &format!(
+                        "Token for [{acct}] was already revoked at Google (no longer usable), but local removal failed: {e}; active configuration [core/account] was left unchanged."
+                    ),
+                );
+            }
+            return err_out(
+                "auth.revoke",
+                &format!(
+                    "Failed to remove local credentials for [{acct}]: {e}; active configuration [core/account] was left unchanged."
+                ),
+            );
+        }
+
         if active_account.as_deref() == Some(acct.as_str()) {
             let target_cfg =
                 if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
@@ -632,12 +655,14 @@ fn run_revoke(
                 "core",
                 "account",
             ) {
-                return err_out("auth.revoke", &e.to_string());
+                invalidate_daemon_cache(&cfg.config_dir, env);
+                return err_out(
+                    "auth.revoke",
+                    &format!(
+                        "Credentials for [{acct}] were removed locally, but clearing core/account failed: {e}"
+                    ),
+                );
             }
-        }
-
-        if let Err(e) = store.remove(acct) {
-            return err_out("auth.revoke", &e.to_string());
         }
     }
 
@@ -807,32 +832,29 @@ fn run_activate_service_account(
         Ok(s) => s,
         Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
     };
-    let prev_cred = store.credential(&account).ok().flatten();
-    let prev_token = store.access_token(&account).ok().flatten();
+    let prev_snap = match store.snapshot_account(&account) {
+        Ok(s) => s,
+        Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
+    };
     let prev_account = cfg.property("core", "account").map(str::to_string);
+
+    let with_rollback = |err_msg: String, store: &Store| -> CliOutput {
+        match prev_snap.restore(store) {
+            Ok(()) => err_out("auth.activate-service-account", &err_msg),
+            Err(re) => err_out(
+                "auth.activate-service-account",
+                &format!("{err_msg}; additionally, {re}"),
+            ),
+        }
+    };
 
     if let Err(e) = store.save_credential(&account, &normalized_cred) {
         return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
     if let Err(e) = store.save_cached_token(&account, &cached_token) {
-        if let Some(old) = prev_cred.as_ref() {
-            let _ = store.save_credential(&account, old);
-        } else {
-            let _ = store.remove(&account);
-        }
-        return Some(err_out("auth.activate-service-account", &e.to_string()));
+        return Some(with_rollback(e.to_string(), &store));
     }
 
-    let rollback_store = || {
-        if let Some(old) = prev_cred.as_ref() {
-            let _ = store.save_credential(&account, old);
-        } else {
-            let _ = store.remove(&account);
-        }
-        if let Some(old_tok) = prev_token.as_ref() {
-            let _ = store.save_cached_token(&account, old_tok);
-        }
-    };
     if let Err(e) = crate::gcloud::config_write::set_property(
         &cfg.config_dir,
         target_cfg,
@@ -840,8 +862,7 @@ fn run_activate_service_account(
         "account",
         &account,
     ) {
-        rollback_store();
-        return Some(err_out("auth.activate-service-account", &e.to_string()));
+        return Some(with_rollback(e.to_string(), &store));
     }
     if let Some(ref project) = flags.project {
         if let Err(e) = crate::gcloud::config_write::set_property(
@@ -851,27 +872,26 @@ fn run_activate_service_account(
             "project",
             project,
         ) {
-            match prev_account.as_deref() {
-                Some(old) => {
-                    let _ = crate::gcloud::config_write::set_property(
-                        &cfg.config_dir,
-                        target_cfg,
-                        "core",
-                        "account",
-                        old,
-                    );
-                }
-                None => {
-                    let _ = crate::gcloud::config_write::unset_property(
-                        &cfg.config_dir,
-                        target_cfg,
-                        "core",
-                        "account",
-                    );
-                }
-            }
-            rollback_store();
-            return Some(err_out("auth.activate-service-account", &e.to_string()));
+            let cfg_rb = match prev_account.as_deref() {
+                Some(old) => crate::gcloud::config_write::set_property(
+                    &cfg.config_dir,
+                    target_cfg,
+                    "core",
+                    "account",
+                    old,
+                ),
+                None => crate::gcloud::config_write::unset_property(
+                    &cfg.config_dir,
+                    target_cfg,
+                    "core",
+                    "account",
+                ),
+            };
+            let msg = match cfg_rb {
+                Ok(()) => e.to_string(),
+                Err(ce) => format!("{e}; additionally, restoring core/account failed: {ce}"),
+            };
+            return Some(with_rollback(msg, &store));
         }
     }
 
@@ -1019,7 +1039,13 @@ fn run_adc_revoke(cfg: &LoadedConfig, flags: &GlobalFlags, oauth_base: Option<&s
             Err(e) => return err_out("auth.application-default.revoke", &e.to_string()),
         }
         if let Err(e) = store.remove_adc() {
-            return err_out("auth.application-default.revoke", &e.to_string());
+            return err_out(
+                "auth.application-default.revoke",
+                &format!(
+                    "Credentials were already revoked at Google (no longer usable), but removing [{}] failed: {e}",
+                    adc_path.display()
+                ),
+            );
         }
         local(0, String::new(), "Credentials revoked.\n".into())
     } else {

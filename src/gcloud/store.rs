@@ -696,6 +696,148 @@ pub(crate) fn parse_utc_timestamp(raw: &str) -> Option<i64> {
 // Store Implementation
 // ---------------------------------------------------------------------------
 
+/// Full raw row from `access_tokens.db`, preserving SDK columns across rollback.
+#[derive(Debug, Clone)]
+struct AccessTokenRow {
+    access_token: Option<String>,
+    token_expiry: Option<String>,
+    rapt_token: Option<String>,
+    id_token: Option<String>,
+    regional_access_boundary: Option<String>,
+    regional_access_boundary_expiry: Option<String>,
+}
+
+/// Snapshot of an account's state across `credentials.db`, `access_tokens.db`,
+/// and `legacy_credentials/<account>/`. Shared between `activate-service-account`
+/// and browser login (Work C) so partial writes can be rolled back cleanly,
+/// including removing stray token cache rows when no prior cache existed.
+#[derive(Debug, Clone)]
+pub(crate) struct AccountSnapshot {
+    account: String,
+    credential_row: Option<String>,
+    access_token_row: Option<AccessTokenRow>,
+    legacy_dir_existed: bool,
+    legacy_files: Vec<(String, Vec<u8>, u32)>,
+}
+
+impl AccountSnapshot {
+    /// Restore `credentials.db`, `access_tokens.db`, and
+    /// `legacy_credentials/<account>/` to this snapshot.
+    ///
+    /// Attempts every component and reports all failures instead of silently
+    /// ignoring rollback errors so callers can tell the user the exact state.
+    pub(crate) fn restore(&self, store: &Store) -> Result<(), StoreError> {
+        let mut errors = Vec::new();
+        if let Err(e) = store.restore_credential_row(&self.account, self.credential_row.as_deref())
+        {
+            errors.push(format!("credentials.db: {e}"));
+        }
+        if let Err(e) =
+            store.restore_access_token_row(&self.account, self.access_token_row.as_ref())
+        {
+            errors.push(format!("access_tokens.db: {e}"));
+        }
+        let legacy_dir = store.legacy_credentials_dir(&self.account);
+        if let Err(e) = restore_legacy_dir(&legacy_dir, self.legacy_dir_existed, &self.legacy_files)
+        {
+            errors.push(format!("legacy_credentials: {e}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(StoreError::Io(format!(
+                "rollback incomplete for [{}]: {}",
+                self.account,
+                errors.join("; ")
+            )))
+        }
+    }
+}
+
+fn snapshot_legacy_dir(dir: &Path) -> Result<(bool, Vec<(String, Vec<u8>, u32)>), StoreError> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, Vec::new())),
+        Err(e) => {
+            return Err(StoreError::Io(format!(
+                "cannot inspect {}: {e}",
+                dir.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(StoreError::Io(format!(
+                "legacy credentials path {} is not a directory",
+                dir.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let mut files = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| StoreError::Io(format!("cannot read {}: {e}", dir.display())))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| StoreError::Io(format!("cannot read {}: {e}", dir.display())))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| StoreError::Io(format!("cannot inspect {}: {e}", path.display())))?;
+        if meta.file_type().is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = fs::read(&path)
+                .map_err(|e| StoreError::Io(format!("cannot read {}: {e}", path.display())))?;
+            let mode = meta.permissions().mode() & 0o600;
+            files.push((name, bytes, mode));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((true, files))
+}
+
+fn restore_legacy_dir(
+    dir: &Path,
+    existed: bool,
+    files: &[(String, Vec<u8>, u32)],
+) -> Result<(), StoreError> {
+    if !existed {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(StoreError::Io(format!(
+                    "cannot remove {}: {e}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    ensure_private_dir(dir)?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let keep: BTreeSet<&str> = files.iter().map(|(n, _, _)| n.as_str()).collect();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !keep.contains(name.as_str()) {
+                let p = entry.path();
+                if p.is_dir() {
+                    fs::remove_dir_all(&p).map_err(|e| {
+                        StoreError::Io(format!("cannot remove {}: {e}", p.display()))
+                    })?;
+                } else {
+                    fs::remove_file(&p).map_err(|e| {
+                        StoreError::Io(format!("cannot remove {}: {e}", p.display()))
+                    })?;
+                }
+            }
+        }
+    }
+    for (name, bytes, mode) in files {
+        let dest = dir.join(name);
+        write_private_file(&dest, bytes)?;
+        let target_mode = *mode & 0o600;
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(target_mode));
+    }
+    Ok(())
+}
+
 /// Handle to a `gcloud` configuration directory's credential and token stores.
 ///
 /// Reads and writes the same `credentials.db`, `access_tokens.db`,
@@ -848,8 +990,158 @@ impl Store {
         Ok(Some(json))
     }
 
-    /// Persist a credential JSON for `account` to `credentials.db` and update
-    /// `legacy_credentials/<account>/` (`adc.json` and `.boto`).
+    /// Capture the current state of `account` across `credentials.db`,
+    /// `access_tokens.db`, and `legacy_credentials/<account>/` so a multi-store
+    /// update (such as `activate-service-account` or browser login) can roll
+    /// back cleanly on failure.
+    pub(crate) fn snapshot_account(&self, account: &str) -> Result<AccountSnapshot, StoreError> {
+        validate_account(account)?;
+        let credential_row = self.read_credential_row(account)?;
+        let access_token_row = self.read_access_token_row(account)?;
+        let legacy_dir = self.legacy_credentials_dir(account);
+        let (legacy_dir_existed, legacy_files) = snapshot_legacy_dir(&legacy_dir)?;
+        Ok(AccountSnapshot {
+            account: account.to_string(),
+            credential_row,
+            access_token_row,
+            legacy_dir_existed,
+            legacy_files,
+        })
+    }
+
+    fn read_credential_row(&self, account: &str) -> Result<Option<String>, StoreError> {
+        let path = self.credentials_db_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let db = Db::open(&path, false)?;
+        let stmt = match db.prepare(r#"SELECT value FROM "credentials" WHERE account_id = ?"#) {
+            Ok(s) => s,
+            Err(StoreError::Sqlite { message, .. }) if message.contains("no such table") => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        stmt.bind_text(1, account)?;
+        if stmt.step()? != SQLITE_ROW {
+            return Ok(None);
+        }
+        Ok(stmt.col_text_or_blob(0))
+    }
+
+    fn read_access_token_row(&self, account: &str) -> Result<Option<AccessTokenRow>, StoreError> {
+        let path = self.access_tokens_db_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let db = Db::open(&path, false)?;
+        let stmt = match db.prepare(
+            r#"SELECT access_token, token_expiry, rapt_token, id_token, regional_access_boundary, regional_access_boundary_expiry FROM "access_tokens" WHERE account_id = ?"#,
+        ) {
+            Ok(s) => s,
+            Err(StoreError::Sqlite { message, .. }) if message.contains("no such table") => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        stmt.bind_text(1, account)?;
+        if stmt.step()? != SQLITE_ROW {
+            return Ok(None);
+        }
+        Ok(Some(AccessTokenRow {
+            access_token: stmt.col_text_or_blob(0),
+            token_expiry: stmt.col_text_or_blob(1),
+            rapt_token: stmt.col_text_or_blob(2),
+            id_token: stmt.col_text_or_blob(3),
+            regional_access_boundary: stmt.col_text_or_blob(4),
+            regional_access_boundary_expiry: stmt.col_text_or_blob(5),
+        }))
+    }
+
+    fn restore_credential_row(&self, account: &str, row: Option<&str>) -> Result<(), StoreError> {
+        let db_path = self.credentials_db_path();
+        match row {
+            Some(encoded) => {
+                privatize_db_file(&db_path)?;
+                let db = Db::open(&db_path, true)?;
+                db.with_immediate_tx(|tx| {
+                    Self::ensure_credentials_schema(tx)?;
+                    let stmt = tx.prepare(
+                        r#"REPLACE INTO "credentials" (account_id, value) VALUES (?, ?)"#,
+                    )?;
+                    stmt.bind_text(1, account)?;
+                    stmt.bind_text(2, encoded)?;
+                    stmt.step()?;
+                    Ok(())
+                })?;
+                drop(db);
+                tighten_side_files(&db_path);
+                Ok(())
+            }
+            None => {
+                if !db_path.is_file() {
+                    return Ok(());
+                }
+                let db = Db::open(&db_path, true)?;
+                db.with_immediate_tx(|tx| {
+                    match tx.prepare(r#"DELETE FROM "credentials" WHERE account_id = ?"#) {
+                        Ok(stmt) => {
+                            stmt.bind_text(1, account)?;
+                            stmt.step()?;
+                            Ok(())
+                        }
+                        Err(StoreError::Sqlite { message, .. })
+                            if message.contains("no such table") =>
+                        {
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                })?;
+                drop(db);
+                tighten_side_files(&db_path);
+                Ok(())
+            }
+        }
+    }
+
+    fn restore_access_token_row(
+        &self,
+        account: &str,
+        row: Option<&AccessTokenRow>,
+    ) -> Result<(), StoreError> {
+        let Some(r) = row else {
+            return self.remove_access_token(account);
+        };
+        let db_path = self.access_tokens_db_path();
+        privatize_db_file(&db_path)?;
+        let db = Db::open(&db_path, true)?;
+        db.with_immediate_tx(|tx| {
+            Self::ensure_access_tokens_schema(tx)?;
+            let ins = tx.prepare(
+                r#"REPLACE INTO "access_tokens" (account_id, access_token, token_expiry, rapt_token, id_token, regional_access_boundary, regional_access_boundary_expiry) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+            )?;
+            ins.bind_text(1, account)?;
+            ins.bind_opt_text(2, r.access_token.as_deref())?;
+            ins.bind_opt_text(3, r.token_expiry.as_deref())?;
+            ins.bind_opt_text(4, r.rapt_token.as_deref())?;
+            ins.bind_opt_text(5, r.id_token.as_deref())?;
+            ins.bind_opt_text(6, r.regional_access_boundary.as_deref())?;
+            ins.bind_opt_text(7, r.regional_access_boundary_expiry.as_deref())?;
+            ins.step()?;
+            Ok(())
+        })?;
+        drop(db);
+        tighten_side_files(&db_path);
+        Ok(())
+    }
+
+    /// Persist a credential JSON for `account` to `legacy_credentials/<account>/`
+    /// (`adc.json` and `.boto`) and `credentials.db`.
+    ///
+    /// Writes `legacy_credentials` first so a directory/permission failure never
+    /// leaves a new row in `credentials.db`; if the SQLite write fails, the
+    /// prior `legacy_credentials` files are restored.
     pub(crate) fn save_credential(&self, account: &str, cred: &Json) -> Result<(), StoreError> {
         validate_account(account)?;
         if cred.as_object().is_none() || cred.get_str("type").is_none() {
@@ -857,22 +1149,43 @@ impl Store {
                 "credential JSON must be an object with a string 'type' field".into(),
             ));
         }
+        let legacy_dir = self.legacy_credentials_dir(account);
+        let (legacy_existed, legacy_files) = snapshot_legacy_dir(&legacy_dir)?;
+        if let Err(e) = self.write_legacy_credentials(account, cred) {
+            if let Err(re) = restore_legacy_dir(&legacy_dir, legacy_existed, &legacy_files) {
+                return Err(StoreError::Io(format!(
+                    "{e}; credentials.db was not modified, but restoring legacy_credentials failed: {re}"
+                )));
+            }
+            return Err(e);
+        }
+
         let db_path = self.credentials_db_path();
-        privatize_db_file(&db_path)?;
-        let encoded = format_sdk_json(cred);
-        let db = Db::open(&db_path, true)?;
-        db.with_immediate_tx(|tx| {
-            Self::ensure_credentials_schema(tx)?;
-            let stmt =
-                tx.prepare(r#"REPLACE INTO "credentials" (account_id, value) VALUES (?, ?)"#)?;
-            stmt.bind_text(1, account)?;
-            stmt.bind_text(2, &encoded)?;
-            stmt.step()?;
+        let db_res = (|| -> Result<(), StoreError> {
+            privatize_db_file(&db_path)?;
+            let encoded = format_sdk_json(cred);
+            let db = Db::open(&db_path, true)?;
+            db.with_immediate_tx(|tx| {
+                Self::ensure_credentials_schema(tx)?;
+                let stmt =
+                    tx.prepare(r#"REPLACE INTO "credentials" (account_id, value) VALUES (?, ?)"#)?;
+                stmt.bind_text(1, account)?;
+                stmt.bind_text(2, &encoded)?;
+                stmt.step()?;
+                Ok(())
+            })?;
+            drop(db);
+            tighten_side_files(&db_path);
             Ok(())
-        })?;
-        drop(db);
-        tighten_side_files(&db_path);
-        self.write_legacy_credentials(account, cred)?;
+        })();
+        if let Err(e) = db_res {
+            if let Err(re) = restore_legacy_dir(&legacy_dir, legacy_existed, &legacy_files) {
+                return Err(StoreError::Io(format!(
+                    "{e}; credentials.db was not updated, and restoring legacy_credentials failed: {re}"
+                )));
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -979,10 +1292,19 @@ impl Store {
             drop(db);
             tighten_side_files(&cred_db);
         }
-        self.remove_access_token(account)?;
+        if let Err(e) = self.remove_access_token(account) {
+            return Err(StoreError::Io(format!(
+                "credentials.db entry for [{account}] was removed, but clearing access_tokens.db failed: {e}"
+            )));
+        }
         let legacy_dir = self.legacy_credentials_dir(account);
-        if legacy_dir.is_dir() {
-            let _ = fs::remove_dir_all(&legacy_dir);
+        if legacy_dir.exists() {
+            if let Err(e) = fs::remove_dir_all(&legacy_dir) {
+                return Err(StoreError::Io(format!(
+                    "credentials.db and access_tokens.db entries for [{account}] were removed, but removing {} failed: {e}",
+                    legacy_dir.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -1303,6 +1625,54 @@ mod tests {
             fs::metadata(&ro_file).unwrap().permissions().mode() & 0o777,
             0o400
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_and_restore_preserves_old_cred_and_removes_stray_cache() {
+        let (dir, store) = temp_store("snap-restore");
+        let old_cred = Json::Object(vec![
+            ("type".into(), Json::Str("authorized_user".into())),
+            ("client_id".into(), Json::Str("old-cid".into())),
+            ("client_secret".into(), Json::Str("old-csec".into())),
+            ("refresh_token".into(), Json::Str("1//old".into())),
+        ]);
+        store.save_credential("bob@example.com", &old_cred).unwrap();
+        let adc_path = store
+            .legacy_credentials_dir("bob@example.com")
+            .join("adc.json");
+        fs::set_permissions(&adc_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        // Snapshot: old credential exists, NO access token cache row exists.
+        let snap = store.snapshot_account("bob@example.com").unwrap();
+        assert!(snap.credential_row.is_some());
+        assert!(snap.access_token_row.is_none());
+
+        // Overwrite credential + add stray access token cache row.
+        let new_cred = Json::Object(vec![
+            ("type".into(), Json::Str("service_account".into())),
+            ("client_email".into(), Json::Str("bob@example.com".into())),
+        ]);
+        store.save_credential("bob@example.com", &new_cred).unwrap();
+        store
+            .save_access_token("bob@example.com", "ya29.stray", 1_900_000_000)
+            .unwrap();
+        assert!(store.access_token("bob@example.com").unwrap().is_some());
+
+        // Restore must put old credential back, preserve legacy file mode, and drop stray token.
+        snap.restore(&store).unwrap();
+        assert_eq!(
+            store
+                .credential("bob@example.com")
+                .unwrap()
+                .unwrap()
+                .get_str("client_id"),
+            Some("old-cid")
+        );
+        assert!(store.access_token("bob@example.com").unwrap().is_none());
+        let mode = fs::metadata(&adc_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400);
 
         let _ = fs::remove_dir_all(&dir);
     }
