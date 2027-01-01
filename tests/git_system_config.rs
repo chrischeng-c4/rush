@@ -856,10 +856,14 @@ fn apple_shim_invalid_developer_dir_unset_and_unclear_sdkroot_fall_back() {
         "/usr/bin:/bin",
         &sdk_env,
     );
-    assert_eq!(
-        warm.code, 72,
-        "expected /usr/bin/git xcrun warm-up to exit 72, got code={} stdout={:?} stderr={:?}",
-        warm.code, warm.stdout, warm.stderr
+    // With an Xcode the launcher exits 72; with only the Command Line Tools it warns and runs git.
+    // What matters is that Rush gives the result of the git of this computer.
+    assert!(
+        matches!(warm.code, 0 | 72),
+        "unexpected /usr/bin/git result: code={} stdout={:?} stderr={:?}",
+        warm.code,
+        warm.stdout,
+        warm.stderr
     );
     let (_, ext) = assert_parity(
         &root,
@@ -869,8 +873,8 @@ fn apple_shim_invalid_developer_dir_unset_and_unclear_sdkroot_fall_back() {
         &sdk_env,
     );
     assert_eq!(
-        ext.code, 72,
-        "expected /usr/bin/git with missing SDKROOT to exit 72"
+        ext.code, warm.code,
+        "/usr/bin/git with missing SDKROOT changed its result"
     );
     assert_strict_fallback(
         &root,
@@ -1873,7 +1877,13 @@ fn apple_developer_dir_raw_spelling_and_normal_paths() {
         ("/Library/Developer/./CommandLineTools".to_string(), false),
         ("/Library//Developer/CommandLineTools".to_string(), false),
         (format!("{alias_s}/."), true),
+        // Apple's launcher compares the spelling: another name of the same folder is refused.
+        (alias_s.clone(), true),
+        (format!("{alias_s}/"), true),
     ];
+    if Path::new("/library/developer/commandlinetools").is_dir() {
+        bad_dirs.push(("/library/developer/commandlinetools".to_string(), true));
+    }
     if xcode_dev.is_dir() {
         bad_dirs.push((format!("{}/.", xcode_app.display()), false));
         bad_dirs.push((format!("{}//", xcode_app.display()), false));
