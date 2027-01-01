@@ -1,4 +1,4 @@
-# 038 gcloud 完整原生支援
+# 040 gcloud 完整原生支援
 
 **版本 0.1 · 2027-01-01 · P0**　GitHub epic [#391](https://github.com/chrischeng-c4/rush/issues/391) · 本文件 [#392](https://github.com/chrischeng-c4/rush/issues/392) · [索引](README.md)
 
