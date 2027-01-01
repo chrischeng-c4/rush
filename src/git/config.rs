@@ -32,6 +32,8 @@ pub(crate) struct SystemConfigPlan {
 pub(crate) struct SystemConfigContext<'a> {
     pub is_macos: bool,
     pub xcode_select_link: &'a Path,
+    /// Apple's launcher looks here first when there is no `xcode_select_link`.
+    pub default_xcode_app: &'a Path,
     pub apple_dev_roots: &'a [&'a str],
     pub homebrew_prefixes: &'a [&'a str],
     pub allow_synthetic_apple: bool,
@@ -53,6 +55,7 @@ impl SystemConfigContext<'static> {
         SystemConfigContext {
             is_macos: cfg!(target_os = "macos"),
             xcode_select_link: Path::new("/var/db/xcode_select_link"),
+            default_xcode_app: Path::new("/Applications/Xcode.app"),
             apple_dev_roots: APPLE_DEV_ROOTS,
             homebrew_prefixes: HOMEBREW_PREFIXES,
             allow_synthetic_apple,
@@ -1032,6 +1035,23 @@ fn read_xcode_select_dev_dir(link: &Path) -> Option<PathBuf> {
     normalize_apple_dev_dir(&resolved)
 }
 
+/// The folder that Apple's launcher uses for `/usr/bin/git` without `DEVELOPER_DIR`.
+///
+/// A Mac with only the Command Line Tools can have no link. The launcher then looks for
+/// `/Applications/Xcode.app` and after it for the Command Line Tools. Only the case without
+/// that Xcode is read here; a link that is broken or cannot be read is left to git.
+fn selected_or_default_dev_dir(ctx: &SystemConfigContext<'_>) -> Option<PathBuf> {
+    let absent = |p: &Path| {
+        std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    if absent(ctx.xcode_select_link) {
+        return absent(ctx.default_xcode_app)
+            .then(|| normalize_apple_dev_dir(Path::new(CLT_DIR)))
+            .flatten();
+    }
+    read_xcode_select_dev_dir(ctx.xcode_select_link)
+}
+
 fn matches_selected_dev_dir(canon_dev: &Path, xcode_select_link: &Path) -> bool {
     let Some(selected) = read_xcode_select_dev_dir(xcode_select_link) else {
         return false;
@@ -1085,8 +1105,10 @@ fn resolve_explicit_apple_dev_dir(raw: &Path, ctx: &SystemConfigContext<'_>) -> 
     }
 }
 
+const CLT_DIR: &str = "/Library/Developer/CommandLineTools";
+
 fn is_clt_shape(p: &Path) -> bool {
-    p == Path::new("/Library/Developer/CommandLineTools")
+    p == Path::new(CLT_DIR)
 }
 
 fn is_valid_apple_dev_dir(dev: &Path) -> bool {
@@ -1278,7 +1300,7 @@ pub(crate) fn resolve_system_config_plan(
         {
             resolve_explicit_apple_dev_dir(Path::new(&raw), ctx).ok_or("git-env")?
         } else {
-            read_xcode_select_dev_dir(ctx.xcode_select_link).ok_or("config-file")?
+            selected_or_default_dev_dir(ctx).ok_or("config-file")?
         };
         return Ok(SystemConfigPlan {
             builtin_layer: Some(dev.join("usr/share/git-core/gitconfig")),
@@ -1781,6 +1803,7 @@ bar
         let ctx = SystemConfigContext {
             is_macos: true,
             xcode_select_link: Path::new("/no/such/xcode_select_link"),
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &[],
             homebrew_prefixes: &prefixes,
             allow_synthetic_apple: false,
@@ -1913,6 +1936,7 @@ bar
         let ctx_no_syn = SystemConfigContext {
             is_macos: true,
             xcode_select_link: &xcode_link,
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &apple_roots,
             homebrew_prefixes: &[],
             allow_synthetic_apple: false,
@@ -2094,7 +2118,8 @@ bar
             Err("config-file")
         );
 
-        // Missing xcode_select_link (ENOENT) must safely fall back without guessing CLT/Xcode.
+        // Missing xcode_select_link (ENOENT) with an Xcode in the default place must safely
+        // fall back without guessing CLT/Xcode.
         let missing_link = tmp.path.join("no_such_xcode_select_link");
         let ctx_missing = SystemConfigContext {
             xcode_select_link: &missing_link,
@@ -2104,6 +2129,37 @@ bar
             resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx_missing, false),
             Err("config-file")
         );
+
+        // Without that Xcode, Apple's launcher uses the Command Line Tools. A broken link is
+        // still left to git.
+        let no_xcode = tmp.path.join("no-Xcode.app");
+        let clt_git = Path::new(CLT_DIR).join("usr/bin/git");
+        let expected = if clt_git.is_file() {
+            Ok(SystemConfigPlan {
+                builtin_layer: Some(Path::new(CLT_DIR).join("usr/share/git-core/gitconfig")),
+                default_system: PathBuf::from("/etc/gitconfig"),
+            })
+        } else {
+            Err("config-file")
+        };
+        for no_system in [false, true] {
+            let ctx = SystemConfigContext {
+                default_xcode_app: &no_xcode,
+                ..ctx_missing
+            };
+            assert_eq!(
+                resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx, no_system),
+                expected
+            );
+            let ctx = SystemConfigContext {
+                default_xcode_app: &no_xcode,
+                ..ctx_broken
+            };
+            assert_eq!(
+                resolve_system_config_plan(Path::new("/usr/bin/git"), &env_plain, &ctx, no_system),
+                Err("config-file")
+            );
+        }
 
         // DEVELOPER_DIR=<app> normalizes to <app>/Contents/Developer (with or without trailing slash).
         let app_dir = tmp.path.join("FakeXcode.app");
@@ -2384,6 +2440,7 @@ bar
         let ctx_linux = SystemConfigContext {
             is_macos: false,
             xcode_select_link: &missing_link,
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &[],
             homebrew_prefixes: &[],
             allow_synthetic_apple: false,
@@ -2477,6 +2534,7 @@ bar
             let ctx = SystemConfigContext {
                 is_macos: true,
                 xcode_select_link: Path::new("/no/such/xcode_select_link"),
+                default_xcode_app: Path::new("/"),
                 apple_dev_roots: &[],
                 homebrew_prefixes: &prefixes,
                 allow_synthetic_apple: false,
@@ -2584,6 +2642,7 @@ bar
             let ctx = SystemConfigContext {
                 is_macos: true,
                 xcode_select_link: Path::new("/no/such/xcode_select_link"),
+                default_xcode_app: Path::new("/"),
                 apple_dev_roots: &[],
                 homebrew_prefixes: &prefixes,
                 allow_synthetic_apple: false,
@@ -2697,6 +2756,7 @@ bar
         let ctx = SystemConfigContext {
             is_macos: true,
             xcode_select_link: &tmp.path.join("missing"),
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &[],
             homebrew_prefixes: &prefixes,
             allow_synthetic_apple: true,
@@ -2789,6 +2849,7 @@ bar
         let ctx = SystemConfigContext {
             is_macos: true,
             xcode_select_link: &link,
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &[],
             homebrew_prefixes: &[],
             allow_synthetic_apple: true,
@@ -2850,6 +2911,7 @@ bar
         let brew_ctx = SystemConfigContext {
             is_macos: true,
             xcode_select_link: &tmp.path.join("missing-link"),
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &[],
             homebrew_prefixes: &prefixes,
             allow_synthetic_apple: false,
@@ -2897,6 +2959,7 @@ bar
         let apple_ctx = SystemConfigContext {
             is_macos: true,
             xcode_select_link: &xcode_link,
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &[],
             homebrew_prefixes: &[],
             allow_synthetic_apple: false,
@@ -2979,6 +3042,7 @@ bar
             SystemConfigContext {
                 is_macos: true,
                 xcode_select_link: link,
+                default_xcode_app: Path::new("/"),
                 apple_dev_roots: roots,
                 homebrew_prefixes: &[],
                 allow_synthetic_apple: false,
@@ -3236,6 +3300,7 @@ bar
         let ctx = SystemConfigContext {
             is_macos: true,
             xcode_select_link: Path::new("/no/such/xcode_select_link"),
+            default_xcode_app: Path::new("/"),
             apple_dev_roots: &[],
             homebrew_prefixes: &prefixes,
             allow_synthetic_apple: false,
