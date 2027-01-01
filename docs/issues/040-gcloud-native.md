@@ -101,9 +101,13 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
   - 未指定 `configuration` 且 `active_config` 不存在或為空時，比照 SDK 594.0.1 自動建立 `default` 組態（`configurations/config_default` 與不含尾端換行的 `active_config`）。對 `NONE` 寫入回報唯讀錯誤；對不存在的具名組態回報不存在錯誤。
   - 更新設定檔時以 `config_sentinel` 上的 `flock` 保護並透過同目錄暫存檔原子替換（寫入完成並 `sync_all` 後才 `rename`，失敗時刪除暫存檔），避免並發寫入或中斷破壞原檔，並更新 `config_sentinel` 的時間戳記；權限沿用原版（一般設定檔依 umask，保留既有檔案權限，不放寬既有權限）。
   - 值中含單一 `%` 時依 SDK `parsers._EscapePercentSign` 轉義為 `%%`，讀取時還原，與 Python `ConfigParser` 互通；拒絕含 CR、LF 或 NUL 的值。
-- **與原版 594.0.1 刻意不同之處：**
-  - `config set` 不發出網路請求檢查專案存取權限或 Compute region／zone 存在性（原版在離線或未登入時也只略過或印警告）。屬性名稱與布林／專案 ID 格式仍依 SDK 594.0.1 的 86 個 section 與屬性清單在本機驗證。
-  - `gcloud --version`（與 `-v`、`version`）：`PATH` 有原版時交給原版以顯示實際安裝的元件版本；沒有原版時輸出 `Google Cloud SDK 594.0.1` 與 `rush <版本>`（exit 0，並支援 `--format=json`）。
+- **寫入前的本機驗證（對照 SDK 594.0.1 `core/properties/validators.py`、`types.py`、`sections/*.py`）：**
+  - 所有驗證都在取得 `config_sentinel` 鎖、建立 `default` 組態與寫入任何位元組**之前**執行；驗證失敗時原設定檔一個位元組都不變，首次失敗也不建立 `active_config`、`configurations/` 或 `config_sentinel`，並以 exit 1 輸出與原版相同的 `ERROR: (gcloud.config.set) Invalid value for property [...]` 訊息。
+  - 涵蓋 SDK 594.0.1 全部 12 類 validator 與 20 個 `choices` 屬性：`ProjectValidator`（`core/project`）、`BooleanValidator`（100 個布林屬性，接受 `true/1/on/yes/y/false/0/off/no/n/''/none`）、`EndpointOverrideValidator`（200 個 `api_endpoint_overrides/*`）、`StorageGrpcEndpointOverrideValidator`（`api_endpoint_overrides/storage_grpc`）、`AccessPolicyValidator`、`AccessContextManagerOrganizationValidator`、`IntegerValidator`（`>= 0`）、`PositiveIntegerValidator`（`> 0`）、`BuildTimeoutValidator`（整數秒或 ISO 8601 duration 且 `> 0`）、`HumanReadableByteAmountValidator`（11 個 `storage/*` 大小／門檻屬性）、`ExistingAbsoluteFilepathValidator`（3 個憑證／憑證檔路徑屬性）、`UserAgentHeaderValueValidator`（2 個 `metrics/*` 屬性），以及所有 20 個列舉 `choices` 屬性（如 `proxy/type`、`run/platform`、`core/format`、`storage/check_hashes` 等）。
+  - **刻意與 SDK 594.0.1 不同之處：**
+    - `core/project` 除了套用原版 `_VALID_PROJECT_REGEX`，額外依該檔註解「specifically disallow project number」拒絕純數字專案編號（如 `123456789101`）；含字母或連字號、開頭為數字的舊式專案 ID（如 `123-legacy`、`demo-123`）與網域前綴（如 `google.com:my-proj`）仍允許。
+    - **原版會連線檢查的部分（不發出網路請求、絕不為了驗證而啟動原版 `gcloud`）：** `surface/config/set.py` 呼叫的 `WarnIfSettingProjectWithNoAccess`（查專案存取權與環境標籤）、`WarnIfSettingNonExistentRegionZone`（查 Compute region/zone）、`WarnIfSettingUniverseDomainWithNoDescriptorData`（抓 universe descriptor）皆僅產生警告且離線時略過，Rush 直接略過這些網路警告，不影響寫入。本機可完成的驗證（如上述全部 validator 與 `choices`）一律嚴格執行。
+    - `gcloud --version`（與 `-v`、`version`）：`PATH` 有原版時交給原版以顯示實際安裝的元件版本；沒有原版時輸出 `Google Cloud SDK 594.0.1` 與 `rush <版本>`（exit 0，並支援 `--format=json`）。
 - **不支援的形式（見第 6 節）：**
   - `RUSH_EXTERNAL=1` 一律交給原版（沒有原版時仍為 127）；`RUSH_TOOL_STRICT=1` 維持回傳 125。
   - 其餘在送出任何請求之前判斷：`PATH`（或帶 `/` 的 `argv0`）有可執行的原版 `gcloud` 時交給原版一次；沒有原版時在 stderr 輸出 `rush: gcloud: <具體指令或參數原因> is not supported natively and requires the original gcloud`、stdout 為空並以 exit 3 結束（與 `gws` 一致）。
