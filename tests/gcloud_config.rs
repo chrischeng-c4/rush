@@ -847,7 +847,7 @@ fn config_set_validates_project_before_lock_or_creating_default() {
     let fresh = Home::new("393a-proj-fresh");
     for cmd in [
         "gcloud config set project 'bad project!'",
-        "gcloud config set core/project 123456789101",
+        "gcloud config set core/project BadCaps",
         "gcloud config set project My-Project",
         "gcloud config set project ''",
     ] {
@@ -885,7 +885,6 @@ fn config_set_validates_project_before_lock_or_creating_default() {
 
     for bad in [
         "bad project!",
-        "123456789101",
         "BadCaps",
         "bad-",
         "google.com:Bad",
@@ -908,10 +907,13 @@ fn config_set_validates_project_before_lock_or_creating_default() {
     let (rc, out, _) = h.run("gcloud config get project");
     assert_eq!((rc, out.as_str()), (0, "demo-123\n"));
 
-    // Legacy leading-digit project IDs with letters/hyphens and domain prefixes remain valid.
-    for ok in ["123-legacy", "google.com:my-proj", "a"] {
+    // Legacy leading-digit IDs, domain prefixes, and pure-numeric IDs are all
+    // accepted by SDK 594.0.1's actual `_VALID_PROJECT_REGEX`.
+    for ok in ["123-legacy", "123456789101", "google.com:my-proj", "a"] {
         let (rc, _, err) = h.run(&format!("gcloud config set project {ok}"));
         assert_eq!(rc, 0, "{ok}: err={err}");
+        let (rc, out, _) = h.run("gcloud config get project");
+        assert_eq!((rc, out.as_str()), (0, format!("{ok}\n").as_str()));
     }
 }
 
@@ -1042,8 +1044,10 @@ fn config_set_enforces_all_sdk_local_validators_and_choices() {
         ("access_context_manager/policy", "12345"),
         ("access_context_manager/organization", "67890"),
         ("core/max_log_days", "0"),
+        ("core/max_log_days", " 10 "),
         ("grpc/max_metadata_size", "4096"),
         ("builds/timeout", "600"),
+        ("builds/timeout", " 600 "),
         ("builds/timeout", "10m"),
         ("builds/timeout", "PT1H30M"),
         ("storage/copy_chunk_size", "16MiB"),
