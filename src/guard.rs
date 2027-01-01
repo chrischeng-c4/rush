@@ -746,6 +746,9 @@ struct Guard<'a> {
     files: RefCell<Option<Option<PathBuf>>>,
     /// `files` holds although the list can change the directory.
     files_stay: bool,
+    /// Execution directory set explicitly by a wrapper (`env -C`, `find -execdir`):
+    /// `None` if no wrapper changed it, `Some(Some(dir))` if known, `Some(None)` if unknown.
+    wrapper_dir: RefCell<Option<Option<PathBuf>>>,
     /// The files that `source` reads are judged with the list; `None`: they are not.
     sources: Option<Sources<'a>>,
     /// What the command gives its variables.
@@ -1590,6 +1593,7 @@ impl<'a> Guard<'a> {
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: RefCell::new(None),
             sources: Some(Sources::new(list, start, Vec::new(), Shared::new())),
             values: Values::new(list.program(), None),
         }
@@ -1609,6 +1613,7 @@ impl<'a> Guard<'a> {
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: RefCell::new(None),
             sources: None,
             values: Values::default(),
         }
@@ -1679,9 +1684,17 @@ impl<'a> Guard<'a> {
                 text.push(' ');
                 text.push_str(w.unwrap_or("\"$x\""));
             }
-            // `env -C dir -S '...'`: the files of the string are below `dir`
+            // `env -C dir -S '...'` and `env -S '-C dir ...'`: judge as `env` arguments.
             let before = all.iter().position(|w| w.as_deref() == Some(opt));
-            return self.after_wrappers(&all[..before.unwrap_or(0)], || self.nested(&text, false));
+            let before_words = &all[..before.unwrap_or(0)];
+            let as_env = format!("env {text}");
+            let v = self.after_wrappers(before_words, || self.nested(&as_env, false));
+            if !remote::env_chdirs(before_words).is_empty()
+                && (text.contains("-C") || text.contains("--chdir"))
+            {
+                return v.join(self.nested(&as_env, false));
+            }
+            return v;
         }
         Verdict::Allow
     }
@@ -2197,28 +2210,39 @@ impl<'a> Guard<'a> {
         self.file_dir()
     }
 
-    /// Judge with other places for the files that `gh`/`glab` read.
+    /// Judge with another execution directory set by a wrapper (`env -C`, `find -execdir`).
     fn with_files(&self, dir: Option<PathBuf>, judge: impl FnOnce() -> Verdict) -> Verdict {
-        let saved = self.files.replace(Some(dir));
+        let saved_files = self.files.replace(Some(dir.clone()));
+        let saved_wrapper = self.wrapper_dir.replace(Some(dir));
         let verdict = judge();
-        self.files.replace(saved);
+        self.files.replace(saved_files);
+        self.wrapper_dir.replace(saved_wrapper);
         verdict
     }
 
     /// `judge` the words, in the directory that `env -C` in `wrappers` gives.
     fn after_wrappers(&self, wrappers: Words, judge: impl FnOnce() -> Verdict) -> Verdict {
-        match remote::env_chdir(wrappers) {
-            Some(to) => {
-                let dir = match (to, self.read_dir()) {
-                    (Some(to), Some(dir)) => Some(dir.join(crate::raw::os(&to))),
-                    (to, _) => to
-                        .map(|to| PathBuf::from(crate::raw::os(&to).into_owned()))
-                        .filter(|to| to.is_absolute()),
-                };
-                self.with_files(dir, judge)
-            }
-            None => judge(),
+        let chdirs = remote::env_chdirs(wrappers);
+        if chdirs.is_empty() {
+            return judge();
         }
+        let mut dir = self.read_dir();
+        for step in chdirs {
+            dir = match step {
+                Some(to) if to.is_empty() => Some(PathBuf::new()),
+                Some(to) if self.runtime || !has_dynamic_path_chars(&to) => {
+                    let os = crate::raw::os(&to);
+                    let p = Path::new(&*os);
+                    if p.is_absolute() {
+                        Some(p.to_path_buf())
+                    } else {
+                        dir.map(|base| base.join(p))
+                    }
+                }
+                _ => None,
+            };
+        }
+        self.with_files(dir, judge)
     }
 
     /// The whole command list, with what only the list as a whole can show.
@@ -2548,6 +2572,7 @@ impl<'a> Guard<'a> {
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: Some(Sources {
                 called_elsewhere,
                 ..Sources::new(list, start, open, sources.shared.clone())
@@ -2616,6 +2641,7 @@ impl<'a> Guard<'a> {
             // as without the substitution: better a wrong file than none
             files: RefCell::new(Some(self.file_dir())),
             files_stay: true,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: self.sources.as_ref().map(|s| s.within(List::Program(prog))),
             values: Values::new(None, Some(&self.values)),
         };
@@ -2705,6 +2731,7 @@ impl<'a> Guard<'a> {
                             unverified: Cell::new(None),
                             files: RefCell::new(None),
                             files_stay: false,
+                            wrapper_dir: self.wrapper_dir.clone(),
                             sources: Some(sources),
                             values: Values::new(None, Some(&self.values)),
                         };
@@ -2738,6 +2765,7 @@ impl<'a> Guard<'a> {
                 dir => Some(dir),
             }),
             files_stay: false,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: self
                 .sources
                 .as_ref()
@@ -2806,6 +2834,7 @@ impl<'a> Guard<'a> {
             unverified: Cell::new(None),
             files: RefCell::new(Some(self.file_dir())),
             files_stay: false,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: self
                 .sources
                 .as_ref()
@@ -2847,6 +2876,8 @@ impl<'a> Guard<'a> {
         if operands.is_empty() {
             return Verdict::Allow;
         }
+        let wrapper_dir = self.wrapper_dir.borrow().clone();
+        let wrapper_unknown = matches!(wrapper_dir, Some(None));
         let mut trap_unknown: Option<&str> = None;
         if !self.runtime {
             // what about an operand is known only when the command runs
@@ -2855,48 +2886,87 @@ impl<'a> Guard<'a> {
                 // a word that the shell can still change: a pattern (including zsh
                 // extendedglob `^`, `#`, `(`, `)`, `|`, `<`, `>` and bash extglob),
                 // a brace, `~`, `=name`
-                Some(t)
-                    if t.contains([
-                        '*', '?', '[', ']', '{', '}', '~', '^', '#', '(', ')', '|', '<', '>',
-                    ]) =>
-                {
-                    Some("targets")
-                }
-                Some(t) if t.starts_with('=') => Some("targets"),
+                Some(t) if has_dynamic_path_chars(t) => Some("targets"),
                 None => Some("targets"),
-                Some(t) if self.moves.get() && !t.starts_with('/') => Some("directory"),
+                Some(t) if self.moves.get() && wrapper_dir.is_none() && !t.starts_with('/') => {
+                    Some("directory")
+                }
                 Some(_) => None,
             };
             if self.trap {
                 trap_unknown = operands.iter().find_map(|op| unknown(op));
                 operands.retain(|op| unknown(op).is_none());
-                if operands.is_empty() && defined::inside() {
+                if operands.is_empty() && !wrapper_unknown && defined::inside() {
                     return Verdict::Allow;
                 }
-            } else if let Some(what) = operands.iter().find_map(|op| unknown(op)) {
-                let verb = if what == "targets" { "are" } else { "is" };
-                return Verdict::Runtime(format!(
-                    "the {what} of `{program}' {verb} known only when it runs"
-                ));
+            } else if !wrapper_unknown {
+                if let Some(what) = operands.iter().find_map(|op| unknown(op)) {
+                    let verb = if what == "targets" { "are" } else { "is" };
+                    return Verdict::Runtime(format!(
+                        "the {what} of `{program}' {verb} known only when it runs"
+                    ));
+                }
             }
         }
-        let cwd = match self
+        let orig_cwd = self
             .cwd
             .as_ref()
-            .and_then(|c| std::fs::canonicalize(c).ok())
-        {
-            Some(c) => c,
-            None => {
-                return Verdict::Deny(format!("`{program}': the current directory is not known"))
+            .and_then(|c| std::fs::canonicalize(c).ok());
+        let effective_cwd = match wrapper_dir {
+            Some(Some(ref wdir)) => {
+                if wdir.as_os_str().is_empty() {
+                    return Verdict::Deny(format!(
+                        "`{program}': the working directory is not known"
+                    ));
+                }
+                match std::fs::canonicalize(wdir).ok().filter(|p| p.is_dir()) {
+                    Some(c) => Some(c),
+                    None => {
+                        return Verdict::Deny(format!(
+                            "`{program}': the directory `{}' is not known",
+                            crate::raw::os_string(wdir)
+                        ));
+                    }
+                }
             }
+            Some(None) => None,
+            None => match orig_cwd.clone() {
+                Some(c) => Some(c),
+                None => {
+                    return Verdict::Deny(format!(
+                        "`{program}': the current directory is not known"
+                    ));
+                }
+            },
         };
-        let root = workspace_root(&cwd);
+        let mut git_roots: Vec<PathBuf> = Vec::new();
+        if let Some(ref c) = effective_cwd {
+            if let Some(r) = workspace_root(c) {
+                git_roots.push(r);
+            }
+        }
+        if let Some(ref c) = orig_cwd {
+            if let Some(r) = workspace_root(c) {
+                if !git_roots.contains(&r) {
+                    git_roots.push(r);
+                }
+            }
+        }
+        let in_git = !git_roots.is_empty();
         let mut protected: Option<ProtectedSet<'_>> = None;
 
         for op in &operands {
-            let op = op.as_deref().unwrap_or("");
+            let Some(op) = op.as_deref() else {
+                continue;
+            };
+            if !self.runtime && has_dynamic_path_chars(op) {
+                continue;
+            }
             if op == "~" {
                 return Verdict::Deny(format!("`{program} ~' targets the home directory"));
+            }
+            if let Some(reason) = protected_reference_reason(program, op) {
+                return Verdict::Deny(reason);
             }
             let target = if let Some(rest) = op.strip_prefix("~/") {
                 match home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
@@ -2914,8 +2984,12 @@ impl<'a> Guard<'a> {
                         ));
                     }
                 }
+            } else if op.starts_with('/') {
+                resolve_target(Path::new("/"), op)
+            } else if let Some(ref cwd) = effective_cwd {
+                resolve_target(cwd, op)
             } else {
-                resolve_target(&cwd, op)
+                continue;
             };
             let target = match target {
                 Ok(t) => t,
@@ -2923,24 +2997,32 @@ impl<'a> Guard<'a> {
                     return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
                 }
             };
-            if let Some(reason) = protected_reference_reason(program, op) {
-                return Verdict::Deny(reason);
-            }
             let set = match protected {
                 Some(ref s) => s,
-                None => match ProtectedSet::new(root.as_deref(), home, rules) {
-                    Ok(s) => protected.insert(s),
-                    Err(reason) => {
-                        return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
+                None => {
+                    let root_refs: Vec<&Path> = git_roots.iter().map(PathBuf::as_path).collect();
+                    match ProtectedSet::new(&root_refs, home, rules) {
+                        Ok(s) => protected.insert(s),
+                        Err(reason) => {
+                            return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
+                        }
                     }
-                },
+                }
             };
             if let Some(reason) = set.check(program, op, &target) {
                 return Verdict::Deny(reason);
             }
         }
+        if wrapper_unknown {
+            if self.runtime || self.trap {
+                return Verdict::Deny(format!("`{program}': the working directory is not known"));
+            }
+            return Verdict::Runtime(format!(
+                "the directory of `{program}' is known only when it runs"
+            ));
+        }
         if let Some(what) = trap_unknown {
-            if root.is_none() {
+            if !in_git {
                 let verb = if what == "targets" { "are" } else { "is" };
                 return Verdict::Runtime(format!(
                     "the {what} of `{program}' {verb} known only when it runs"
@@ -4561,11 +4643,17 @@ const DEFAULT_PROTECTED_RULES: ProtectedRules<'static> = ProtectedRules {
     ],
 };
 
+fn has_dynamic_path_chars(s: &str) -> bool {
+    s.contains([
+        '*', '?', '[', ']', '{', '}', '~', '^', '#', '(', ')', '|', '<', '>',
+    ]) || s.starts_with('=')
+}
+
 /// Resolved protected locations and their file identities, computed once per delete command.
 struct ProtectedSet<'a> {
     rules: ProtectedRules<'a>,
     root_ids: Vec<FileId>,
-    git_root: Option<(PathBuf, Option<FileId>)>,
+    git_roots: Vec<(PathBuf, Option<FileId>)>,
     home: Option<(PathBuf, Option<FileId>)>,
     trash: Option<(PathBuf, PathBuf, Vec<FileId>)>,
     prefix_ids: Vec<FileId>,
@@ -4574,14 +4662,17 @@ struct ProtectedSet<'a> {
 
 impl<'a> ProtectedSet<'a> {
     fn new(
-        git_root: Option<&Path>,
+        git_roots: &[&Path],
         home: Option<&Path>,
         rules: ProtectedRules<'a>,
     ) -> Result<Self, String> {
         let mut root_ids = Vec::new();
         collect_path_ids(&mut root_ids, Path::new("/"));
 
-        let git_root = git_root.map(|root| (root.to_path_buf(), file_id_follow(root)));
+        let git_roots: Vec<(PathBuf, Option<FileId>)> = git_roots
+            .iter()
+            .map(|root| (root.to_path_buf(), file_id_follow(root)))
+            .collect();
 
         let (home_entry, trash_entry) =
             if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
@@ -4619,7 +4710,7 @@ impl<'a> ProtectedSet<'a> {
         Ok(Self {
             rules,
             root_ids,
-            git_root,
+            git_roots,
             home: home_entry,
             trash: trash_entry,
             prefix_ids,
@@ -4635,7 +4726,7 @@ impl<'a> ProtectedSet<'a> {
                 "`{program}' target `{raw_op}' is the root directory"
             ));
         }
-        if let Some((ref root, ref root_id)) = self.git_root {
+        for (root, root_id) in &self.git_roots {
             if target == root || target_id.is_some_and(|id| root_id.is_some_and(|rid| id == rid)) {
                 return Some(format!(
                     "`{program}' target `{raw_op}' is the Git root `{}'",
@@ -5116,6 +5207,7 @@ mod tests {
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: RefCell::new(None),
             sources: None,
             values: Values::default(),
         };
@@ -5145,6 +5237,7 @@ mod tests {
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: RefCell::new(None),
             sources: None,
             values: Values::default(),
         };
