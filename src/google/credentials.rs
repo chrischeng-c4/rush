@@ -146,10 +146,17 @@ pub(super) fn gke(exec: &Json, cluster: &Json, env: &Env<'_>) -> Option<String> 
         _ => return None,
     };
     let bin = match exec.get_str("command")? {
-        PLUGIN => crate::shell::Shell::search_path(env.nonempty("PATH")?, PLUGIN)?,
-        path if path.ends_with("/gke-gcloud-auth-plugin") => path.to_owned(),
+        PLUGIN => match env
+            .nonempty("PATH")
+            .and_then(|p| crate::shell::Shell::search_path(p, PLUGIN))
+        {
+            Some(found) => Some(found),
+            None => return native_gke_token(adc, env),
+        },
+        path if path.ends_with("/gke-gcloud-auth-plugin") => Some(path.to_owned()),
         _ => return None,
     };
+    let bin = bin?;
     if !super::standard_path(Some(&bin), env.get("HOME").unwrap_or_default()) {
         return None;
     }
@@ -177,6 +184,82 @@ pub(super) fn gke(exec: &Json, cluster: &Json, env: &Env<'_>) -> Option<String> 
         cmd.arg("--use_application_default_credentials");
     }
     parse_reply(&output(&mut cmd, Duration::from_secs(10))?, version)
+}
+
+/// Native fallback when `gke-gcloud-auth-plugin` is not installed on `PATH`:
+/// uses Rush's own `gcloud` credential store and token refresh, preserving
+/// strict CLI vs ADC isolation (`--use_application_default_credentials`).
+fn native_gke_token(adc: bool, env: &Env<'_>) -> Option<String> {
+    if !env.standard_transport() {
+        return None;
+    }
+    let config_dir = env
+        .nonempty("CLOUDSDK_CONFIG")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env.nonempty("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".config").join("gcloud"))
+        })?;
+    let oauth_base = env.nonempty(crate::gcloud::token::TEST_OAUTH_BASE_ENV);
+    if adc {
+        let gac = env.nonempty("GOOGLE_APPLICATION_CREDENTIALS");
+        crate::gcloud::token::get_adc_access_token(&config_dir, gac, None, oauth_base)
+            .ok()
+            .map(|c| c.token)
+    } else {
+        if let Some(tok) = env.nonempty("CLOUDSDK_AUTH_ACCESS_TOKEN") {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_whitespace) {
+                return Some(trimmed.to_string());
+            }
+        }
+        let account = env
+            .nonempty("CLOUDSDK_CORE_ACCOUNT")
+            .map(str::to_string)
+            .or_else(|| {
+                let active_name = env
+                    .nonempty("CLOUDSDK_ACTIVE_CONFIG_NAME")
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::google::read_text(&config_dir.join("active_config"), 4096)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "default".to_string());
+                let ini = crate::google::read_text(
+                    &config_dir
+                        .join("configurations")
+                        .join(format!("config_{active_name}")),
+                    1024 * 1024,
+                )?;
+                let mut in_core = false;
+                for line in ini.lines() {
+                    let t = line.trim();
+                    if let Some(sec) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                        in_core = sec.trim().eq_ignore_ascii_case("core");
+                    } else if in_core {
+                        if let Some((k, v)) = t.split_once(['=', ':']) {
+                            if k.trim().eq_ignore_ascii_case("account") {
+                                let acct = v.trim();
+                                if !acct.is_empty() {
+                                    return Some(acct.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            })?;
+        crate::gcloud::token::get_cli_access_token(
+            &config_dir,
+            Some(&account),
+            None,
+            oauth_base,
+            None,
+        )
+        .ok()
+        .map(|c| c.token)
+    }
 }
 
 #[cfg(test)]

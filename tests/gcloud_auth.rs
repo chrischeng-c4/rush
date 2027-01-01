@@ -1373,7 +1373,7 @@ fn all_reads_work_without_gcloud_with_and_without_daemon_and_issue_345() {
                 200,
                 r#"{"projectId":"demo-proj","name":"Demo","lifecycleState":"ACTIVE"}"#.into(),
             ),
-            ("GET", "/apis/serving.knative.dev/v1/namespaces/demo-proj/services") => (
+            ("GET", "/v1/projects/demo-proj/locations/-/services") => (
                 200,
                 r#"{"items":[{"metadata":{"name":"web-svc","namespace":"demo-proj"}}]}"#.into(),
             ),
@@ -1391,7 +1391,7 @@ fn all_reads_work_without_gcloud_with_and_without_daemon_and_issue_345() {
             ),
             ("GET", "/storage/v1/b") => (
                 200,
-                r#"{"items":[{"name":"bucket-1"}]}"#.into(),
+                r#"{"items":[{"name":"bucket-1","id":"bucket-1"}]}"#.into(),
             ),
             ("POST", "/v2/entries:list") => (
                 200,
@@ -1421,10 +1421,17 @@ fn all_reads_work_without_gcloud_with_and_without_daemon_and_issue_345() {
                 200,
                 r#"{"subscriptions":[{"name":"projects/demo-proj/subscriptions/s1"}]}"#.into(),
             ),
-            ("GET", "/v1/projects/demo-proj/locations/-/functions") => (
+            ("GET", "/v1/projects/demo-proj/locations") => (
                 200,
-                r#"{"functions":[{"name":"fn-1"}]}"#.into(),
+                r#"{"locations":[{"locationId":"us-central1"}]}"#.into(),
             ),
+            (
+                "GET",
+                "/v1/projects/demo-proj/locations/-/functions"
+                | "/v1/projects/demo-proj/locations/us-central1/functions"
+                | "/v2/projects/demo-proj/locations/-/functions"
+                | "/v2/projects/demo-proj/locations/us-central1/functions",
+            ) => (200, r#"{"functions":[{"name":"fn-1"}]}"#.into()),
             ("GET", "/v1/projects/demo-proj/secrets") => (
                 200,
                 r#"{"secrets":[{"name":"sec-1"}]}"#.into(),

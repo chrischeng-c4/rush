@@ -875,15 +875,33 @@ pub(crate) fn rpc_attempt(
     rpc_fifo_attempt(dir, req, timeout_ms, sent)
 }
 
+/// Detailed result of [`rpc_once_detailed`], distinguishing an explicit daemon
+/// `fallback: true` decline from an unreachable daemon.
+#[allow(dead_code)]
+pub(crate) enum RpcOutcome {
+    Replied(Json),
+    Fallback,
+    NoDaemon,
+    Error(String),
+}
+
 /// The answer to a request that the caller must not run twice.
 ///
 /// `None`: the daemon did not run it (nothing was sent, or the daemon said so),
 /// so the original program may run. `Some(Err)`: the request left and no usable
 /// reply came back, so it may have run.
 pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result<Json, String>> {
+    match rpc_once_detailed(dir, req, timeout_ms) {
+        RpcOutcome::Replied(resp) => Some(Ok(resp)),
+        RpcOutcome::Fallback | RpcOutcome::NoDaemon => None,
+        RpcOutcome::Error(e) => Some(Err(e)),
+    }
+}
+
+pub(crate) fn rpc_once_detailed(dir: &Path, req: &Json, timeout_ms: i32) -> RpcOutcome {
     // The marker of a folder that others can write to is not waited for.
     if !trusted_daemon_dir(dir) {
-        return None;
+        return RpcOutcome::NoDaemon;
     }
     // Only a request that certainly did not run is sent again: one that did not leave,
     // and one that a daemon refused because it hands over.
@@ -895,27 +913,29 @@ pub(crate) fn rpc_once(dir: &Path, req: &Json, timeout_ms: i32) -> Option<Result
             Err(e) => sent.then_some(Err(e)),
         }
     });
-    let resp = match attempt? {
-        Ok(resp) => resp,
-        Err(e) => return Some(Err(e)),
+    let resp = match attempt {
+        Some(Ok(resp)) => resp,
+        Some(Err(e)) => return RpcOutcome::Error(e),
+        None => return RpcOutcome::NoDaemon,
     };
     if resp.get_bool("ok") == Some(false) || resp.get_bool("fallback") == Some(true) {
         if resp.get_str("reason") == Some("login") {
             send_forge_no_login(dir, req);
         }
-        return None;
+        return RpcOutcome::Fallback;
     }
     if resp.get_bool("ok") != Some(true) {
-        return Some(Err("unrecognized daemon reply".into()));
+        return RpcOutcome::Error("unrecognized daemon reply".into());
     }
-    Some(Ok(resp))
+    RpcOutcome::Replied(resp)
 }
 
-/// The daemon had no login for a `gh` / `glab` request: count it (issue 341).
+/// The daemon had no login for a `gh` / `glab` / `gcloud` request: count it (issues 341, 345).
 fn send_forge_no_login(dir: &Path, req: &Json) {
     let command = match req.get_str("op") {
         Some("gh_read" | "gh_write") => "gh",
         Some("glab_read" | "glab_write") => "glab",
+        Some("gcloud_read") => "gcloud",
         _ => return,
     };
     let msg = format!(r#"{{"ev":"forge","command":"{command}","reason":"login"}}"#);
