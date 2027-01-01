@@ -1096,6 +1096,11 @@ fn resolve_explicit_apple_dev_dir(raw: &Path, ctx: &SystemConfigContext<'_>) -> 
         return Some(dev);
     }
     let canon_dev = std::fs::canonicalize(&dev).ok()?;
+    // Apple's launcher knows the Command Line Tools by their spelling. It refuses an alias or
+    // another letter case of the same folder, so git has to give that answer.
+    if is_clt_shape(&canon_dev) && !is_clt_shape(&dev) {
+        return None;
+    }
     if is_under_apple_dev_roots(&canon_dev, ctx.apple_dev_roots)
         || matches_selected_dev_dir(&canon_dev, ctx.xcode_select_link)
     {
