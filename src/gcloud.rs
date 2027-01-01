@@ -1153,15 +1153,10 @@ pub fn try_run_gcloud(
                 Err(reason) => hand_over(prog, &env, &reason),
             };
         }
-        _ if sys::isatty(1) => {
-            return hand_over(
-                prog,
-                &env,
-                &format!(
-                    "interactive terminal output for '{}'",
-                    describe_unsupported(args)
-                ),
-            );
+        _ if sys::isatty(1)
+            && (env.get("RUSH_TOOL_STRICT") == Some("1") || original_installed(prog, &env)) =>
+        {
+            return None;
         }
         _ if !cfg.standard_auth() => {
             let reason = cfg
@@ -1509,8 +1504,23 @@ fn env_override_warning(
         prop.to_ascii_uppercase().replace('-', "_")
     );
     if let Some(val) = env_lookup(vars, temp, &env_name).filter(|s| !s.is_empty()) {
+        let sensitive = matches!(
+            prop,
+            "client_secret"
+                | "password"
+                | "api_key"
+                | "gs_xml_secret_access_key"
+                | "access_token"
+                | "refresh_token"
+                | "private_key"
+        );
+        let shown = if sensitive {
+            "<redacted>".to_string()
+        } else {
+            ipc::redact_secrets(&val)
+        };
         format!(
-            "WARNING: Property [{prop}] is overridden by environment setting [{env_name}={val}]\n"
+            "WARNING: Property [{prop}] is overridden by environment setting [{env_name}={shown}]\n"
         )
     } else {
         String::new()

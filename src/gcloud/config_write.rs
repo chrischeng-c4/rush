@@ -951,6 +951,15 @@ impl ConfigLock {
 }
 
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), ConfigError> {
+    atomic_write_with_mode(path, content, None)
+}
+
+fn atomic_write_with_mode(
+    path: &Path,
+    content: &[u8],
+    mode_override: Option<u32>,
+) -> Result<(), ConfigError> {
+    use std::os::unix::fs::OpenOptionsExt;
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let parent = path
         .parent()
@@ -961,13 +970,21 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), ConfigError> {
             parent.display()
         ))
     })?;
-    let existing_mode = fs::metadata(path).ok().map(|m| m.permissions().mode());
+    let target_mode = mode_override
+        .or_else(|| fs::metadata(path).ok().map(|m| m.permissions().mode()))
+        .map(|m| m & 0o777);
+    let create_mode = target_mode.unwrap_or(0o666);
     let pid = std::process::id();
     let mut attempt = 0usize;
     let (tmp_path, mut tmp_file) = loop {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let cand = parent.join(format!(".rush-cfg-{pid}-{seq}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(create_mode)
+            .open(&cand)
+        {
             Ok(f) => break (cand, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
                 attempt += 1;
@@ -984,8 +1001,18 @@ fn atomic_write(path: &Path, content: &[u8]) -> Result<(), ConfigError> {
         tmp_file.write_all(content).map_err(|e| {
             ConfigError::Io(format!("Unable to write file [{}]: {e}", path.display()))
         })?;
-        if let Some(mode) = existing_mode {
-            let _ = tmp_file.set_permissions(fs::Permissions::from_mode(mode & 0o777));
+        tmp_file.sync_all().map_err(|e| {
+            ConfigError::Io(format!("Unable to sync file [{}]: {e}", path.display()))
+        })?;
+        if let Some(mode) = target_mode {
+            tmp_file
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| {
+                    ConfigError::Io(format!(
+                        "Unable to set permissions on file [{}]: {e}",
+                        path.display()
+                    ))
+                })?;
         }
         drop(tmp_file);
         fs::rename(&tmp_path, path).map_err(|e| {
@@ -1383,13 +1410,16 @@ pub(crate) fn rename_configuration(
             "Cannot rename configuration [{old_name}], [{new_name}] already exists."
         )));
     }
+    let old_mode = fs::metadata(&old_path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777);
     let bytes = fs::read(&old_path).map_err(|e| {
         ConfigError::Io(format!(
             "Failed to rename configuration [{old_name}].  Ensure you have the correct permissions on [{}].\n  {e}",
             old_path.display()
         ))
     })?;
-    atomic_write(&new_path, &bytes)?;
+    atomic_write_with_mode(&new_path, &bytes, old_mode)?;
     fs::remove_file(&old_path).map_err(|e| {
         ConfigError::Io(format!(
             "Failed to rename configuration [{old_name}].  Ensure you have the correct permissions on [{}].\n  {e}",
