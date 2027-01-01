@@ -6,12 +6,12 @@
 
 ## 1. 產生方式與可重現性
 
-工具在 [`examples/gcloud_coverage.rs`](../../examples/gcloud_coverage.rs)，共用程式與資料檔在 [`tests/gcloud_coverage/`](../../tests/gcloud_coverage/)。整個流程只使用 Rust 標準函式庫，**只讀檔，不執行 SDK 或 Python**。
+工具在 [`examples/gcloud_coverage.rs`](../../examples/gcloud_coverage.rs)，共用程式與資料檔在 [`tests/gcloud_suite/`](../../tests/gcloud_suite/)。整個流程只使用 Rust 標準函式庫，**只讀檔，不執行 SDK 或 Python**。
 
 - **輸入來源（固定版本）**：
   - 官方 macOS 套件 `google-cloud-sdk` 版本 `594.0.1`
   - 套件 tarball SHA-256：`2e51f02d41d0d5f405e64f4db55f75dbc71de0c92ee4172c67a3d418427775a1`
-  - 授權：Apache-2.0（原始 `LICENSE` 與修改聲明保留於 [`tests/gcloud_coverage/LICENSE`](../../tests/gcloud_coverage/LICENSE)）
+  - 授權：Apache-2.0（原始 `LICENSE` 與修改聲明保留於 [`tests/gcloud_suite/LICENSE`](../../tests/gcloud_suite/LICENSE)）
 - **讀取的 SDK 檔案**：
   1. `VERSION`：核對必須等於 `594.0.1`，不符即中止。
   2. `LICENSE`：保留原始授權文字。
@@ -30,7 +30,7 @@ cargo run --example gcloud_coverage -- refresh                   # 不需 SDK，
 
 ## 2. 資料檔結構與大小量測
 
-這一階段**不把任何覆蓋表資料放進 `rush` 執行檔**，其他指令的啟動成本與執行檔大小均為零增量。所有產出檔案放在 `tests/gcloud_coverage/`：
+這一階段**不把任何覆蓋表資料放進 `rush` 執行檔**，其他指令的啟動成本與執行檔大小均為零增量。所有產出檔案放在 `tests/gcloud_suite/`：
 
 | 檔案 | 內容 | 未壓縮大小 | gzip 壓縮後 |
 |---|---|---:|---:|
