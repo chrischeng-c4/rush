@@ -31,8 +31,8 @@
 ## 3. 現況
 
 - 已原生的讀取、格式和篩選見 [022c](022c-gcloud.md)，Storage 見 [022d](022d-storage.md)。
-- 登入依賴原版。daemon 執行 `gcloud auth print-access-token` 取得 token，見 [022h](022h-credentials.md)。
-- 沒有原版時，`config get-value` 可用；`auth list`、`projects list`、`run services list`、`compute instances list` 和 `--version` 都是 `command not found`（rush 0.9.5，空的 `HOME`）。
+- 登入依賴原版。沒有明確 token、快取也沒有命中時，daemon 執行 `gcloud auth print-access-token` 取得 token，見 [022h](022h-credentials.md)。
+- 沒有原版時，`config get-value` 與 `config list` 可用；`auth list`、`projects list`、`run services list`、`compute instances list` 和 `--version` 都是 `command not found`（rush 0.9.5，空的 `HOME`）。
 - 寫入、部署和互動形式交給原版。
 
 ## 4. 設定與登入
@@ -56,15 +56,35 @@
 | 方式 | 需要 OAuth client |
 |---|---|
 | 已有的原版登入 | 否，更新 token 時使用憑證裡記錄的 client |
-| 服務帳戶金鑰、`GOOGLE_APPLICATION_CREDENTIALS` | 否 |
+| `auth activate-service-account` 存入的服務帳戶金鑰 | 否 |
+| `GOOGLE_APPLICATION_CREDENTIALS`（只用於 ADC） | 否 |
 | `CLOUDSDK_AUTH_ACCESS_TOKEN` | 否 |
 | `gcloud auth login`（瀏覽器） | 是 |
+
+**CLI 帳號和 ADC 是兩套獨立的身分，不得互相代替。** `GOOGLE_APPLICATION_CREDENTIALS` 只是 ADC 檔案的位置，內容不一定是服務帳戶金鑰。
+
+| 指令 | 使用的身分 |
+|---|---|
+| 一般讀取、`auth print-access-token` | 依序是 `CLOUDSDK_AUTH_ACCESS_TOKEN`、目前設定的 CLI 帳號 |
+| `auth application-default …` | 只用 ADC |
+
+- CLI 帳號 A、ADC B、明確 token C 同時存在時，一般讀取用 C；拿掉 C 後用 A；任何情況都不用 B。
+- 沿用 [022h](022h-credentials.md) 的規則：明確 token 被拒時不重送，也不換身分。只有 Rush 自己快取的 token 被拒時，才以同一設定與帳號更新一次。
+- 切換帳號、更新或撤銷之後，daemon 記憶體和 `access_tokens.db` 裡的舊 token 不得再用於讀取。
+- token 可以存在的位置只有原版相容的憑證檔，以及 daemon 的記憶體。授權碼、access token、refresh token、ID token、client secret 和私鑰都不得出現在記錄、trace、統計或錯誤訊息。
+- 憑證檔、暫存檔與 SQLite 的旁檔（`-journal`、`-wal`、`-shm`）的權限不得比原版寬。更新中斷後，舊憑證仍可使用，原版也能讀取。
+
+瀏覽器登入的安全條件：
+
+- 使用 PKCE（S256）。回呼的 `state` 必須和這次請求相同，每次登入重新產生。
+- 只監聽本機回環位址和隨機的連接埠，收到一次有效的回呼後就關閉，並有逾時。
+- 取消、逾時、`state` 不符或換 token 失敗時，不改動任何既有的憑證和設定。
 
 ### 4.3 OAuth client（2027-01-01 維護者決定：A）
 
 Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client。
 
-- **A（採用）：Rush 註冊自己的 client。** GCP 專案名稱是 Rustation，由維護者建立。 和 2026-12-20 對 `gh`、`glab` 的決定一致，同意畫面顯示的是 Rush 的名稱。代價：使用敏感或受限範圍而沒有通過驗證的 app 會出現警告，並有 100 個新使用者的上限；公司帳號的管理員也可能封鎖它。`cloud-platform` 屬於哪一類還沒查到官方說明，註冊時要在同意畫面的設定頁確認。
+- **A（採用）：Rush 註冊自己的 client。** GCP 專案名稱是 Rustation，由維護者建立。和 2026-12-20 對 `gh`、`glab` 的決定一致，同意畫面顯示的是 Rush 的名稱。代價：使用敏感或受限範圍而沒有通過驗證的 app 會出現警告，並有 100 個新使用者的上限；公司帳號的管理員也可能封鎖它。`cloud-platform` 屬於哪一類還沒查到官方說明，註冊時要在同意畫面的設定頁確認。
 - **B：沿用原版的 client。** 不需註冊，但同意畫面會顯示 Google 的名稱，使用者無法分辨是誰要求權限。不建議。
 - **C：使用者自備 client。** 和 `gws` 現在相同，可以當 A 的備案。
 
@@ -83,14 +103,15 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
 在送出任何請求之前判斷。
 
 - 有原版：交給原版一次。
-- 沒有原版：在 stderr 說明哪個指令或參數還不支援，以固定狀態結束。狀態值和 `gws` 一致。
+- 沒有原版：在 stderr 說明哪個指令或參數還不支援，以狀態 3 結束，和 [024](024-gws-native.md) 一致。
 - 登入失敗、token 更新失敗和網路錯誤不是「不支援」，要照實說明。
 
 ## 7. 寫入
 
-- 最多送出一次。送出後結果不明時回報可能已完成，不重送，也不交給原版重跑。
+- 每個有副作用的操作最多送出一次。送出後結果不明時回報可能已完成，不重送，也不交給原版重跑。查詢進度，以及分段上傳中依協定確認後續傳，不算重送。
 - 刪除和改變公開權限的指令，guard 必須看得到。原版的確認提示與 `--quiet` 的行為相同。
-- 目前適用[路線圖第 4 節規則 11](../roadmap.md#4-每個內建命令與回退的規則)：每個寫入要有維護者的決定。是否和 `gh`、`glab` 一樣改為整批同意，在階段 4 之前決定。
+- **階段 1 的範圍**（維護者 2027-01-01 決定支援登入，並把 gcloud 列為 0.10.0 必做）：`config set`、`unset`，`config configurations` 的 create、activate、rename、delete，以及 `auth` 與 `auth application-default` 的 login、revoke、activate-service-account、set-quota-project。它們只改本機的設定與憑證；revoke 另外會向 Google 撤銷該憑證。這不代表同意任何雲端資源的寫入。
+- 雲端資源的寫入適用[路線圖第 4 節規則 11](../roadmap.md#4-每個內建命令與回退的規則)：每個寫入要有維護者的決定。是否和 `gh`、`glab` 一樣改為整批同意，在階段 4 之前決定。
 
 ## 8. 授權
 
@@ -101,8 +122,16 @@ SDK 的原始碼是 Apache-2.0（個別第三方檔案另有授權），可以�
 - 覆蓋率以指令和參數計算，由階段 0 的覆蓋表決定，不以命中率代替。
 - 對照用的原版放在獨立的暫存目錄，不安裝到系統。
 - 只用本機假服務、假 token 和暫存 `HOME`，不使用真實帳戶或專案。
-- 確認 token 只送往允許的主機，也不出現在記錄、trace、統計或錯誤訊息。
-- 每個階段都在 `PATH` 沒有原版的環境執行一次。
+- 確認 token 只送往允許的主機，第 4.2 節列出的機密也不出現在記錄、trace、統計或錯誤訊息。
+- 每個階段都在用戶端和 daemon 的 `PATH` 都沒有原版的環境執行一次，並確認沒有嘗試啟動原版。
+
+階段 1 另外必須通過：
+
+- 用假 OAuth 服務完成登入後，直接讀取假 API，不預設 `CLOUDSDK_AUTH_ACCESS_TOKEN`，也不預先放入 token。
+- 涵蓋 [017](017-gcloud.md)、[022c](022c-gcloud.md)、[022d](022d-storage.md) 已支援的每一類讀取，包含 GKE、Storage、Logging 的唯讀 POST、分頁與格式。
+- 涵蓋冷啟動、token 過期、切換帳號與撤銷，並分別在有 daemon 和沒有 daemon 時執行。
+- 終端機輸出：沒有原版時，上述讀取在終端機也要能執行。和管線輸出不同的地方（例如表格寬度、分頁程式）如果還沒支援，要說明原因並以狀態 3 結束。
+- 不支援、登入失敗和網路失敗各有測試，訊息和狀態分得清楚。
 
 ## 10. 階段
 
@@ -116,4 +145,4 @@ SDK 的原始碼是 Apache-2.0（個別第三方檔案另有授權），可以�
 | 5 | 其餘指令、beta、alpha | |
 | 6 | 移除對原版的依賴 | 在沒有原版的機器上驗收 |
 
-每個階段結束時由維護者決定是否繼續。2027-01-01 的排程：維護者決定列為 0.10.0 必做（[#390](https://github.com/chrischeng-c4/rush/issues/390)），並優先進行。0.10.0 要做到哪個階段還沒決定，先做階段 1。
+每個階段結束時由維護者決定是否繼續。2027-01-01 的排程：維護者決定列為 0.10.0 必做（[決定](https://github.com/chrischeng-c4/rush/issues/391#issuecomment-8274108959)、[#390](https://github.com/chrischeng-c4/rush/issues/390#issuecomment-8274109273)），並優先進行。0.10.0 要做到哪個階段還沒決定，先做階段 1。
