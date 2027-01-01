@@ -26,10 +26,11 @@
 
 - **方案 A（特徵片段／關鍵字比對，如只認 `ARGV0=ugrep` 或 `ARGV0=bfs`）**：**不採用**。2.1.358 的改動本身就是反例——若只認核心執行行，Rush 會靜默略過新增的選項撞檔名拒絕、`-Y` 空匹配與 `-prune -delete` 拒絕，違反「執行時從不猜測」的 P0 正確性原則。
 - **方案 B（完整 zsh AST 語意等價分析）**：**不採用**。需要驗證任意參數展開、glob、子 shell 與 `set --` 變動，工程與誤判風險遠高於維護版本化 fixture 與比對測試。
-- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：只正規化已核對位置的執行檔路徑（`grep` 嚴格比對兩個 `-x` 分支與對應 `ugrep` 行上的程式字詞完全一致，拒絕任何多出選項、空白變動、對調程式或順序與額外分支；`find` 亦核對完整範本與兩種 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh。載入 snapshot 時函式內容不會執行，故 `check_snapshot_env` 區分函式範圍與最外層命令（追蹤巢狀 `{}`、引號、註解、here-document、單行函式與 `guard::encoded_function`）：
+- **方案 C（標準化路徑與已知微差＋版本化表＋診斷曝光，採用）**：只正規化已核對位置的執行檔路徑（`grep` 嚴格比對兩個 `-x` 分支與對應 `ugrep` 行上的程式字詞完全一致，拒絕任何多出選項、空白變動、對調程式或順序與額外分支；`find` 亦核對完整範本與兩種 `jobs -Z` 變體），以 `KNOWN_GREP_VERSIONS` 與 `agent_find` 多版本範本保存各已驗證版本；未知版本必退回 zsh。載入 snapshot 時函式內容不會執行，故 `build_index` 與 `check_snapshot_env` 共同區分函式範圍與最外層命令（追蹤巢狀 `{}`、引號、註解、here-document、單行函式、`[[ ... ]]` 條件式、`case ... in ... esac` 模式、單詞大括號展開與 `guard::encoded_function`）：
   1. 名稱被重新定義才回退：定義了名為 `printf`（`grep`、`find`）或 `echo`（`find`）的函式，或同名別名（不含別名的值，例如 `alias -- grt='cd "$(git rev-parse --show-toplevel || echo .)"'`）；`alias -g`／`alias -s` 亦回退。
-  2. 最外層命令（不在任何函式內）若出現獨立字詞 `IFS`（`find`）、或呼叫 `disable`/`unfunction`/`enable`/`zmodload`/`eval`/`source`/`.`（兩者），或函式範圍無法確定（未閉合大括號／引號／here-document），保守退回 zsh（真正的刪除動作仍由 guard 攔截）。
-  3. 其他使用者函式內容裡出現 `echo`、`printf`、`IFS`、`read`、`eval` 等，一律不算覆寫。
+  2. 最外層命令（不在任何函式內）若出現獨立字詞 `IFS`（`find`）、或呼叫 `disable`/`unfunction`/`enable`/`zmodload`/`eval`/`source`/`.`（兩者），退回 zsh。
+  3. 函式範圍掃描失敗（例如動態 here-document 分隔符、非 `{ ... }` 函式主體、語意不明的獨立 `{`/`}`）或結尾狀態不完整（未閉合大括號／引號／here-document／`[[ ]]`／`case`）時，**整個索引保守回退**（`idx.ok = false`，清空所有 `soft`／已驗證函式與 `funcs` 豁免，並在不略過函式主體的情況下重掃所有名稱寫入 `idx.names`，確保不得遺漏任何定義名稱且所有命令交給 zsh；真正的刪除動作仍由 guard 攔截）。
+  4. 其他使用者函式內容裡出現 `echo`、`printf`、`IFS`、`read`、`eval` 或 `[[ $1 == *{* ]]`／`case` 模式內大括號，一律不誤判為巢狀區塊或覆寫。
   在 2.1.358 `opt_guard` 下，多檔 `grep` 送出任何結果前會先檢查單檔委派時產生的參數（如 `-H`/`-h`/`-c`）是否撞到 `.` 內同名檔案，可能撞名時先交給 zsh，避免部分輸出後漏檔。若在檢查之後、單檔委派之前才出現同名檔案（TOCTOU），子 zsh 函式會回傳狀態 2，`src/agent_grep.rs` 會將其視為失敗（輸出 `rush: grep: <file>: not searched (the function of zsh failed), the result is incomplete` 並回傳狀態 2），絕不會漏檔又回報成功。
 
 ### 效能證據（release 新舊交錯量測與彙總樣本）
@@ -49,15 +50,55 @@
 | `grep -c hello f.txt` | `zsh`（`function not known`） | `rush` | 19.12 ms | 5.37 ms | 13.06 ms | 4.03 ms | 經過 **-13.75 ms（-71.9%）** / CPU **-9.03 ms（-69.1%）** |
 | `find . -name f.txt` | `zsh`（`function not known`） | `rush` | 17.73 ms | 11.72 ms | 12.22 ms | 8.58 ms | 經過 **-6.01 ms（-33.9%）** / CPU **-3.64 ms（-29.8%）** |
 
-#### 2. 去識別化彙總樣本（`rush stats --json`）
+#### 2. 真實命令樣本靜態路由分析與節省估算（去識別化彙總，零執行）
 
-以本機既有 daemon 彙總數字（build `4fd18c28`，`0.9.5`）整理，未讀取或寫出任何使用者命令內容：
+- **樣本來源與範圍**：本機 Claude Code 對話紀錄共 **31 份** JSONL（剛重灌後的本機資料，時間窗為 UTC `2026-12-31T11:22:58Z` 至 `2027-01-01T05:36:47Z`，約 18.2 小時），共擷取 **1,620 筆** Bash 工具命令作為分母。所有處理皆在本機暫存目錄進行，**未執行任何一筆樣本命令**，亦未在 repo／commit／PR 紀錄任何命令原文、路徑或專案名稱。
+- **方法**：以 `rush --agent-coverage`（純靜態路由判斷：執行 `parse_invocation -> load_index -> guard::check -> Check::whole`，零命令執行、零子程序）在隔離暫存目錄下對同一批 1,620 筆命令分別評測 `base`（`6ccdee50`）與 `new`（`e02ae0d`），並同時驗證「2.1.358 測試 fixture snapshot」與「本機最新 Claude Code zsh snapshot」（共 14 份中最新一份）；兩者得到**完全一致**的路由總數與轉移矩陣。另以空白 snapshot 基準分離「受 2.1.358 `grep`/`find` 影響的命令」與「原本即因其他語法回退 zsh／被 guard 擋下的命令」。
+
+##### 整體路由差異（靜態路由實測，分母 `N = 1,620`）
+
+| 路由 | `base`（`6ccdee50`） | `new`（`e02ae0d`） | 差異（`new - base`） |
+|---|---:|---:|---:|
+| `rush` | 660（40.74%） | 1,054（65.06%） | **+394（+24.32 pp）** |
+| `zsh` | 943（58.21%） | 550（33.95%） | **-393（-41.68% 回退）** |
+| `blocked` | 17（1.05%） | 16（0.99%） | -1（見下方說明） |
+
+- 路由轉移矩陣（`base -> new`）：`rush -> rush` **660**、`zsh -> rush` **393**（其中 **24** 筆符合管線合併條件）、`blocked -> rush` **1**（該筆在 `base` 因 `grep` 未知退回 zsh 而觸發 `guard-runtime-or-opaque`；在 `new` 改由 Rush 直接執行並由 Rush 執行期護欄把關）、`zsh -> zsh` **550**、`blocked -> blocked` **16**、`rush -> zsh` **0**（零路由倒退）。
+
+##### 依受影響工具分群（於空白 snapshot 下原本可由 Rush 執行的 1,450 筆命令）
+
+在空白 snapshot 下，1,620 筆中有 158 筆原本即走 `zsh`、12 筆原本即 `blocked`（合計 170 筆，10.49%，與 `grep`/`find` 無關）；其餘 **1,450 筆**（89.51%）中，共有 **790 筆**（占總樣本 48.77%）在 `base` 因 2.1.358 `grep`/`find` 未知而無法走 `rush`（含命令替換 `$(...)` 內的呼叫）：
+
+| 群組 | 筆數 | `base` 路由 | `new` 可接手（`rush`） | `new` 靜態接手率 | 仍留 `zsh`／`blocked` |
+|---|---:|---|---:|---:|---|
+| 僅用到 `grep` | 767 | 762 `zsh`、5 `blocked` | **391**（390 `zsh->rush` + 1 `blocked->rush`） | **50.98%**（`zsh` 回退中 51.18%） | 372 `zsh`、4 `blocked` |
+| 僅用到 `find` | 5 | 5 `zsh` | **2**（2 `zsh->rush`） | **40.00%**（樣本數極小） | 3 `zsh` |
+| 同時用到 `grep` 與 `find` | 18 | 18 `zsh` | **1**（1 `zsh->rush`） | **5.56%**（樣本數小） | 17 `zsh` |
+| 小計（受 2.1.358 影響） | **790** | 785 `zsh`、5 `blocked` | **394**（393 `zsh->rush` + 1 `blocked->rush`） | **49.87%**（`zsh` 回退中 50.06%） | 392 `zsh`、4 `blocked` |
+| 未用到 `grep`／`find` | 660 | 660 `rush` | 660 | — | 0 |
+
+##### 估計節省比例與時間（估算，與第 1 節實測分開列示）
+
+- **路由層級節省比例（靜態可接手上限）**：
+  - 占全部 Bash 工具命令：**24.26%**（393 / 1,620 由 `zsh -> rush`；含 1 筆 `blocked -> rush` 為 24.32%）。
+  - 占 `base` 全部 `zsh` 回退：**41.68%**（393 / 943）。
+  - 占「純因 2.1.358 `grep`/`find` 未知造成的 `zsh` 回退」：**50.06%**（393 / 785）。
+- **CPU 與經過時間推估（以第 1 節小檔基準單次差值估算，非實測該批命令）**：
+  - 若以第 1 節 release 單次中位數差值套算（`grep`：CPU -9.03 ms／經過 -13.75 ms；`find`：CPU -3.64 ms／經過 -6.01 ms；`grep+find` 保守以單次 -9.03 ms／-13.75 ms 計），393 筆 `zsh -> rush` 約省 **3.54 s CPU**（全樣本 1,620 筆平均約 **2.18 ms CPU／次**）與 **5.39 s 經過時間**（平均約 **3.33 ms／次**）。
+- **方法限制與誠實說明**：
+  1. **靜態上限而非執行期實測**：`--agent-coverage` 不讀取實際目標檔或 stdin，因此未扣除執行期才會觸發的保守回退（非 UTF-8／二進位檔、檔案或 stdin 超過 16 MiB、慢速 stdin 逾 100 ms、cwd 為 `$HOME`/`$HOME/Library`/`/`、`.` 內存在 `./-選項` 同名檔、`GREP_OPTIONS`、helper 不可執行等）；實際執行期接手比例會略低於此靜態上限。
+  2. **時間窗短且 `find` 樣本少**：資料取自剛重灌後約 18.2 小時的 31 份對話，工作型態偏重 `grep`（48.8%），`find` 單獨僅 5 筆、`grep+find` 僅 18 筆，代表性有限。
+  3. **單次節省量隨工作負載變動**：第 1 節之 9.03 ms／3.64 ms 為無 daemon、小檔基準；大檔搜尋、多檔遞迴或啟用 daemon 時單次節省量會不同。
+
+#### 3. 既有 `rush stats --json` 去識別化長期上限（對照參考）
+
+另列本機既有 daemon 彙總數字（build `4fd18c28`，`0.9.5`）作為長期分母對照，未讀取或寫出任何使用者命令內容：
 
 - 分母：`total_calls = 770,163`（其中 `fallback_zsh_calls = 147,630`、`fallback_bash_calls = 128,666`、`fallback_sh_calls = 12,981`、`rush_inproc_calls = 2,987`、`rush_daemon_calls = 169`、`rush_ext_calls = 477,008`、`blocked_calls = 722`）。
 - 原先因 `function not known` 回退 zsh 的次數（`top_fallbacks`）：
   - `` `grep' is an alias or a function of the snapshot: function not known ``：**32,583**（占 `total_calls` 4.23%、`fallback_zsh_calls` 22.07%）。
   - `` `find' is an alias or a function of the snapshot: function not known ``：**459**（占 `total_calls` 0.06%、`fallback_zsh_calls` 0.31%）。
-- **限制與誠實說明**：`rush stats --json` 只統計回退原因次數，不包含每次呼叫的參數形式，因此**無法**直接得知上述 32,583 筆 `grep` 與 459 筆 `find` 中，實際有多少比例屬於 Rush 可接手的形式（不包含 `-f`、anchors、`Containers`、撞名、覆寫 `printf`/`echo` 或修改 `IFS` 等保守回退案例）。故 32,583 與 459 僅能作為**受影響呼叫次數上限**；實際可節省 CPU 需以「實際可接手次數 × 單次平均節省 CPU」計算（以上述單檔 `grep`／簡易 `find` 基準而言，單次分別約省 9.03 ms／3.64 ms CPU，實際值會隨檔案大小與 helper 成本而異）。
+- **跨樣本粗估（估算）**：`rush stats --json` 不含參數形式，32,583 與 459 為受影響呼叫次數上限。若假設第 2 節靜態接手率（`grep` 約 51.0%、`find` 約 40.0%）同樣適用此長期分母，粗估約可接手 **~16.6k 筆 `grep`** 與 **~184 筆 `find`**（合計約占 `total_calls` 2.2%、`fallback_zsh_calls` 11.4%）；惟因第 2 節樣本僅涵蓋 18.2 小時且命令分布不同，此跨樣本推估僅供量級參考。
 
 ### 診斷證據
 
