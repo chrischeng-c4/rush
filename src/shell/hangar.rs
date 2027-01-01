@@ -117,6 +117,11 @@ impl Shell {
     }
 }
 
+pub(super) fn rusterm_names(shell: &Shell) -> Option<&'static HostNames> {
+    let brief = shell.host_brief.as_ref()?;
+    (brief.names.brief == RUSTERM.brief).then_some(brief.names)
+}
+
 pub(super) fn append_context(
     shell: &Shell,
     argv: &[String],

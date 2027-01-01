@@ -2766,6 +2766,7 @@ mod tests {
         let env = EnvView {
             exported: &env_pairs,
             temp: &[],
+            git_program: None,
         };
         assert_eq!(
             default_excludes_file(&env),
@@ -2775,6 +2776,7 @@ mod tests {
         let env = EnvView {
             exported: &env_pairs,
             temp: &xdg,
+            git_program: None,
         };
         assert_eq!(
             default_excludes_file(&env),
@@ -2787,6 +2789,7 @@ mod tests {
         let env = EnvView {
             exported: &empty,
             temp: &[],
+            git_program: None,
         };
         assert_eq!(default_excludes_file(&env), None);
 
@@ -2939,6 +2942,7 @@ mod tests {
         let env = EnvView {
             exported: &[],
             temp: &env_pairs,
+            git_program: None,
         };
         let args_fetch = vec!["origin".to_string()];
         let args_wt_rm = vec!["remove".to_string(), wt_dir.to_string_lossy().into_owned()];
