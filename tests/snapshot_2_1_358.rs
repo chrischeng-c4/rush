@@ -1982,3 +1982,157 @@ fn real_claude_2_1_358_parity_when_installed() {
         );
     }
 }
+
+fn fake_case_aware_grep_helper() -> &'static str {
+    r#"#!/bin/sh
+ignore=""
+if [ "$1" = "-i" ]; then
+  ignore="-i"
+  shift
+fi
+case "$1" in
+  -G)
+    [ "$2 $3 $4 $5" = "--ignore-files --hidden -I --encoding=UTF-8" ] || exit 92
+    shift 11
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -J1|--directories=read|-Y) shift ;;
+        *) break ;;
+      esac
+    done
+    if [ -n "$ignore" ]; then
+      exec /usr/bin/grep -i "$@"
+    fi
+    exec /usr/bin/grep "$@"
+    ;;
+  *)
+    exit 93
+    ;;
+esac
+"#
+}
+
+#[test]
+fn snapshot_pattern_braces_mid_drift_and_scan_failure_preserve_definitions() {
+    let env = Env::new("pattern-braces-369");
+    let work = env.home.join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("-n"), "").unwrap();
+    fs::write(work.join("f"), "hello\nhello\n").unwrap();
+    fs::write(work.join("mixed"), "hello\nHELLO\n").unwrap();
+
+    let helper = env.home.join("helper");
+    make_exec(&helper, fake_case_aware_grep_helper());
+    let grep_ok = instantiate(
+        GREP_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+    let grep_mutated_i = grep_ok.replace(" -G ", " -i -G ");
+    assert_ne!(grep_mutated_i, grep_ok);
+    let find_ok = instantiate(
+        FIND_358,
+        &env.home,
+        "/nonexistent/claude",
+        helper.to_str().unwrap(),
+    );
+    let cat_alias = "alias -- cat='wc -l'";
+
+    // 1. Valid `[[ ]]` and `case` pattern brace forms (including mid-file `{` / `}` pairs
+    //    that would drift and rebalance at EOF if miscounted as compound blocks) must keep
+    //    Rush routing for verified 2.1.358 functions while never hiding later definitions.
+    let recognized_cases: &[(&str, &str, &str)] = &[
+        (
+            "cond-open-brace",
+            "f () {\n\t[[ $1 == *{* ]]\n}",
+            "",
+        ),
+        (
+            "cond-both-braces-one-pattern",
+            "f () {\n\t[[ $1 == *{*}* ]]\n}",
+            "",
+        ),
+        (
+            "cond-split-brace-drift-balanced-at-eof",
+            "f1 () {\n\t[[ $1 == *{* ]]\n}",
+            "f2 () {\n\t[[ $1 == *}* ]]\n}",
+        ),
+        (
+            "case-both-braces-one-func",
+            "f () {\n\tcase $1 in\n\t\t(*{*) echo open ;;\n\t\t(*}*) echo close ;;\n\t\t({) echo lb ;;\n\t\t(}) echo rb ;;\n\tesac\n}",
+            "",
+        ),
+        (
+            "case-split-brace-drift-balanced-at-eof",
+            "f1 () {\n\tcase $1 in\n\t\t(*{*) echo open ;;\n\tesac\n}",
+            "f2 () {\n\tcase $1 in\n\t\t(*}*) echo close ;;\n\tesac\n}",
+        ),
+    ];
+
+    for (label, before, after) in recognized_cases {
+        // 1a. Verified 2.1.358 grep collision (`./-n`), find rejection, and `alias -- cat='wc -l'`.
+        env.write_snap(&format!("{before}\n{find_ok}\n{grep_ok}\n{cat_alias}\n{after}\n"));
+        for _pass in 0..2 {
+            env.compare(&work, "grep -n hello f", "rush", "C");
+            env.compare(&work, "cat f", "zsh", "C");
+            env.compare(
+                &work,
+                "find . -name 'a -prune b -delete c'",
+                "rush",
+                "C",
+            );
+        }
+
+        // 1b. Mutated unknown grep (`-i -G`): must fall back to zsh with `function not known`
+        //     and output `2` (case-insensitive) on both `--agent-prefix` and zsh shim.
+        env.write_snap(&format!(
+            "{before}\n{grep_mutated_i}\n{cat_alias}\n{after}\n"
+        ));
+        let trace = env.compare(&work, "grep -c hello mixed", "zsh", "C");
+        assert!(
+            trace.contains("function not known"),
+            "{label}: expected `function not known` in trace, got {trace:?}"
+        );
+        env.compare(&work, "cat f", "zsh", "C");
+    }
+
+    // 2. Scan failure / ambiguous boundary forms: entire index must fall back conservatively
+    //    to zsh on both `--agent-prefix` and zsh shim without omitting any later definition.
+    let conservative_cases: &[(&str, &str, &str)] = &[
+        (
+            "dynamic-heredoc-delim",
+            "f () {\n\tcat <<$EOF\nhi\n$EOF\n}",
+            "",
+        ),
+        (
+            "subshell-body-func",
+            "f ()\n(\n\techo hi\n)",
+            "",
+        ),
+        (
+            "ambiguous-standalone-open-brace-arg",
+            "f1 () {\n\techo {\n}",
+            "f2 () {\n\ta=}\n}",
+        ),
+    ];
+
+    for (label, before, after) in conservative_cases {
+        env.write_snap(&format!("{before}\n{grep_ok}\n{cat_alias}\n{after}\n"));
+        for _pass in 0..2 {
+            let gt = env.compare(&work, "grep -n hello f", "zsh", "C");
+            assert!(
+                !gt.is_empty(),
+                "{label}: expected trace for conservative fallback"
+            );
+            env.compare(&work, "cat f", "zsh", "C");
+            env.compare(&work, "echo ok", "zsh", "C");
+        }
+
+        env.write_snap(&format!(
+            "{before}\n{grep_mutated_i}\n{cat_alias}\n{after}\n"
+        ));
+        env.compare(&work, "grep -c hello mixed", "zsh", "C");
+        env.compare(&work, "cat f", "zsh", "C");
+    }
+}

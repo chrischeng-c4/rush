@@ -7957,6 +7957,70 @@ done"#,
     }
 
     #[test]
+    fn build_index_handles_pattern_braces_and_falls_back_conservatively_on_scan_error() {
+        let home = "/Users/tester";
+        let grep_tmpl = include_str!("../tests/fixtures/claude_grep_function_v2.1.358.txt");
+        let grep_body = grep_tmpl
+            .replace("@HOME@", home)
+            .replace("@PARENT@", "/Users")
+            .replace("@BASE@", "/tester")
+            .replace("@CLAUDE1@", "/nonexistent/claude1")
+            .replace("@CLAUDE2@", "/nonexistent/claude2");
+
+        // Recognized `[[ ]]` and `case` patterns with `{` and `}` must keep `idx.ok` and
+        // record every subsequent definition accurately.
+        for (label, snap) in [
+            (
+                "cond-open",
+                format!("f () {{\n\t[[ $1 == *{{* ]]\n}}\n{grep_body}\nalias -- cat='wc -l'\n"),
+            ),
+            (
+                "cond-split-balanced",
+                format!(
+                    "f1 () {{\n\t[[ $1 == *{{* ]]\n}}\n{grep_body}\nalias -- cat='wc -l'\nf2 () {{\n\t[[ $1 == *}}* ]]\n}}\n"
+                ),
+            ),
+            (
+                "case-split-balanced",
+                format!(
+                    "f1 () {{\n\tcase $1 in\n\t\t(*{{*) echo a ;;\n\tesac\n}}\n{grep_body}\nalias -- cat='wc -l'\nf2 () {{\n\tcase $1 in\n\t\t(*}}*) echo b ;;\n\tesac\n}}\n"
+                ),
+            ),
+        ] {
+            let idx = build_index(&snap, home);
+            assert!(idx.ok, "{label}: expected idx.ok");
+            assert!(idx.has("grep"), "{label}: missing grep");
+            assert!(idx.has("cat"), "{label}: missing cat");
+            assert!(idx.grep_function(), "{label}: expected verified grep_function");
+            assert!(!idx.soft("cat"), "{label}: cat alias must not be soft");
+        }
+
+        // Incomplete EOF state or scan failure must mark the whole index conservative:
+        // `!idx.ok`, no soft/verified functions, and zero omitted names after the failure.
+        for (label, prefix) in [
+            ("unclosed-brace", "broken () {\n\techo oops\n"),
+            ("unclosed-single-quote", "broken () {\n\techo 'unterminated\n}\n"),
+            ("unclosed-heredoc", "broken () {\n\tcat <<EOF\nhello\n}\n"),
+            ("dynamic-heredoc", "f () {\n\tcat <<$EOF\nhi\n$EOF\n}\n"),
+            ("subshell-body", "f ()\n(\n\techo hi\n)\n"),
+            ("ambiguous-open-brace", "f1 () {\n\techo {\n}\n"),
+        ] {
+            let snap = format!(
+                "{prefix}{grep_body}\nalias -- cat='wc -l'\nalias -- ls='ls -G'\nafter_fn () {{\n\techo hi\n}}\n"
+            );
+            let idx = build_index(&snap, home);
+            assert!(!idx.ok, "{label}: expected conservative !idx.ok");
+            assert!(!idx.grep_function(), "{label}: must disable grep_function");
+            assert!(!idx.find_function(), "{label}: must disable find_function");
+            assert!(!idx.soft("ls"), "{label}: must disable soft aliases");
+            assert!(idx.has("grep"), "{label}: must not omit grep");
+            assert!(idx.has("cat"), "{label}: must not omit cat");
+            assert!(idx.has("ls"), "{label}: must not omit ls");
+            assert!(idx.has("after_fn"), "{label}: must not omit after_fn");
+        }
+    }
+
+    #[test]
     fn eval_takes_a_word_without_quotes() {
         for word in [
             "true",
