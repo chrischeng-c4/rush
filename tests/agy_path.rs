@@ -941,7 +941,7 @@ fn non_interactive_and_legacy_tabs_keep_path_and_do_not_read_settings() {
     // without protection, this check would hang or fail.
     let settings = d.path.join(".gemini/antigravity-cli/settings.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    let made = std::process::Command::new("/usr/bin/mkfifo")
+    let made = common::command("/usr/bin/mkfifo")
         .arg(&settings)
         .status()
         .unwrap();
@@ -1029,7 +1029,7 @@ fn settings_file_is_never_written_and_unreadable_leaves_out_rush() {
 
     // Non-readable FIFO -> LeaveOutRush
     fs::remove_file(&settings).unwrap();
-    let made = std::process::Command::new("/usr/bin/mkfifo")
+    let made = common::command("/usr/bin/mkfifo")
         .arg(&settings)
         .status()
         .unwrap();
