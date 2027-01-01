@@ -11,6 +11,7 @@
 - **輸入來源（固定版本）**：
   - 官方 macOS 套件 `google-cloud-sdk` 版本 `594.0.1`
   - 套件 tarball SHA-256：`2e51f02d41d0d5f405e64f4db55f75dbc71de0c92ee4172c67a3d418427775a1`
+  - `data/cli/gcloud_completions.py` SHA-256：`93bc7772ff8eb600a1c00eeb495c0a2f311bafdcbba54ddd27bbeb0ea26e88c4`
   - 授權：Apache-2.0（原始 `LICENSE` 與修改聲明保留於 [`tests/gcloud_suite/LICENSE`](../../tests/gcloud_suite/LICENSE)）
 - **讀取的 SDK 檔案**：
   1. `VERSION`：核對必須等於 `594.0.1`，不符即中止。
@@ -34,13 +35,14 @@ cargo run --example gcloud_coverage -- refresh                   # 不需 SDK，
 
 | 檔案 | 內容 | 未壓縮大小 | gzip 壓縮後 |
 |---|---|---:|---:|
-| `ga.tsv` | GA 公開與隱藏指令清單（指令路徑、實作、hook、唯讀、可見性、參數） | 待產生後補實測值 | 待產生後補實測值 |
-| `beta.tsv` | Beta 公開與隱藏指令清單 | 待產生後補實測值 | 待產生後補實測值 |
-| `alpha.tsv` | Alpha 公開與隱藏指令清單 | 待產生後補實測值 | 待產生後補實測值 |
-| `global_flags.tsv` | 16 個根層全域參數與型別 | 待產生後補實測值 | 待產生後補實測值 |
-| `status.tsv` | 每個指令目前由 rush 原生、部分支援或未支援的狀態、路由與旗標覆蓋數 | 待產生後補實測值 | 待產生後補實測值 |
-| `metadata.tsv` | SDK 版本、tarball SHA-256、`gcloud_completions.py` SHA-256、授權與檔案統計 | 待產生後補實測值 | — |
-| `LICENSE` | Google Cloud SDK 594.0.1 原始授權與 Apache-2.0 衍生資料聲明 | 待產生後補實測值 | — |
+| `ga.tsv` | GA 公開與隱藏指令清單（指令路徑、實作、hook、唯讀、可見性、參數） | 1,157,495 bytes (1.10 MiB) | 115,734 bytes (113.0 KiB) |
+| `beta.tsv` | Beta 公開與隱藏指令清單 | 951,966 bytes (929.7 KiB) | 94,863 bytes (92.6 KiB) |
+| `alpha.tsv` | Alpha 公開與隱藏指令清單 | 1,148,842 bytes (1.10 MiB) | 114,152 bytes (111.5 KiB) |
+| `global_flags.tsv` | 16 個根層全域參數與型別 | 404 bytes | 274 bytes |
+| `status.tsv` | 每個指令目前由 rush 原生、部分支援或未支援的狀態、路由與旗標覆蓋數 | 1,026,763 bytes (1,002.7 KiB) | 103,223 bytes (100.8 KiB) |
+| `metadata.tsv` | SDK 版本、tarball SHA-256、`gcloud_completions.py` SHA-256、授權與檔案統計 | 406 bytes | 307 bytes |
+| `LICENSE` | Google Cloud SDK 594.0.1 原始授權與 Apache-2.0 衍生資料聲明 | 1,747 bytes | 950 bytes |
+| **合計** | **全部 7 檔（純清單 4 檔為 3.11 MiB / 317.4 KiB gzip）** | **4,287,623 bytes (4.09 MiB)** | **429,503 bytes (419.4 KiB)** |
 
 供階段 2 與階段 3 規劃參考的 SDK 原始檔案規模（594.0.1，未放進 repo）：
 

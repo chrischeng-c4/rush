@@ -396,8 +396,10 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
     let dir = root();
     let claimed = load_status(&dir).expect("load_status");
     let fx = temp_dir("runtime-trap");
-    let fake_bin = fx.join("bin");
     let home = fx.join("home");
+    // Place the trap at `$HOME/google-cloud-sdk/bin/gcloud` so `google::standard_path`
+    // treats it as a standard gcloud installation path.
+    let fake_bin = home.join("google-cloud-sdk/bin");
     let gcloud_cfg = home.join(".config/gcloud");
     let cfgs = gcloud_cfg.join("configurations");
     std::fs::create_dir_all(&fake_bin).unwrap();
@@ -417,6 +419,8 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
         cfgs.join("config_default"),
         "[core]\naccount = bot@example.invalid\nproject = demo-proj\n\n\
          [compute]\nregion = us-central1\nzone = us-central1-a\n\n\
+         [container]\ncluster = c\n\n\
+         [run]\nregion = us-central1\n\n\
          [ai]\nregion = us-central1\n\n\
          [functions]\nregion = us-central1\n",
     )
@@ -488,48 +492,72 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let body = r#"{"items":[],"clusters":[],"nodePools":[],"projects":[],"services":[],"builds":[],"locations":[],"repositories":[],"accounts":[],"entries":[],"topics":[],"subscriptions":[],"secrets":[],"versions":[],"managedZones":[],"jobs":[],"models":[],"functions":[],"name":"item","projectId":"item","selfLink":"https://compute.googleapis.com/item","environment":"GEN_2","bucket":"bucket"}"#;
-        let server = std::thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut sock, _)) => {
-                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
-                        let mut buf = [0u8; 4096];
-                        let _ = sock.read(&mut buf);
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = sock.write_all(resp.as_bytes());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
+        // Check if loopback TCP bind+connect is permitted (Seatbelt sandbox may restrict it).
+        let loopback = TcpListener::bind("127.0.0.1:0").ok().filter(|l| {
+            l.local_addr()
+                .ok()
+                .is_some_and(|a| std::net::TcpStream::connect(a).is_ok())
         });
 
-        struct DaemonGuard(std::process::Child);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (api_base, server) = if let Some(listener) = loopback {
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop_bg = Arc::clone(&stop);
+            let default_body = r#"{"items":[],"clusters":[],"nodePools":[],"projects":[],"services":[],"builds":[],"locations":[],"repositories":[],"accounts":[],"entries":[],"topics":[],"subscriptions":[],"secrets":[],"versions":[],"managedZones":[],"jobs":[],"models":[],"functions":[],"name":"item","projectId":"item","selfLink":"https://compute.googleapis.com/item","environment":"GEN_2","bucket":"bucket"}"#;
+            let agg_body = r#"{"items":{}}"#;
+            let obj_body = r#"{"bucket":"bucket","name":"object","size":"1","generation":"1","metageneration":"1","storageClass":"STANDARD","timeCreated":"2026-01-01T00:00:00.000Z","updated":"2026-01-01T00:00:00.000Z","etag":"x"}"#;
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut sock, _)) => {
+                            let _ = sock.set_nonblocking(false);
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0u8; 4096];
+                            let n = sock.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let body = if req.contains("/aggregated/instances") {
+                                agg_body
+                            } else if req.contains("/b/bucket/o/object") {
+                                obj_body
+                            } else {
+                                default_body
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (format!("http://{addr}"), Some(handle))
+        } else {
+            ("http://127.0.0.1:1".to_string(), None)
+        };
+
+        struct DaemonGuard(std::process::Child, PathBuf);
         impl Drop for DaemonGuard {
             fn drop(&mut self) {
                 let _ = self.0.kill();
                 let _ = self.0.wait();
+                let _ = std::fs::remove_dir_all(&self.1);
             }
         }
 
-        let daemon_dir = fx.join("daemon");
+        // Short path under /tmp so macOS Unix socket `sun_path` stays under 104 bytes.
+        let daemon_dir = PathBuf::from(format!("/tmp/rgcov-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_dir);
         std::fs::create_dir_all(&daemon_dir).unwrap();
-        let api_base = format!("http://{addr}");
         let mut dcmd = common::command(rush_bin());
-        dcmd.arg("--daemon")
-            .env("RUSH_DAEMON_DIR", &daemon_dir)
+        dcmd.args(["--daemon", "--dir"])
+            .arg(&daemon_dir)
             .env("RUSH_GCLOUD_API_BASE", &api_base)
             .env("HOME", &home)
             .env("CLOUDSDK_CONFIG", &gcloud_cfg)
@@ -537,19 +565,27 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _daemon = DaemonGuard(dcmd.spawn().expect("spawn local rush daemon"));
+        let _daemon = DaemonGuard(
+            dcmd.spawn().expect("spawn local rush daemon"),
+            daemon_dir.clone(),
+        );
 
-        let sock_path = daemon_dir.join("daemon.sock");
+        let sock_path = daemon_dir.join("rpc.sock");
+        let fifo_path = daemon_dir.join("rpc.fifo");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock_path.exists() && Instant::now() < deadline {
+        while !sock_path.exists() && !fifo_path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert!(sock_path.exists(), "local daemon socket did not appear");
+        assert!(
+            sock_path.exists() || fifo_path.exists(),
+            "local daemon socket did not appear"
+        );
 
         let fake_token = "ya29.FAKE_COVERAGE_TRAP_TOKEN_DO_NOT_LOG";
         let daemon_claims: Vec<&StatusEntry> = claimed
             .iter()
             .filter(|s| matches!(s.status.as_str(), "native" | "partial") && s.route == "daemon")
+            .filter(|s| server.is_some() || s.command == "auth print-access-token")
             .collect();
         assert!(
             !daemon_claims.is_empty(),
@@ -595,7 +631,9 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
         }
 
         stop.store(true, Ordering::Relaxed);
-        let _ = server.join();
+        if let Some(handle) = server {
+            let _ = handle.join();
+        }
     }
 
     let _ = std::fs::remove_dir_all(&fx);
@@ -759,7 +797,10 @@ STATIC_COMPLETION_CLI_TREE = {
 
     let first = generate_from_sdk(&fx, Some(SDK_TARBALL_SHA256)).expect("generate first");
     let second = generate_from_sdk(&fx, Some(SDK_TARBALL_SHA256)).expect("generate second");
-    assert_eq!(first, second, "generator must be byte-for-byte reproducible");
+    assert_eq!(
+        first, second,
+        "generator must be byte-for-byte reproducible"
+    );
 
     assert!(first
         .ga
@@ -767,12 +808,12 @@ STATIC_COMPLETION_CLI_TREE = {
     assert!(first
         .ga
         .contains("ga\tconfig get-value\tpython\tfalse\ttrue\thidden\t\n"));
-    assert!(first
-        .ga
-        .contains("ga\tdemo list\tdeclarative\tfalse\ttrue\tpublic\t--limit:value,--order:choices\n"));
-    assert!(first
-        .ga
-        .contains("ga\tdemo create\tdeclarative\ttrue\tfalse\tpublic\t--async:bool,--region:dynamic\n"));
+    assert!(first.ga.contains(
+        "ga\tdemo list\tdeclarative\tfalse\ttrue\tpublic\t--limit:value,--order:choices\n"
+    ));
+    assert!(first.ga.contains(
+        "ga\tdemo create\tdeclarative\ttrue\tfalse\tpublic\t--async:bool,--region:dynamic\n"
+    ));
     assert!(first
         .beta
         .contains("beta\tdemo get\tdeclarative\tfalse\ttrue\tpublic\t--format:value\n"));

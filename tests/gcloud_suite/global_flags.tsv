@@ -1,0 +1,18 @@
+# Generated from Google Cloud SDK 594.0.1 (Apache-2.0); do not edit by hand.
+# flag	kind
+--access-token-file	value
+--account	value
+--billing-project	value
+--configuration	value
+--flags-file	value
+--flatten	value
+--format	value
+--help	bool
+--impersonate-service-account	value
+--log-http	bool
+--project	dynamic
+--quiet	bool
+--trace-token	value
+--user-output-enabled	bool
+--verbosity	choices
+--version	bool
