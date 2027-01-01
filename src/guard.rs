@@ -5651,6 +5651,114 @@ mod tests {
     }
 
     #[test]
+    fn recursive_rm_checks_home_and_git_root_containment() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = remove_layout("contains");
+        let repo = tmp.join("repo");
+        let home_parent = tmp.join("users");
+        let home = home_parent.join("alice");
+        let repos = tmp.join("repos");
+        let proj = repos.join("proj");
+        let wt = tmp.join("wt_parent/wt1");
+        let unreadable_git = tmp.join("locked_git/.git");
+        let symlink_git_dir = tmp.join("sym_git");
+        let benign_dot_git = tmp.join("benign_dot_git");
+        let clean_with_sym = tmp.join("clean_with_sym");
+        let in_ws_nested = repo.join("target/checkout");
+
+        for d in [
+            &home,
+            &proj.join(".git"),
+            &wt,
+            &tmp.join("locked_git"),
+            &symlink_git_dir,
+            &benign_dot_git,
+            &clean_with_sym,
+            &in_ws_nested.join(".git"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", proj.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(&unreadable_git, "gitdir: /somewhere\n").unwrap();
+        std::fs::set_permissions(&unreadable_git, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(proj.join(".git"), symlink_git_dir.join(".git")).unwrap();
+        std::fs::write(benign_dot_git.join(".git"), "not a gitdir pointer\n").unwrap();
+        // Internal symlinks (to a repo and a loop) inside a clean directory are not followed by `rm -rf`.
+        std::os::unix::fs::symlink(&proj, clean_with_sym.join("link_proj")).unwrap();
+        std::os::unix::fs::symlink(clean_with_sym.join("lb"), clean_with_sym.join("la")).unwrap();
+        std::os::unix::fs::symlink(clean_with_sym.join("la"), clean_with_sym.join("lb")).unwrap();
+
+        let chk = |cwd: &Path, argv: &[&str]| remove_verdict_with_home(cwd, &home, argv);
+
+        // Denied: parent of HOME, parent of repos, repo outside cwd, worktree parent & root,
+        // unreadable `.git` file, symlink `.git`, and GNU-style trailing `-rf`.
+        for (cwd, argv) in [
+            (&repo, vec!["rm", "-rf", &home_parent.to_string_lossy()]),
+            (&repo, vec!["rm", "-rf", &repos.to_string_lossy()]),
+            (&repo, vec!["rm", "-R", &proj.to_string_lossy()]),
+            (
+                &repo,
+                vec![
+                    "rm",
+                    "--recursive",
+                    &tmp.join("wt_parent").to_string_lossy(),
+                ],
+            ),
+            (&repo, vec!["rm", "-rf", &wt.to_string_lossy()]),
+            (
+                &repo,
+                vec!["rm", "-rf", &tmp.join("locked_git").to_string_lossy()],
+            ),
+            (&repo, vec!["rm", "-rf", &symlink_git_dir.to_string_lossy()]),
+            (&repo, vec!["rm", &repos.to_string_lossy(), "-rf"]),
+            (
+                &tmp.join("outside"),
+                vec!["rm", "-rf", &repos.to_string_lossy()],
+            ),
+        ] {
+            let v = chk(cwd, &argv);
+            assert!(
+                matches!(v, Verdict::Deny(_)),
+                "expected Deny for {argv:?} in {}, got {v:?}",
+                cwd.display()
+            );
+        }
+
+        // Allowed: strictly inside current Git workspace (even with nested `.git`),
+        // clean directory with internal symlinks/loops, benign non-gitdir `.git` file,
+        // nonexistent directory, and non-recursive rm/rmdir/unlink.
+        for (cwd, argv) in [
+            (
+                &repo,
+                vec!["rm", "-rf", &repo.join("target").to_string_lossy()],
+            ),
+            (&repo, vec!["rm", "-rf", &clean_with_sym.to_string_lossy()]),
+            (&repo, vec!["rm", "-rf", &benign_dot_git.to_string_lossy()]),
+            (
+                &repo,
+                vec!["rm", "-rf", &tmp.join("no_such_dir").to_string_lossy()],
+            ),
+            (&repo, vec!["rm", &repos.to_string_lossy()]),
+            (&repo, vec!["rmdir", &repos.to_string_lossy()]),
+            (&repo, vec!["unlink", &repos.to_string_lossy()]),
+        ] {
+            let v = chk(cwd, &argv);
+            assert!(
+                matches!(v, Verdict::Allow),
+                "expected Allow for {argv:?} in {}, got {v:?}",
+                cwd.display()
+            );
+        }
+
+        let _ = std::fs::set_permissions(&unreadable_git, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn remove_through_a_link_with_a_trailing_dot() {
         let tmp = remove_layout("dot");
         let repo = tmp.join("repo");

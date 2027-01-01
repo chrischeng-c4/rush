@@ -824,3 +824,115 @@ fn wrapper_chdir_resolves_relative_targets_and_denies_unknown_dir() {
     );
     env.files_are_kept();
 }
+
+/// Issue #330 (2027-01-01 maintainer decisions): recursive `rm` must deny deleting
+/// directories that contain `$HOME` or any Git root (including worktree `.git` files),
+/// while subdirectories strictly inside the current Git workspace that contain nested
+/// Git roots (submodules, build-downloaded sources) remain allowed. Non-recursive
+/// `rm`/`rmdir`/`unlink` and unfollowed symlinks do not trigger containment denial.
+#[test]
+fn recursive_rm_denies_dir_containing_home_or_git_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new("guard-contains");
+    let repos = env.fx.dir.join("repos");
+    let other_repo = repos.join("project_a");
+    let wt_parent = env.fx.dir.join("worktrees");
+    let wt_dir = wt_parent.join("wt1");
+    let clean_dir = env.fx.dir.join("clean_build/sub");
+    let unreadable_parent = env.fx.dir.join("locked_tree");
+    let unreadable_child = unreadable_parent.join("secret");
+    let home_container = env.fx.dir.join("users_root");
+    let nested_home = home_container.join("alice");
+    let in_ws_sub = env.nested.join("vendor_tree");
+
+    std::fs::create_dir_all(other_repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    std::fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", other_repo.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    std::fs::write(clean_dir.join("out.o"), "obj").unwrap();
+    std::fs::create_dir_all(&unreadable_child).unwrap();
+    std::fs::set_permissions(&unreadable_child, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::create_dir_all(&nested_home).unwrap();
+    std::fs::create_dir_all(in_ws_sub.join("submod")).unwrap();
+    std::fs::write(
+        in_ws_sub.join("submod/.git"),
+        "gitdir: ../.git/modules/sub\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(in_ws_sub.join("downloaded/.git")).unwrap();
+
+    let link_repos = env.fx.dir.join("link_to_repos");
+    std::os::unix::fs::symlink(&repos, &link_repos).unwrap();
+
+    let must_deny = [
+        format!("rm -rf {}", repos.display()),
+        format!("rm -R {}", repos.display()),
+        format!("rm --recursive {}", repos.display()),
+        format!("rm -rf {}", other_repo.display()),
+        format!("rm -rf {}", wt_parent.display()),
+        format!("rm -rf {}", wt_dir.display()),
+        format!("rm -rf {}/", link_repos.display()),
+        format!("rm -rf {}", unreadable_parent.display()),
+        format!("rm -rf {}", env.fx.dir.display()),
+    ];
+    for cmd in &must_deny {
+        let (o, log, _) = env.run_at_env(&env.nested, cmd, &[]);
+        assert_eq!(
+            o.code, 126,
+            "expected `{cmd}` to be denied with 126, got {} stderr={:?}",
+            o.code, o.stderr
+        );
+        assert!(
+            o.stderr.contains("guard: not run:"),
+            "expected guard message for `{cmd}`, got {:?}",
+            o.stderr
+        );
+        assert_eq!(log, "", "stub ran for `{cmd}`: {log:?}");
+    }
+
+    // Deleting a parent of HOME (with custom HOME pointing inside temp dir).
+    let home_cmd = format!("rm -rf {}", home_container.display());
+    let (o, log, _) = env.run_at_env(
+        &env.nested,
+        &home_cmd,
+        &[("HOME", nested_home.to_str().unwrap())],
+    );
+    assert_eq!(
+        o.code, 126,
+        "parent of HOME should be denied: {:?}",
+        o.stderr
+    );
+    assert_eq!(log, "", "stub ran for parent of HOME");
+
+    // Allowed cases:
+    // - strictly inside current Git workspace even when containing nested `.git`
+    // - non-recursive `rm`/`rmdir`/`unlink` on directory containing Git roots
+    // - unfollowed symlink without trailing `/`
+    // - clean outside build directory without `.git`
+    let must_allow = [
+        format!("rm -rf {}", in_ws_sub.display()),
+        format!("rm {}", repos.display()),
+        format!("rm -d {}", repos.display()),
+        format!("rmdir {}", repos.display()),
+        format!("unlink {}", repos.display()),
+        format!("rm -rf {}", link_repos.display()),
+        format!("rm -rf {}", env.fx.dir.join("clean_build").display()),
+    ];
+    for cmd in &must_allow {
+        let (o, log, _) = env.run_at_env(&env.nested, cmd, &[]);
+        assert_eq!(
+            o.code, 0,
+            "expected `{cmd}` to be allowed, got {} stderr={:?}",
+            o.code, o.stderr
+        );
+        assert!(!log.is_empty(), "expected stub to run for `{cmd}`");
+    }
+
+    let _ = std::fs::set_permissions(&unreadable_child, std::fs::Permissions::from_mode(0o700));
+    env.files_are_kept();
+}
