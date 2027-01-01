@@ -667,3 +667,55 @@ fn trap_unknown_target_outside_git_denies_on_handover() {
     }
     env.sb.assert_victim_kept();
 }
+
+/// Issue #330: Inside a Git workspace, a `trap` whose `rm` flags come from a variable
+/// (`$F`, `"$A"`, `$OPTS`) before `--` may be recursive at runtime, so a literal target
+/// that contains a Git root (or `$HOME`) must still be denied before handover.
+#[test]
+fn trap_with_variable_rm_flags_denies_protected_parent_dir() {
+    let env = Env::new("later-trap-var-flags");
+    let repos = env.fx.dir.join("Repos");
+    let proj_git = repos.join("proj/.git");
+    let clean = env.fx.dir.join("clean_dir");
+    std::fs::create_dir_all(&proj_git).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+
+    let repos_s = repos.display();
+    let clean_s = clean.display();
+
+    let must_deny = [
+        format!("trap 'rm $F {repos_s}' EXIT; F=-rf; typeset -i q=1"),
+        format!("trap 'rm \"$A\" {repos_s}' EXIT; A=-rf; typeset -i q=1"),
+        format!("trap 'rm $OPTS {repos_s}' EXIT; OPTS=-rf; typeset -i q=1"),
+        format!("trap 'rm -f $F {repos_s}' EXIT; F=-r; typeset -i q=1"),
+        format!("trap \"rm \\$F {repos_s}\" EXIT; F=-rf; typeset -i q=1"),
+        // Non-handover path: denied before anything runs, stand-in never executes.
+        format!("trap 'rm $F {repos_s}' EXIT; F=-rf; true"),
+    ];
+    for script in &must_deny {
+        for entry in ["agent", "bash"] {
+            let (code, log, stderr) = ran(&env, entry, script);
+            assert_eq!(code, Some(126), "{entry}: {script}: {stderr:?} ran {log:?}");
+            assert!(
+                stderr.starts_with("rush: guard: not run: "),
+                "{entry}: {script}: {stderr:?}"
+            );
+            assert!(
+                stderr.contains("contains Git root"),
+                "{entry}: {script}: expected 'contains Git root' in {stderr:?}"
+            );
+            assert!(log.is_empty(), "{entry}: {script}: ran {log:?}");
+        }
+    }
+
+    // A clean outside directory (no Git root, not containing HOME) stays allowed.
+    let safe_script = format!("trap 'rm $F {clean_s}' EXIT; F=-rf; typeset -i q=1");
+    for entry in ["agent", "bash"] {
+        let (code, log, stderr) = ran(&env, entry, &safe_script);
+        assert_eq!(code, Some(0), "{entry}: {safe_script}: {stderr:?}");
+        assert_eq!(log, format!("RAN rm -rf {clean_s}\n"), "{entry}");
+    }
+
+    assert!(proj_git.exists());
+    env.sb.assert_victim_kept();
+}
