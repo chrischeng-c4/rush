@@ -2160,3 +2160,124 @@ fn snapshot_pattern_braces_mid_drift_and_scan_failure_preserve_definitions() {
         assert_eq!(got.res.code, Some(126));
     }
 }
+
+#[test]
+fn diagnostics_report_not_known_for_mutated_or_custom_grep_while_runtime_falls_back() {
+    let env = Env::new("diag-mutated-grep");
+    let work = env.home.join("work");
+    let claude_snaps = env.home.join(".claude").join("shell-snapshots");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&claude_snaps).unwrap();
+    fs::write(work.join("mixed"), "hello\nHELLO\n").unwrap();
+
+    let h1 = env.home.join("helper1");
+    let h2 = env.home.join("helper2");
+    make_exec(&h1, fake_case_aware_grep_helper());
+    make_exec(&h2, fake_case_aware_grep_helper());
+    let h1s = h1.to_str().unwrap();
+    let h2s = h2.to_str().unwrap();
+
+    let base_358 = instantiate(GREP_358, &env.home, h1s, h2s);
+
+    // 1. Extra option `-i` before `-G`
+    let extra_opt = base_358.replace(" -G ", " -i -G ");
+    assert_ne!(extra_opt, base_358);
+
+    // 2. Swapped executable paths (`if [[ -x h1 ]]` tests h1 but invokes h2, and vice versa)
+    let swapped_paths = base_358
+        .replacen(
+            &format!("if [[ -x {h1s} ]]"),
+            &format!("if [[ -x {h2s} ]]"),
+            1,
+        )
+        .replacen(
+            &format!("elif [[ -x {h2s} ]]"),
+            &format!("elif [[ -x {h1s} ]]"),
+            1,
+        );
+    assert_ne!(swapped_paths, base_358);
+
+    // 3. Minimal custom `function grep` with no `-x` branches at all
+    let custom_fn = "function grep {\n  /usr/bin/grep -i \"$@\"\n}".to_string();
+
+    let settings = env.home.join(".claude").join("settings.json");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/check-claude-snapshot.sh");
+
+    for (idx, (label, body)) in [
+        ("extra-option", &extra_opt),
+        ("swapped-paths", &swapped_paths),
+        ("custom-body", &custom_fn),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        env.write_snap(body);
+
+        // Place as latest snapshot under `$HOME/.claude/shell-snapshots/` for `rush agent status`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let status_snap = claude_snaps.join(format!("snapshot-zsh-diag-{idx}.sh"));
+        fs::write(&status_snap, format!("{body}\n")).unwrap();
+
+        // `rush agent status` must show a hex hash + `not known`, never `no recognized function grep`.
+        let status_out = common::isolated(&mut common::command(RUSH))
+            .args(["agent", "status", "--settings"])
+            .arg(&settings)
+            .env("HOME", &env.home)
+            .env("TMPDIR", &env.tmp)
+            .env("RUSH_DAEMON_DIR", &env.daemon)
+            .output()
+            .unwrap();
+        let status_s = String::from_utf8_lossy(&status_out.stdout);
+        assert!(status_out.status.success(), "{label}: status={status_s:?}");
+        assert!(
+            status_s.contains("not known")
+                && !status_s.contains("no recognized function grep")
+                && status_s.contains("0x"),
+            "{label}: expected hex hash + `not known` in agent status, got {status_s:?}"
+        );
+
+        // `rush --agent-grep-hash` must exit 0 with `<hex> function not known` (never `known (`).
+        let hash_out = common::isolated(&mut common::command(RUSH))
+            .args(["--agent-grep-hash", status_snap.to_str().unwrap()])
+            .env("HOME", &env.home)
+            .env("TMPDIR", &env.tmp)
+            .env("RUSH_DAEMON_DIR", &env.daemon)
+            .output()
+            .unwrap();
+        let hash_s = String::from_utf8_lossy(&hash_out.stdout);
+        assert_eq!(
+            hash_out.status.code(),
+            Some(0),
+            "{label}: expected exit 0 from --agent-grep-hash, got stdout={hash_s:?}"
+        );
+        assert!(
+            hash_s.starts_with("0x")
+                && hash_s.contains("function not known")
+                && !hash_s.contains("known ("),
+            "{label}: unexpected --agent-grep-hash output: {hash_s:?}"
+        );
+
+        // `scripts/check-claude-snapshot.sh` must exit 1 and print `<hex> function not known`.
+        let chk_out = common::command(&script)
+            .arg(&status_snap)
+            .env("RUSH", RUSH)
+            .env("HOME", &env.home)
+            .env("TMPDIR", &env.tmp)
+            .env("RUSH_DAEMON_DIR", &env.daemon)
+            .output()
+            .unwrap();
+        let chk_s = String::from_utf8_lossy(&chk_out.stdout);
+        assert_eq!(chk_out.status.code(), Some(1), "{label}: chk={chk_s:?}");
+        assert!(
+            chk_s.contains("function not known") && !chk_s.contains("missing or unrecognized"),
+            "{label}: unexpected check-claude-snapshot.sh output: {chk_s:?}"
+        );
+
+        // Runtime execution must still fall back to zsh on both `--agent-prefix` and zsh shim.
+        let trace = env.compare(&work, "grep -c hello mixed", "zsh", "C");
+        assert!(
+            trace.contains("function not known"),
+            "{label}: expected runtime fallback `function not known`, got trace={trace:?}"
+        );
+    }
+}
