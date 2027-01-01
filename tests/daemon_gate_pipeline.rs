@@ -830,6 +830,7 @@ fn sigint_and_sigkill_release_gate_uds_and_fifo() {
         }
         daemon.wait_gate_idle(Duration::from_secs(3));
         kill_pgrp(child.id(), libc::SIGKILL);
+        let _ = child.wait();
 
         // 2. SIGKILL
         let mut cmd2 = common::command(rush_bin());
