@@ -15,18 +15,30 @@
 
 ## 2. 規模
 
-從官方 macOS 套件的 `lib/surface` 統計，只讀檔，沒有執行 SDK。以檔案內容判斷，是近似值，階段 0 的覆蓋表會取代它。
+以下數字由階段 0 的覆蓋表工具（`examples/gcloud_coverage.rs`）直接讀取固定版本 Google Cloud SDK 594.0.1 的 `data/cli/gcloud_completions.py` 與 `lib/surface/` 產生，沒有執行 SDK。詳細的欄位、資料大小、現況核對與階段 2–4 建議順序見 [040a](040a-gcloud-coverage.md)。
 
-| 項目 | 數量 |
-|---|---:|
-| 正式版（GA）指令 | 6,284 |
-| 其中以 Python 實作 | 3,771 |
-| 其中是宣告式 YAML | 2,513 |
-| 含 beta、alpha 的全部指令 | 7,920 |
+| 項目 | 正式版（GA） | Beta | Alpha |
+|---|---:|---:|---:|
+| 公開指令數 | 5,972 | 4,969 | 5,974 |
+| 其中以 Python 實作 | 3,566 | 3,228 | 3,575 |
+| 其中是宣告式 YAML（純 YAML） | 1,926 | 1,350 | 1,900 |
+| 其中是宣告式 YAML（含 Python hook） | 480 | 391 | 499 |
+| 唯讀 / 非唯讀 / 未標示（依 SDK `hints.read_only` 與基底類別） | 2,531 / 3,336 / 105 | 2,039 / 2,866 / 64 | 2,572 / 3,278 / 124 |
+| 公開群組下的隱藏指令（如 `config get-value`） | 80 | 51 | 68 |
+| 公開指令專屬參數項目數 | 34,646 | 28,454 | 34,144 |
 
-常用群組多半以 Python 實作：`compute` 935 個中 769 個、`container` 313 個中 295 個、`run` 72 個中 60 個，`storage`、`sql`、`logging`、`secrets`、`auth`、`config` 全部都是。所以只做通用引擎不夠，常用指令要另外實作。
+跨 GA、beta、alpha 的不重複公開指令路徑為 7,265 個（`track × 指令` 共 16,915 筆），另有 16 個全域參數。SDK 的 `topic`（18 份說明主題）與 `preview`（810 個預覽指令）不計入上表。
 
-用量（2026-12-13，14 天 411 次，見 [017](017-gcloud.md)）：`auth print-access-token` 29%、`config get-value` 27%，其次是 GKE 與 Storage 的查詢。
+**與 v0.1 近似值的差異。** 先前只掃描 `lib/surface` 檔名得到 GA 6,284（Python 3,771、YAML 2,513）、全部 7,920，與覆蓋表相差的原因有四項：
+
+1. **隱藏與已移除指令**：`lib/surface` 內有約 800 個 `@base.Hidden` 或 `@base.Deprecate(is_removed=True)` 指令（例如 `meta`、`saas-runtime`、`compute instances move`），只看檔名會計入 GA，實際公開指令樹不含它們。
+2. **父群組的發行階段限制**：部分子指令自己的 `.yaml` 寫了 `GA`，但上層群組 `__init__.py` 只開放 `ALPHA` 或 `BETA`；以 SDK 建置期展開的 `gcloud_completions.py` 核對後不再誤算進 GA。
+3. **模組掛載別名**：`gcloud_main.py` 透過 `AddModule` 將 `container fleet` 另掛為 `container hub`（GA 多 131 個）、`bigtable instances tables` 另掛為 `bigtable tables`（11 個）、`migration vms` 另掛為 `compute migration`（9 個），所以 `container` GA 實際是 421 個（393 Python + 28 宣告式），而非先前只看目錄得到的 313 個。
+4. **宣告式指令細分**：2,406 個 GA 宣告式指令中，有 480 個引用 Python hook，純 YAML 引擎能直接執行的是 1,926 個（約占 GA 公開指令 32.3%，而非先前籠統估計的四成）。
+
+常用群組（GA 公開指令）仍多半以 Python 實作：`compute` 907 個中 732 個、`container` 421 個中 393 個、`run` 63 個中 51 個（其餘 12 個宣告式指令也全部帶有 Python hook），`storage`（86）、`sql`（87）、`logging`（53）、`secrets`（23）、`auth`（14）、`config`（10）全部都是 Python。所以只做宣告式引擎不夠，常用群組必須另外實作。
+
+用量（2026-12-13，14 天 411 次，見 [017](017-gcloud.md)）：`auth print-access-token` 29%、`config get-value` 27%，其次是 GKE（`container node-pools` 7%、`container clusters` 6%）與 Storage（`storage buckets` 6%）的查詢。
 
 ## 3. 現況
 
