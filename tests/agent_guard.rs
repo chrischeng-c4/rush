@@ -936,3 +936,50 @@ fn recursive_rm_denies_dir_containing_home_or_git_root() {
     let _ = std::fs::set_permissions(&unreadable_child, std::fs::Permissions::from_mode(0o700));
     env.files_are_kept();
 }
+
+/// GNU `rm` accepts unambiguous prefixes of `--recursive` (`--r` through `--recursiv`).
+/// Direct execution must treat them as recursive and deny deleting a directory that
+/// contains a Git root or `$HOME`.
+#[test]
+fn recursive_rm_long_option_prefixes_deny_protected_parent_dir() {
+    let env = Env::new("guard-rec-prefixes");
+    let repos = env.fx.dir.join("repos");
+    std::fs::create_dir_all(repos.join("proj/.git")).unwrap();
+    let clean = env.fx.dir.join("clean_dir");
+    std::fs::create_dir_all(&clean).unwrap();
+
+    for flag in [
+        "--r",
+        "--re",
+        "--rec",
+        "--recu",
+        "--recur",
+        "--recurs",
+        "--recursi",
+        "--recursiv",
+        "--recursive",
+    ] {
+        let cmd = format!("rm {flag} {}", repos.display());
+        let (o, log, _) = env.run_at_env(&env.nested, &cmd, &[]);
+        assert_eq!(
+            o.code, 126,
+            "expected `{cmd}` to be denied with 126, got {} stderr={:?}",
+            o.code, o.stderr
+        );
+        assert!(
+            o.stderr.contains("contains Git root"),
+            "expected 'contains Git root' for `{cmd}`, got {:?}",
+            o.stderr
+        );
+        assert_eq!(log, "", "stub ran for `{cmd}`: {log:?}");
+    }
+
+    // After `--`, a word starting with `--r` is an operand, not a flag.
+    let after_dashdash = format!("rm -- --r {}", clean.display());
+    let (o, log, _) = env.run_at_env(&env.nested, &after_dashdash, &[]);
+    assert_eq!(o.code, 0, "stderr={:?}", o.stderr);
+    assert!(log.contains("RAN rm -- --r"), "log={log:?}");
+
+    assert!(repos.join("proj/.git").exists());
+    env.files_are_kept();
+}

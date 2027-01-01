@@ -719,3 +719,49 @@ fn trap_with_variable_rm_flags_denies_protected_parent_dir() {
     assert!(proj_git.exists());
     env.sb.assert_victim_kept();
 }
+
+/// Inside a `trap`, unambiguous GNU `rm` prefixes of `--recursive` (`--r` through
+/// `--recursiv`) must be treated as recursive before `--`.
+#[test]
+fn trap_recursive_long_option_prefixes_deny_protected_parent_dir() {
+    let env = Env::new("later-trap-rec-prefixes");
+    let repos = env.fx.dir.join("Repos");
+    let proj_git = repos.join("proj/.git");
+    let clean = env.fx.dir.join("clean_dir");
+    std::fs::create_dir_all(&proj_git).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+
+    for flag in [
+        "--r",
+        "--re",
+        "--rec",
+        "--recu",
+        "--recur",
+        "--recurs",
+        "--recursi",
+        "--recursiv",
+        "--recursive",
+    ] {
+        let script = format!("trap 'rm {flag} {}' EXIT; typeset -i q=1", repos.display());
+        for entry in ["agent", "bash"] {
+            let (code, log, stderr) = ran(&env, entry, &script);
+            assert_eq!(code, Some(126), "{entry}: {script}: {stderr:?} ran {log:?}");
+            assert!(
+                stderr.contains("contains Git root"),
+                "{entry}: {script}: expected 'contains Git root' in {stderr:?}"
+            );
+            assert!(log.is_empty(), "{entry}: {script}: ran {log:?}");
+        }
+    }
+
+    // After `--`, `--r` is a path operand, not a recursive flag.
+    let safe_script = format!("trap 'rm -- --r {}' EXIT; typeset -i q=1", clean.display());
+    for entry in ["agent", "bash"] {
+        let (code, log, stderr) = ran(&env, entry, &safe_script);
+        assert_eq!(code, Some(0), "{entry}: {safe_script}: {stderr:?}");
+        assert!(log.contains("RAN rm -- --r"), "{entry}: log={log:?}");
+    }
+
+    assert!(proj_git.exists());
+    env.sb.assert_victim_kept();
+}
