@@ -1092,6 +1092,7 @@ fn resolve_explicit_apple_dev_dir(raw: &Path, ctx: &SystemConfigContext<'_>) -> 
         .iter()
         .any(|root| dev.starts_with(Path::new(root)))
         && is_real_abs_dir_chain(&dev)
+        && !is_clt_by_another_name(&dev)
     {
         return Some(dev);
     }
@@ -1114,6 +1115,14 @@ const CLT_DIR: &str = "/Library/Developer/CommandLineTools";
 
 fn is_clt_shape(p: &Path) -> bool {
     p == Path::new(CLT_DIR)
+}
+
+/// The same folder as [`CLT_DIR`] under another spelling. Compared by file identity, because the
+/// volume's case folding covers more than ASCII.
+fn is_clt_by_another_name(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    !is_clt_shape(p) && id(p).is_some_and(|i| id(Path::new(CLT_DIR)) == Some(i))
 }
 
 fn is_valid_apple_dev_dir(dev: &Path) -> bool {
