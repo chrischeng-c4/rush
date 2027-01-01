@@ -1989,3 +1989,36 @@ fn apple_developer_dir_raw_spelling_and_normal_paths() {
         );
     }
 }
+
+/// A Mac with only the Command Line Tools can have no `/var/db/xcode_select_link`. Apple's
+/// launcher then uses the Command Line Tools, so the usual commands must stay native.
+#[test]
+fn apple_clt_without_a_selected_developer_dir_stays_native() {
+    let clt_git = Path::new("/Library/Developer/CommandLineTools/usr/bin/git");
+    if fs::symlink_metadata("/var/db/xcode_select_link").is_ok()
+        || fs::symlink_metadata("/Applications/Xcode.app").is_ok()
+        || !Path::new("/usr/bin/git").is_file()
+        || !clt_git.is_file()
+    {
+        skipped("this computer does not use the Command Line Tools by default");
+        return;
+    }
+    let root = TempRoot::new("apple-clt-default");
+    let repo = root.init_repo("repo", clt_git);
+    let head = root.git_ok(&repo, clt_git, &["rev-parse", "HEAD"]);
+    for nosystem in ["0", "1"] {
+        let out = root.rush(
+            &repo,
+            "git rev-parse HEAD",
+            "/usr/bin:/bin",
+            &[
+                ("DEVELOPER_DIR", ""),
+                ("SDKROOT", ""),
+                ("GIT_CONFIG_NOSYSTEM", nosystem),
+                ("RUSH_TOOL_STRICT", "1"),
+            ],
+        );
+        assert_eq!(out.code, 0, "NOSYSTEM={nosystem}: {}", out.stderr);
+        assert_eq!(out.stdout, head);
+    }
+}
