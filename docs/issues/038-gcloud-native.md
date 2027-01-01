@@ -1,0 +1,119 @@
+# 038 gcloud 完整原生支援
+
+**版本 0.1 · 2027-01-01 · P0**　GitHub epic [#391](https://github.com/chrischeng-c4/rush/issues/391) · 本文件 [#392](https://github.com/chrischeng-c4/rush/issues/392) · [索引](README.md)
+
+本文件是規格與設計。工作項目、順序、驗收條件和進度只記在 GitHub。
+
+## 1. 範圍
+
+2027-01-01 維護者決定：裝了 Rush 之後，`git`、`gh`、`glab`、`gcloud`、`gws` 都不用再裝。`gcloud` 因此成為「不重寫整套 CLI」的例外，和 [024](024-gws-native.md)、[026](026-gh-glab-native.md)、[028](028-git-native.md) 相同。理由是不必安裝原版；CPU 節省不是判斷依據。
+
+- 對照版本固定為 Google Cloud SDK 594.0.1，和 [022c](022c-gcloud.md) 相同。換版本另開 issue。
+- 平台以 macOS 為準。Linux 繼續使用原版。
+- 原版會啟動的外部程式仍由 Rush 啟動，不重寫，例如 `ssh`、`docker`、瀏覽器。
+- SDK 附帶的 `bq`、`gsutil` 是否也要完整支援，等維護者決定。已有的 `gsutil` 子集維持不變。
+
+## 2. 規模
+
+從官方 macOS 套件的 `lib/surface` 統計，只讀檔，沒有執行 SDK。以檔案內容判斷，是近似值，階段 0 的覆蓋表會取代它。
+
+| 項目 | 數量 |
+|---|---:|
+| 正式版（GA）指令 | 6,284 |
+| 其中以 Python 實作 | 3,771 |
+| 其中是宣告式 YAML | 2,513 |
+| 含 beta、alpha 的全部指令 | 7,920 |
+
+常用群組多半以 Python 實作：`compute` 935 個中 769 個、`container` 313 個中 295 個、`run` 72 個中 60 個，`storage`、`sql`、`logging`、`secrets`、`auth`、`config` 全部都是。所以只做通用引擎不夠，常用指令要另外實作。
+
+用量（2026-12-13，14 天 411 次，見 [017](017-gcloud.md)）：`auth print-access-token` 29%、`config get-value` 27%，其次是 GKE 與 Storage 的查詢。
+
+## 3. 現況
+
+- 已原生的讀取、格式和篩選見 [022c](022c-gcloud.md)，Storage 見 [022d](022d-storage.md)。
+- 登入依賴原版。daemon 執行 `gcloud auth print-access-token` 取得 token，見 [022h](022h-credentials.md)。
+- 沒有原版時，`config get-value` 可用；`auth list`、`projects list`、`run services list`、`compute instances list` 和 `--version` 都是 `command not found`（rush 0.9.5，空的 `HOME`）。
+- 寫入、部署和互動形式交給原版。
+
+## 4. 設定與登入
+
+### 4.1 檔案
+
+沿用原版的 `~/.config/gcloud`，並遵守 `CLOUDSDK_CONFIG`。兩邊可以共用同一份登入。
+
+| 檔案 | 內容 |
+|---|---|
+| `configurations/`、`active_config` | 設定與目前使用的組合 |
+| `credentials.db` | SQLite，長期憑證 |
+| `access_tokens.db` | SQLite，短期 token 的快取 |
+| `application_default_credentials.json` | ADC |
+| `legacy_credentials/<帳號>/` | 給舊工具用的憑證 |
+
+讀寫 SQLite 的做法在階段 1 決定。建議 `dlopen` 系統的 `libsqlite3`，和 `libcurl` 的做法相同，不新增 crate。要驗證和原版同時寫入時的鎖定。
+
+### 4.2 登入方式
+
+| 方式 | 需要 OAuth client |
+|---|---|
+| 已有的原版登入 | 否，更新 token 時使用憑證裡記錄的 client |
+| 服務帳戶金鑰、`GOOGLE_APPLICATION_CREDENTIALS` | 否 |
+| `CLOUDSDK_AUTH_ACCESS_TOKEN` | 否 |
+| `gcloud auth login`（瀏覽器） | 是 |
+
+### 4.3 OAuth client（等維護者決定）
+
+Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client。
+
+- **A（建議）：Rush 註冊自己的 client。** 和 2026-12-20 對 `gh`、`glab` 的決定一致，同意畫面顯示的是 Rush 的名稱。代價：使用敏感或受限範圍而沒有通過驗證的 app 會出現警告，並有 100 個新使用者的上限；公司帳號的管理員也可能封鎖它。`cloud-platform` 屬於哪一類還沒查到官方說明，註冊時要在同意畫面的設定頁確認。
+- **B：沿用原版的 client。** 不需註冊，但同意畫面會顯示 Google 的名稱，使用者無法分辨是誰要求權限。不建議。
+- **C：使用者自備 client。** 和 `gws` 現在相同，可以當 A 的備案。
+
+`gws` 也需要 client。兩者可以放在同一個 GCP 專案，但範圍不同，建議各用一個 client，並先確認驗證和使用者上限是否以專案計算。
+
+## 5. 架構
+
+1. **指令樹。** 由工具從固定版本的 SDK 產生指令、參數與說明的資料，連同版本和雜湊記錄下來。執行時不需要 SDK。放進執行檔前先量測大小與啟動成本；其他指令的啟動成本不得增加。
+2. **通用引擎。** 共用參數、資源名稱、分頁、`--format`、`--filter`、`--flatten`、`--sort-by`，以及等待長時間作業。沿用 `src/gcloud/output`。
+3. **宣告式指令。** 由引擎依資料執行。引用 Python hook 的指令要逐一實作 hook，還沒實作的視為不支援。
+4. **Python 指令。** 依用量逐組實作。
+5. **執行位置。** 短的讀取沿用 daemon。登入、上傳下載、長時間作業和 daemon 不可用時在用戶端行程執行，和 `gws` 相同。
+
+## 6. 不支援的形式
+
+在送出任何請求之前判斷。
+
+- 有原版：交給原版一次。
+- 沒有原版：在 stderr 說明哪個指令或參數還不支援，以固定狀態結束。狀態值和 `gws` 一致。
+- 登入失敗、token 更新失敗和網路錯誤不是「不支援」，要照實說明。
+
+## 7. 寫入
+
+- 最多送出一次。送出後結果不明時回報可能已完成，不重送，也不交給原版重跑。
+- 刪除和改變公開權限的指令，guard 必須看得到。原版的確認提示與 `--quiet` 的行為相同。
+- 目前適用[路線圖第 4 節規則 11](../roadmap.md#4-每個內建命令與回退的規則)：每個寫入要有維護者的決定。是否和 `gh`、`glab` 一樣改為整批同意，在階段 4 之前決定。
+
+## 8. 授權
+
+SDK 的原始碼是 Apache-2.0（個別第三方檔案另有授權），可以參考和移植。移植的程式與由 SDK 產生的資料要保留來源、版本和授權聲明。
+
+## 9. 驗證
+
+- 覆蓋率以指令和參數計算，由階段 0 的覆蓋表決定，不以命中率代替。
+- 對照用的原版放在獨立的暫存目錄，不安裝到系統。
+- 只用本機假服務、假 token 和暫存 `HOME`，不使用真實帳戶或專案。
+- 確認 token 只送往允許的主機，也不出現在記錄、trace、統計或錯誤訊息。
+- 每個階段都在 `PATH` 沒有原版的環境執行一次。
+
+## 10. 階段
+
+| 階段 | 內容 | 完成後可以做什麼 |
+|---|---|---|
+| 0 | 規格、覆蓋表 | |
+| 1 | 設定與登入（[#393](https://github.com/chrischeng-c4/rush/issues/393)） | 不裝原版也能登入、取 token，並使用現有的讀取 |
+| 2 | 通用引擎 | 說明、格式和篩選完整 |
+| 3 | 宣告式指令 | 約四成的 GA 指令 |
+| 4 | 常用的 Python 指令，含寫入與部署 | 日常工作不需要原版 |
+| 5 | 其餘指令、beta、alpha | |
+| 6 | 移除對原版的依賴 | 在沒有原版的機器上驗收 |
+
+每個階段結束時由維護者決定是否繼續。2027-01-01 的排程：不擋 0.10.0（[#390](https://github.com/chrischeng-c4/rush/issues/390)）。
