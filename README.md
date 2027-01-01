@@ -341,7 +341,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 ### Guard
 
-**直接刪除（已移除垃圾桶規則）。** 維護者於 2026-12-31 決定（[#330](https://github.com/chrischeng-c4/rush/issues/330)），agent guard 下的 `rm`、`rmdir`、`unlink` 不再移到垃圾桶，也不再輸出 `rush: trash: moved …`，效果、stdout、stderr 與結束狀態都和 zsh 執行系統工具相同。原因：垃圾桶不釋放磁碟空間且持續造成困擾。已知代價：agent 刪錯的檔案無法從垃圾桶救回。環境變數 `RUSH_TRASH_DIR` 與 `RUSH_GUARD_TRASH` 已移除、不再有作用。維護者於 2027-01-01 另決定拒絕遞迴刪除包含家目錄或 Git 專案根目錄的資料夾（例如 `rm -rf ~/Repos`；放有 clone 的暫存資料夾也會被擋），而目前工作區「裡面」的子資料夾即使含有其他 Git 根目錄（如建置工具下載的原始碼、submodule）仍維持放行，已知代價是工作區內未推送的獨立 clone 會直接刪除而無法救回；詳見 [038](docs/issues/038-guard-delete-contains-protected.md)。
+**直接刪除（已移除垃圾桶規則）。** 維護者於 2026-12-31 決定（[#330](https://github.com/chrischeng-c4/rush/issues/330)），agent guard 下的 `rm`、`rmdir`、`unlink` 不再移到垃圾桶，也不再輸出 `rush: trash: moved …`，效果、stdout、stderr 與結束狀態都和 zsh 執行系統工具相同。原因：垃圾桶不釋放磁碟空間且持續造成困擾。已知代價：agent 刪錯的檔案無法從垃圾桶救回。環境變數 `RUSH_TRASH_DIR` 與 `RUSH_GUARD_TRASH` 已移除、不再有作用。維護者於 2027-01-01 另決定拒絕遞迴刪除包含家目錄或 Git 專案根目錄的資料夾（例如 `rm -rf ~/Repos`；放有 clone 的暫存資料夾也會被擋），而目前工作區「裡面」的子資料夾即使含有其他 Git 根目錄（如建置工具下載的原始碼、submodule）仍維持放行，已知代價是工作區內未推送的獨立 clone 會直接刪除而無法救回；詳見 [039](docs/issues/039-guard-delete-contains-protected.md)。
 
 | 執行範圍 | 目前行為 |
 |---|---|

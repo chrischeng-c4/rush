@@ -5044,7 +5044,7 @@ impl<'a> ProtectedSet<'a> {
         }
     }
 
-    /// Recursive `rm` containment checks (Issue #330 / docs/issues/038):
+    /// Recursive `rm` containment checks (Issue #330 / docs/issues/039):
     /// 1. Deny targets containing `$HOME` (O(depth) ancestor check).
     /// 2. Deny targets containing any active Git root (O(depth) fast path).
     /// 3. Allow subdirectories strictly inside the current Git workspace (even if they

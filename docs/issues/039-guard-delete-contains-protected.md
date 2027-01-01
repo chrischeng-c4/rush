@@ -1,4 +1,4 @@
-# 038 · guard 拒絕刪除包含家目錄或 Git 專案根目錄的資料夾
+# 039 · guard 拒絕刪除包含家目錄或 Git 專案根目錄的資料夾
 
 - 議題：[#330](https://github.com/chrischeng-c4/rush/issues/330)，屬於 [#101](https://github.com/chrischeng-c4/rush/issues/101)
 - 優先：P0
