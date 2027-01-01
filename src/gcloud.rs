@@ -1335,39 +1335,36 @@ enum ConfigDispatch {
 }
 
 fn is_supported_config_command(args: &[String]) -> bool {
-    let mut words = Vec::new();
-    let mut iter = args.iter().map(String::as_str);
-    while let Some(arg) = iter.next() {
-        if let Some((k, _)) = arg.split_once('=') {
-            if k.starts_with('-') {
-                continue;
-            }
-        }
-        if arg.starts_with('-') {
-            if matches!(
-                arg,
-                "--project"
-                    | "--account"
-                    | "--configuration"
-                    | "--format"
-                    | "--billing-project"
-                    | "--new-name"
-            ) {
-                iter.next();
-            }
-            continue;
-        }
-        words.push(arg);
+    let parsed = parse_config_args(args, "gcloud config");
+    if parsed.unsupported.is_some() {
+        return false;
     }
-    match words.as_slice() {
-        ["config", "set", _, _]
-        | ["config", "unset", _]
-        | ["config", "configurations", "list"]
-        | ["config", "configurations", "create", _]
-        | ["config", "configurations", "activate", _]
-        | ["config", "configurations", "describe", _]
-        | ["config", "configurations", "rename", _] => true,
-        ["config", "configurations", "delete", rest @ ..] if !rest.is_empty() => true,
+    let flags_ok = |allow_all: bool, allow_activate: bool, allow_new_name: bool| {
+        (!parsed.all || allow_all)
+            && (!parsed.saw_activate_flag || allow_activate)
+            && (parsed.new_name.is_none() || allow_new_name)
+    };
+    let config_fmt_ok = |fmt: Option<&str>| match fmt {
+        None | Some("json") | Some("yaml") => true,
+        Some(s) => matches!(
+            parse_config_list_format(Some(s)),
+            Some(ConfigListFormat::Value(_))
+        ),
+    };
+    match parsed.words.as_slice() {
+        ["config", "set", _, _] | ["config", "unset", _] => flags_ok(false, false, false),
+        ["config", "configurations", "list"] => {
+            flags_ok(false, false, false) && config_fmt_ok(parsed.flags.format.as_deref())
+        }
+        ["config", "configurations", "create", _] => flags_ok(false, true, false),
+        ["config", "configurations", "activate", _] => flags_ok(false, false, false),
+        ["config", "configurations", "describe", _] => {
+            flags_ok(true, false, false) && config_fmt_ok(parsed.flags.format.as_deref())
+        }
+        ["config", "configurations", "rename", _] => flags_ok(false, false, true),
+        ["config", "configurations", "delete", rest @ ..] if !rest.is_empty() => {
+            flags_ok(false, false, false)
+        }
         _ => false,
     }
 }
