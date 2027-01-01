@@ -341,17 +341,17 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 ### Guard
 
-**直接刪除（已移除垃圾桶規則）。** 維護者於 2026-12-31 決定（[#330](https://github.com/chrischeng-c4/rush/issues/330)），agent guard 下的 `rm`、`rmdir`、`unlink` 不再移到垃圾桶，也不再輸出 `rush: trash: moved …`，效果、stdout、stderr 與結束狀態都和 zsh 執行系統工具相同。原因：垃圾桶不釋放磁碟空間且持續造成困擾。已知代價：agent 刪錯的檔案無法從垃圾桶救回。環境變數 `RUSH_TRASH_DIR` 與 `RUSH_GUARD_TRASH` 已移除、不再有作用。
+**直接刪除（已移除垃圾桶規則）。** 維護者於 2026-12-31 決定（[#330](https://github.com/chrischeng-c4/rush/issues/330)），agent guard 下的 `rm`、`rmdir`、`unlink` 不再移到垃圾桶，也不再輸出 `rush: trash: moved …`，效果、stdout、stderr 與結束狀態都和 zsh 執行系統工具相同。原因：垃圾桶不釋放磁碟空間且持續造成困擾。已知代價：agent 刪錯的檔案無法從垃圾桶救回。環境變數 `RUSH_TRASH_DIR` 與 `RUSH_GUARD_TRASH` 已移除、不再有作用。維護者於 2027-01-01 另決定拒絕遞迴刪除包含家目錄或 Git 專案根目錄的資料夾（例如 `rm -rf ~/Repos`；放有 clone 的暫存資料夾也會被擋），而目前工作區「裡面」的子資料夾即使含有其他 Git 根目錄（如建置工具下載的原始碼、submodule）仍維持放行，已知代價是工作區內未推送的獨立 clone 會直接刪除而無法救回；詳見 [038](docs/issues/038-guard-delete-contains-protected.md)。
 
 | 執行範圍 | 目前行為 |
 |---|---|
-| agent 直接刪除，目標不在拒絕清單內（含工作區外或非 Git 目錄） | 與 zsh 執行系統 `/bin/rm`、`/bin/rmdir`、`/bin/unlink` 相同，直接刪除，檔案永久移除。 |
-| agent 嘗試刪除受保護的目標，例如 Git 根目錄本身、家目錄本身、上層資料夾、系統路徑或 `~/.Trash` 內容 | guard 拒絕，狀態 126。 |
+| agent 直接刪除，目標不在拒絕清單內（含工作區外或非 Git 目錄，以及目前工作區內含其他 Git 根目錄的子資料夾） | 與 zsh 執行系統 `/bin/rm`、`/bin/rmdir`、`/bin/unlink` 相同，直接刪除，檔案永久移除。 |
+| agent 嘗試刪除受保護的目標，例如 Git 專案根目錄本身、家目錄本身、包含家目錄或 Git 專案根目錄的資料夾（如 `~/Repos`）、系統路徑、`.` 與 `..` 或 `~/.Trash` 內容 | guard 拒絕，狀態 126。 |
 | 交給其他 shell 執行，目標直接寫出且不在拒絕清單內 | 允許交給該 shell 執行。 |
 | 交給其他 shell 執行，目標要到執行時才知道（變數、命令替換、glob 等） | guard 拒絕，狀態 126，因為無法檢查是否為受保護的目標。 |
 | `git rm` 和 `git rm --cached` | 原生 Git 處理 index。通常 `git rm` 也移除工作區檔案，`--cached` 只取消追蹤。 |
 | 用 `source` 或 `.` 執行的檔案，路徑直接寫出 | 和直接輸入相同，受保護目標拒絕，其餘直接刪除。命令必須由其他 shell 執行且目標執行時才知道時，guard 拒絕，狀態 126。例外見 [030](docs/issues/030-guard-sourced-files.md)。 |
-| 一般 `rush -c`、互動 REPL 或已交由其他 shell 執行 | 直接刪除；交給其他 shell 前仍會檢查可判斷的受保護目標。 |
+| 一般 `rush -c` 或互動 REPL | 不啟用 guard，直接刪除。 |
 
 [Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。`coproc`、`repeat N`、`time` 等保留字後面的命令用同樣的規則判斷，見 [032](docs/issues/032-guard-reserved-words.md)。`trap` 的動作、`emulate -c` 的字串與管線後面區塊裡的 shell 也會檢查，`trap 'rm -rf "$tmp"' EXIT` 不受影響。用 here-document 或 `<<<` 交給 shell 的內容和 `sh -c` 的字串相同，見 [033](docs/issues/033-guard-later-commands.md)。命令名稱或參數來自 `${NAME:-…}` 的預設值，或同一段命令裡指派的變數時，也會用那個值判斷，見 [035](docs/issues/035-guard-variables.md)。Guard 無法檢查任意腳本或其他程式內部的行為。
 
