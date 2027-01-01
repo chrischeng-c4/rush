@@ -1499,8 +1499,20 @@ fn parse_config_args<'a>(args: &'a [String], cmd_label: &str) -> ConfigArgs<'a> 
         unsupported: None,
     };
     let mut iter = args.iter().map(String::as_str);
+    let mut after_double_dash = false;
     while let Some(arg) = iter.next() {
-        if !arg.starts_with('-') || arg == "-" {
+        if after_double_dash {
+            out.words.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        let negative_val = matches!(out.words.as_slice(), ["config", "set", _])
+            && arg.as_bytes().first() == Some(&b'-')
+            && arg.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        if !arg.starts_with('-') || arg == "-" || negative_val {
             out.words.push(arg);
             continue;
         }

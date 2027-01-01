@@ -152,7 +152,10 @@ fn config_set_unset_get_list_without_original_gcloud() {
     let (rc, out, err) = h.run("gcloud config set core/disable_prompts notabool");
     assert_eq!(rc, 1, "out={out} err={err}");
     assert!(out.is_empty());
-    assert!(err.contains("boolean"), "err={err}");
+    assert!(
+        err.contains("Possible values:") && err.contains("bool.html"),
+        "err={err}"
+    );
 
     // Percent sign escaping for Python ConfigParser compatibility, round-tripped cleanly.
     let (rc, _, err) = h.run("gcloud config set proxy/password 'p%w'");
@@ -836,4 +839,224 @@ fn config_set_and_rename_preserve_restrictive_permissions() {
     let new_file = h.cfg().join("configurations/config_renamed-cfg");
     let new_mode = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
     assert_eq!(new_mode, 0o600, "renamed mode widened to {new_mode:o}");
+}
+
+#[test]
+fn config_set_validates_project_before_lock_or_creating_default() {
+    // 1. Fresh empty config dir: invalid values MUST NOT create any config files.
+    let fresh = Home::new("393a-proj-fresh");
+    for cmd in [
+        "gcloud config set project 'bad project!'",
+        "gcloud config set core/project 123456789101",
+        "gcloud config set project My-Project",
+        "gcloud config set project ''",
+    ] {
+        let (rc, out, err) = fresh.run(cmd);
+        assert_eq!(rc, 1, "{cmd}: out={out:?} err={err:?}");
+        assert!(out.is_empty(), "{cmd}: out={out:?}");
+        assert!(
+            err.contains("Invalid value for property [core/project]:"),
+            "{cmd}: err={err:?}"
+        );
+        assert!(
+            err.contains("gcloud config set project PROJECT_ID"),
+            "{cmd}: missing help text in err={err:?}"
+        );
+        assert!(
+            !fresh.cfg().join("active_config").exists(),
+            "{cmd} created active_config"
+        );
+        assert!(
+            !fresh.cfg().join("configurations").exists(),
+            "{cmd} created configurations/"
+        );
+        assert!(
+            !fresh.cfg().join("config_sentinel").exists(),
+            "{cmd} created config_sentinel"
+        );
+    }
+
+    // 2. Existing valid config: failed writes leave the file byte-for-byte identical.
+    let h = Home::new("393a-proj-existing");
+    let (rc, _, err) = h.run("gcloud config set project demo-123");
+    assert_eq!(rc, 0, "err={err}");
+    let cfg_file = h.cfg().join("configurations/config_default");
+    let before = fs::read(&cfg_file).unwrap();
+
+    for bad in [
+        "bad project!",
+        "123456789101",
+        "BadCaps",
+        "bad-",
+        "google.com:Bad",
+        "a".repeat(64).as_str(),
+    ] {
+        let cmd = format!("gcloud config set project '{bad}'");
+        let (rc, out, err) = h.run(&cmd);
+        assert_eq!(rc, 1, "{cmd}: out={out:?} err={err:?}");
+        assert!(out.is_empty());
+        assert!(
+            err.contains("Invalid value for property [core/project]:"),
+            "{cmd}: err={err:?}"
+        );
+        assert_eq!(
+            fs::read(&cfg_file).unwrap(),
+            before,
+            "{cmd} modified config_default"
+        );
+    }
+    let (rc, out, _) = h.run("gcloud config get project");
+    assert_eq!((rc, out.as_str()), (0, "demo-123\n"));
+
+    // Legacy leading-digit project IDs with letters/hyphens and domain prefixes remain valid.
+    for ok in ["123-legacy", "google.com:my-proj", "a"] {
+        let (rc, _, err) = h.run(&format!("gcloud config set project {ok}"));
+        assert_eq!(rc, 0, "{ok}: err={err}");
+    }
+}
+
+#[test]
+fn config_set_enforces_all_sdk_local_validators_and_choices() {
+    let h = Home::new("393a-validators");
+    let existing_file = h.root().join("ca.pem");
+    fs::write(&existing_file, "fake-ca").unwrap();
+    // Seed a valid config file to verify every rejection preserves bytes exactly.
+    assert_eq!(h.run("gcloud config set project valid-proj").0, 0);
+    let cfg_file = h.cfg().join("configurations/config_default");
+    let before = fs::read(&cfg_file).unwrap();
+
+    let bad_cases: &[(&str, &str, &str)] = &[
+        // BooleanValidator
+        ("core/disable_prompts", "notabool", "Possible values:"),
+        // EndpointOverrideValidator
+        (
+            "api_endpoint_overrides/run",
+            "https://run.googleapis.com",
+            "ending with a trailing '/'",
+        ),
+        (
+            "api_endpoint_overrides/run",
+            "ftp://run.googleapis.com/",
+            "http:// or https://",
+        ),
+        // StorageGrpcEndpointOverrideValidator
+        (
+            "api_endpoint_overrides/storage_grpc",
+            "not-an-endpoint",
+            "hostname:port",
+        ),
+        // AccessPolicyValidator / AccessContextManagerOrganizationValidator
+        ("access_context_manager/policy", "abc", "policy number"),
+        (
+            "access_context_manager/organization",
+            "org-1",
+            "organization ID number",
+        ),
+        // IntegerValidator (>= 0)
+        ("core/max_log_days", "-1", "greater than or equal to 0"),
+        ("grpc/http2_lookahead_bytes", "abc", "integer values"),
+        // PositiveIntegerValidator (> 0)
+        ("grpc/max_metadata_size", "0", "positive integer"),
+        (
+            "storage/task_graph_debugging_snapshot_duration",
+            "-5",
+            "positive integer",
+        ),
+        // BuildTimeoutValidator
+        ("builds/timeout", "0s", "positive time duration"),
+        ("app/cloud_build_timeout", "notaduration", "duration"),
+        ("container/build_timeout", "-10s", "positive time duration"),
+        // HumanReadableByteAmountValidator
+        ("storage/copy_chunk_size", "10XB", "Invalid"),
+        ("storage/multipart_threshold", "abc", "INTEGER[UNIT]"),
+        // ExistingAbsoluteFilepathValidator
+        (
+            "core/custom_ca_certs_file",
+            "/nonexistent/path/ca.pem",
+            "must exist",
+        ),
+        (
+            "context_aware/auto_discovery_file_path",
+            "ca.pem",
+            "must exist",
+        ),
+        // UserAgentHeaderValueValidator
+        ("metrics/environment", "   ", "whitespace only"),
+        ("metrics/request_attribution", "café", "ASCII"),
+        // Choices (representative set across sections)
+        ("proxy/type", "ftp", "is not one of"),
+        ("run/platform", "ecs", "is not one of"),
+        ("core/format", "xml", "is not one of"),
+        ("core/show_structured_logs", "sometimes", "is not one of"),
+        ("core/console_log_format", "fancy", "is not one of"),
+        ("core/interactive_ux_style", "normal", "is not one of"),
+        ("core/color_theme", "NORMAL", "is not one of"),
+        ("core/assert", "write", "is not one of"),
+        ("core/command_impl", "rust", "is not one of"),
+        ("core/resource_completion_style", "auto", "is not one of"),
+        ("declarative/client_type", "tf", "is not one of"),
+        ("declarative/format", "json", "is not one of"),
+        ("metastore/tier", "free", "is not one of"),
+        ("regional/endpoint_mode", "local", "is not one of"),
+        ("regional/endpoint_compatibility", "maybe", "is not one of"),
+        ("secrets/replication-policy", "manual", "is not one of"),
+        ("storage/check_hashes", "crc", "is not one of"),
+        (
+            "storage/multiprocessing_default_method",
+            "thread",
+            "is not one of",
+        ),
+        ("storage/preferred_api", "xml", "is not one of"),
+    ];
+    for &(prop, val, needle) in bad_cases {
+        let cmd = format!("gcloud config set {prop} '{val}'");
+        let (rc, out, err) = h.run(&cmd);
+        assert_eq!(rc, 1, "{cmd}: out={out:?} err={err:?}");
+        assert!(out.is_empty(), "{cmd}: out={out:?}");
+        assert!(
+            err.contains(&format!("Invalid value for property [{prop}]:")),
+            "{cmd}: err={err:?}"
+        );
+        assert!(
+            err.contains(needle),
+            "{cmd}: expected {needle:?} in err={err:?}"
+        );
+        assert_eq!(
+            fs::read(&cfg_file).unwrap(),
+            before,
+            "{cmd} modified config_default"
+        );
+    }
+
+    // Valid values across every validator class succeed.
+    let ok_cases = [
+        ("core/disable_prompts", ""),
+        ("core/disable_prompts", "none"),
+        ("core/disable_prompts", "yes"),
+        ("api_endpoint_overrides/run", "https://run.googleapis.com/"),
+        ("api_endpoint_overrides/storage_grpc", "localhost:8080"),
+        (
+            "api_endpoint_overrides/storage_grpc",
+            "dns:///storage.googleapis.com",
+        ),
+        ("access_context_manager/policy", "12345"),
+        ("access_context_manager/organization", "67890"),
+        ("core/max_log_days", "0"),
+        ("grpc/max_metadata_size", "4096"),
+        ("builds/timeout", "600"),
+        ("builds/timeout", "10m"),
+        ("builds/timeout", "PT1H30M"),
+        ("storage/copy_chunk_size", "16MiB"),
+        ("storage/multipart_threshold", "100M"),
+        ("core/custom_ca_certs_file", existing_file.to_str().unwrap()),
+        ("metrics/environment", "my-agent/1.0"),
+        ("proxy/type", "socks5"),
+        ("run/platform", "managed"),
+        ("storage/check_hashes", "if_fast_else_fail"),
+    ];
+    for (prop, val) in ok_cases {
+        let cmd = format!("gcloud config set {prop} '{val}'");
+        let (rc, _, err) = h.run(&cmd);
+        assert_eq!(rc, 0, "{cmd}: err={err}");
+    }
 }
