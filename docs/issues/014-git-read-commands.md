@@ -180,6 +180,94 @@ submodule 是否有變更，要看它自己的設定，而且用命令自己的�
 
 **成本。** 沒有 `include` 時不變。每個 `includeIf` 要判斷一次條件；只有成立的才多讀一個檔案。
 
+### 系統設定（[#328](https://github.com/chrischeng-c4/rush/issues/328)）
+
+已實作於 `src/shell.rs`（`Shell::git_program`）、`src/git/mod.rs`（`try_run_git_with_program`）與 `src/git/config.rs`（`resolve_system_config_plan`、`parse_nosystem`、`read_optional_regular_file`）。
+
+**依據。** 規則由本機黑箱實測 Apple `/usr/bin/git`（2.54.0）與 Homebrew `/opt/homebrew/bin/git`（2.49.0）歸納，不讀官方原始碼：
+
+- Apple 2.54.0 的 `git var GIT_CONFIG_SYSTEM` 是 `/etc/gitconfig`，但 `--show-origin` 顯示實際依序載入兩層：先讀開發工具內的 `<dev>/usr/share/git-core/gitconfig`（Apple 層），再讀主要系統層（預設 `/etc/gitconfig`）。
+- 直接呼叫 Apple 內附的 `git` 執行檔時，Apple 層以呼叫路徑（含 symlink 所在位置）定位，測試可用合成暫存前綴比對，不必動實機設定。
+- Homebrew 2.49.0 只讀 `/opt/homebrew/etc/gitconfig`（單層），把執行檔複製到其他位置仍讀 `/opt/homebrew/etc/gitconfig`，不能假設可重定位。
+
+**來源。** 依該次命令實際會執行的 `git`（含顯式路徑、暫時或已改動的 `PATH`、管線、`--agent-prefix` 與 `$(git …)`）決定系統設定，不多啟動一次 `git`、`xcrun` 或 `xcode-select`，並透過 `EnvView.git_program` 由主 repo、submodule 與本機 `push`/`fetch` 的遠端設定共用：
+
+- **Apple `/usr/bin/git`（僅 macOS）**：先讀 `<dev>/usr/share/git-core/gitconfig`，再讀主要系統層。`<dev>` 取 `DEVELOPER_DIR`（若為 `*.app` 會正規化為 `<app>/Contents/Developer` 再驗證）；未設或空字串時讀 `/var/db/xcode_select_link`（本機指向 Xcode 的 `Contents/Developer`）。只安裝 Command Line Tools 的 Mac 可能沒有這個連結。連結不存在、而且 `/Applications/Xcode.app` 也不存在時，和 Apple 的啟動程式一樣使用 `/Library/Developer/CommandLineTools`。連結不存在但有該 Xcode、連結懸空或無法確認選擇時，不臆測 CLT 或 Xcode，以 `config-file` 安全回退官方 git。Xcode 形態須同時具備合法 plist 檔頭（`<?xml` 或 `bplist00`）的 `Contents/Info.plist`、`Toolchains/XcodeDefault.xctoolchain` 目錄、`Platforms` 目錄與可執行一般檔案 `usr/bin/git`（另接受 `/Library/Developer/CommandLineTools`）；顯式 `DEVELOPER_DIR` 若位於 `/Applications` 或 `/Library/Developer` 下且從 `/` 到 `<dev>` 的每一層皆為實體目錄（無 `..` 與 symlink），直接確認而略過兩次 `canonicalize`；否則仍以 canonical 實際位置判斷是否位於 canonicalized `/Applications`／`/Library/Developer` 或與 `/var/db/xcode_select_link` 實際選取相符（絕不接受字面 `starts_with`，因此如 `/Applications/..` 越界路徑會被拒絕，但指向真實 Xcode 的別名仍可用）。Command Line Tools 只接受標準寫法：Apple 的啟動程式會拒絕指向它的別名或不同大小寫，所以這些寫法交給官方 git。canonicalize 失敗、假 `.app`、空 `Info.plist`、未確認路徑（含 `GIT_CONFIG_NOSYSTEM=1`）與非空 `SDKROOT` 一律在任何副作用前以 `git-env` 交給官方 git。
+- **Linux `/usr/bin/git`**：不套用 macOS Xcode 規則（也不檢查 `DEVELOPER_DIR`／`SDKROOT`），維持只讀單層 `/etc/gitconfig`（並支援 `GIT_CONFIG_NOSYSTEM` 與 `GIT_CONFIG_SYSTEM`）。
+- **合成 Apple 直接執行檔（僅 macOS debug build）**：只在 `RUSH_TEST_STANDARD_DIR` 指定該目錄且執行檔路徑符合 `<dev>/usr/bin/git`、並確認指向合法 `.app`/CLT Apple 直接執行檔時，才以呼叫位置讀取 `<dev>/usr/share/git-core/gitconfig`；release build 不啟用。
+- **Homebrew `/opt/homebrew/bin/git`（與 `/usr/local/bin/git`）**：先以 `lstat` 確認 `<prefix>`、`<prefix>/bin`、`<prefix>/Cellar`、`<prefix>/Cellar/git` 皆為實體目錄（拒絕任何目錄 symlink 轉向，包含同時轉向 `P/bin -> Q/bin` 與 `P/Cellar -> Q/Cellar` 的雙重轉向），再以 `read_link` 確認 `<prefix>/bin/git` 指向 `../Cellar/git/<ver>/bin/git` 或 `<prefix>/Cellar/git/<ver>/bin/git`，並以 `lstat` 確認 `<ver>`、`<ver>/bin` 為實體目錄、`<ver>/bin/git` 為實體一般檔案且可執行（`access(X_OK)`），避免正常安裝上的兩次 `canonicalize`。若任一層為 symlink、非預期目標、目標為目錄、無執行權限、為複製執行檔或來源不明，一律在任何副作用前以 `config-file` 交給官方 git。
+
+**覆寫。**
+
+- `GIT_CONFIG_NOSYSTEM`：`1`、`true`、`yes`、`on`、`2`、`-1`（或任一不含前導零、可解析為非零且非 `i32::MIN` 之 `i32` 整數）跳過全部系統設定層（含 Apple 層與主要系統層）；空字串、`0`、`false`、`no`、`off` 不跳過。Git 會把前導零數字當八進位解析，並非全部都會失敗（`08`、`09`、`-09`、`0009` 實測 exit 128，但合法八進位如 `07` 可能成功）；另外 `-2147483648`（`i32::MIN`）在 Homebrew 2.49.0 為 exit 128、在 Apple 2.54.0 為 exit 0。rush 保守將所有前導零數字、`-2147483648` 與其他無效值以 `git-env` 交給官方 git。跳過系統設定時仍先驗證實際 Git 安裝來源與 Apple 的開發工具選擇，失敗時沿用相同回退原因。不開啟任何系統設定檔。僅 debug build 的 `RUSH_TEST_STANDARD_DIR` 測試替身在跳過設定時可使用未受辨識的執行檔；正式 Apple 與 Homebrew 路徑仍須通過驗證。
+- `GIT_CONFIG_SYSTEM`：只替換主要系統層。對 macOS Apple git，即使 `GIT_CONFIG_SYSTEM` 是空字串或 `/dev/null`，仍保留 Apple 層（`<dev>/usr/share/git-core/gitconfig`）。若任何系統設定路徑（含 `GIT_CONFIG_SYSTEM`、內附層或預設層）包含 `..` 父目錄成分，因 Apple 2.54.0 與 Homebrew 2.49.0 會先以字面方式消去 `..`（即使前面是不存在的目錄、一般檔案或 symlink），rush 一律在任何效果前以 `config-file` 交給官方 git。
+- 顯式 `GIT_CONFIG_SYSTEM` 或預設系統層指向不存在檔案或懸空 symlink 時不報錯；檔案無效、非 UTF-8、非一般檔案（目錄、FIFO 等）或不允許讀取時交給官方 git 以保留官方診斷。系統設定仍低於全域與 repo 設定，且讀入的 `insteadOf`、`pushInsteadOf`、`remote.*`、`color.*`、`core.*`、`diff.*` 與無效值皆沿用既有檢查規則。
+- `DEVELOPER_DIR` 與 `SDKROOT` 在 macOS 上也加入 `EnvView::has_unset_config_env`：rush 啟動時有、之後在 shell 中被 `unset` 時交給官方 git。
+
+**與 hook 的整合（[#331](https://github.com/chrischeng-c4/rush/issues/331)）。** 系統層（含引入檔案及命中的 `includeIf`）中的 `hook.*` 及 `core.hooksPath` 沿用原生寫入的既有回退規則。未命中的條件以及 `GIT_CONFIG_NOSYSTEM` 跳過的系統層不觸發 hook 回退；但本機 push 的遠端設定讀取仍遵守 #198，無法辨識 includeIf 條件時以 `config-include` 回退。以 `git add` 驗證條件未命中與跳過的系統層仍可原生寫入 index。以本機 bare repo 驗證 `push`，分別檢查 strict 回退前無 hook、無物件及 ref 寫入，正常回退與官方 Git 各執行一次並比較副作用。當 CI 使用 debug 測試目錄中的 Git 2.54.0 時，啟用系統層仍因安裝來源不明以 `config-file` 回退；驗證系統層命中、不命中的原生判斷需在已確認的 Apple Git 2.54.0 上執行。
+
+**查找成本。**
+
+- 非 `git` 命令不進入系統設定驗證。`GIT_CONFIG_NOSYSTEM` 跳過時只驗證執行檔來源，不開啟系統設定檔。
+- 讀取系統設定檔以單次 `O_NONBLOCK | O_CLOEXEC` 開檔並檢查 `file_type().is_file()` 取代先 `exists()` 再讀，避免阻塞於 FIFO。缺檔由開檔錯誤判定，執行檔身分驗證仍有成本。
+- 共用 repo 查找省去兩次結果完全相同的 `canonicalize`（`src/git/mod.rs`）。若 `PWD` 與已取得的 canonical cwd 位元組相同，原本判斷成功或失敗都會得到同一個路徑。若顯示用 Git 目錄與 canonical Git 目錄的位元組相同，原本兩個分支也都會得到同一個路徑。只在 `OsStr` 精確相等時走捷徑；不同拼法、symlink、無法確認的路徑仍走原有驗證。每次命令重新查找，未增加快取。
+
+**效能量測（2026-12-30，macOS ARM64）。**
+
+以 Rust/Cargo 1.99.1，在隔離的來源與 Cargo 目錄中使用 `cargoq build --release --locked --offline --jobs 1`。沿用 Cargo.toml 的 LTO、opt-level 3、codegen-units 1、panic unwind、strip 設定。比較 `0bffb8e41259b5c4d35c37e7955c79c0dccd3e60`（SHA-256 `38dc002bc0088bb90cbb8e48131c4d846162ea41d0ecdf56e3bbb23f9a2c62b9`）和只加上述兩項等位元組捷徑的診斷版（SHA-256 `1435c3ca66c3788553e84d444e3e30a70adfdfa7d1dcbc5410a27e718d3b8888`）。兩者由同一隔離來源目錄建置，沒有其他程式差異。
+
+重現方式為建立一個臨時 Git repo（`git init --template= -q -b main`，以假身分提交一個檔案）。用隔離的 HOME、XDG、TMPDIR、daemon、trash 與 `GIT_CONFIG_GLOBAL=/dev/null`，依每組切換 PATH（Apple 2.54.0 或 Homebrew 2.49.0）及表中系統設定。每次啟動 release rush 執行 `-c 'git rev-parse HEAD; …'`，同一個程序連做 50 次。先確認 strict 與正常輸出均等官方 Git，且兩版原生。每組做 20 個配對區塊（每版每區塊 5 個新程序，合計每版 5,000 次 Git 呼叫），隨機平衡 10 個 AB、10 個 BA。Apple 複測改為 40 個配對區塊（20 AB、20 BA，每版 10,000 次呼叫），其餘相同。以 `RUSAGE_CHILDREN` 計算 CPU 時間，以 monotonic clock 計算經過時間。每區塊確認 1 分鐘負載小於 20，逐次驗證輸出及退出碼。以下為每次 Git 呼叫平均值，CPU 差的 95% 配對 bootstrap 信賴區間（10,000 次重抽樣），吞吐量依實際經過時間換算。
+
+| 路徑／設定 | CPU 原→新（µs） | CPU 差 95% CI（µs） | elapsed 原→新（µs） | 呼叫/秒 原→新 |
+| --- | ---: | ---: | ---: | ---: |
+| Homebrew `GIT_CONFIG_SYSTEM=/dev/null` | 283.31 → 258.55 | −41.77 至 −7.54 | 343.11 → 323.50 | 2915 → 3091 |
+| Homebrew `GIT_CONFIG_NOSYSTEM=1` | 289.14 → 247.73 | −62.68 至 −20.17 | 349.94 → 310.14 | 2858 → 3224 |
+| Apple 內附（主要層 `/dev/null`，低載複測） | 276.76 → 257.20 | −24.19 至 −15.11 | 315.50 → 296.98 | 3170 → 3367 |
+| Apple `GIT_CONFIG_NOSYSTEM=1`（低載複測） | 260.87 → 240.04 | −24.99 至 −16.64 | 299.51 → 279.85 | 3339 → 3573 |
+
+Homebrew 負載 5.10–8.22，Apple 複測 7.92–8.27。Apple 首輪在負載 8.12–14.67 時 CPU 區間跨零。低載複測才確認收益。上述每次 CPU 約少 7–14%。
+
+每個新程序只執行一次 `git rev-parse HEAD` 的比較另行做兩輪，每組每版 400 次程序（20 配對區塊、每版每區塊 20 次、AB/BA 各半）。第一輪負載 15.10–19.93，表中依序的 CPU 差為 −53.29、+89.91、+42.30、−11.21、−57.86、−7.87µs，只有 Apple NOSYSTEM 的區間排除零。實際經過時間方向不一。低載複測（7.17–7.84）的結果如下。
+
+| 路徑／設定 | CPU 原→新（µs） | CPU 差 95% CI（µs） | elapsed 原→新（µs） | 呼叫/秒 原→新 |
+| --- | ---: | ---: | ---: | ---: |
+| Homebrew 明示臨時缺檔 | 3296.93 → 3278.02 | −71.82 至 +35.75 | 4727.78 → 4697.45 | 212 → 213 |
+| Homebrew `/dev/null` | 3406.75 → 3367.39 | −85.70 至 +9.03 | 4931.75 → 4885.89 | 203 → 205 |
+| Homebrew NOSYSTEM | 3254.31 → 3282.94 | −21.68 至 +78.43 | 4703.96 → 4753.29 | 213 → 210 |
+| Apple 內附 | 3251.99 → 3244.41 | −61.28 至 +44.81 | 4652.65 → 4627.51 | 215 → 216 |
+| Apple NOSYSTEM | 3274.65 → 3265.88 | −62.69 至 +40.53 | 4712.77 → 4671.62 | 212 → 214 |
+| 非 Git（`:`） | 2951.72 → 2889.03 | −102.59 至 −25.39 | 4402.38 → 4293.73 | 227 → 233 |
+
+低載複測的 Git CPU 與 elapsed 信賴區間均跨零。非 Git 負控制也出現差異，因此不能從新程序的結果析出兩個 Git 路徑捷徑的收益。真實 Homebrew 預設檔與 Apple 內附檔存在。Apple 的主要層 `/etc/gitconfig` 缺檔。Homebrew 明示缺檔是以不存在的臨時檔案覆寫主要層，與 `/dev/null` 或 NOSYSTEM 不同，也不代表實機的預設檔不存在。未改動任何系統設定。
+
+**回退原因。** 沿用既有原因名稱（不新增原因）：
+
+- `git-env`：`GIT_CONFIG_NOSYSTEM` 為無效值、`GIT_CONFIG_SYSTEM` 或 `DEVELOPER_DIR` 為相對路徑、`/usr/bin/git` 搭配無效 `DEVELOPER_DIR` 或非空 `SDKROOT`，或 rush 啟動時有、之後在 shell 中被 `unset` 的相關環境變數。
+- `config-file`：無法確認 `git` 安裝來源或開發工具路徑、系統設定檔不允許讀取（權限不足、symlink 迴圈等）、非一般檔案（目錄、FIFO 等）、非 UTF-8 或語法錯誤。
+- 系統設定檔內容本身觸發的條件（`insteadOf`、`pushInsteadOf`、`color.*`、`diff.*`、`core.*`、無效值等）沿用既有的 `config-*` 與 `state` 回退原因，並在任何寫入或輸出副作用前交給官方 git。
+
+**限制與待驗證項目。**
+
+- 已補上 `git::config::tests::system_config_no_system_files_exist_stays_native`，以暫存路徑驗證 Homebrew（缺少 `<prefix>/etc/gitconfig`）、Apple（缺少內附與主要系統設定檔）及 Linux `/usr/bin/git`（缺少主要系統設定檔）在沒有任何系統設定檔時皆維持原生並正確載入全域／repo 設定。
+- **與 `main`（`6ccdee5`）的 release 基準比較（2026-12-31，macOS ARM64，沙盒內，`4370670`）：** 改為 `lstat` 檢查（Homebrew 零次 `canonicalize`、Apple 實體目錄鏈零次 `canonicalize`）後，以 30 組 AB/BA 交錯配對、每組每版 5 個程序 × 每程序 50 次 `git rev-parse HEAD`（每版每列 7,500 次呼叫）、隔離 `HOME`/`XDG_CONFIG_HOME`/`TMPDIR`/`RUSH_TRASH_DIR`/`RUSH_DAEMON_DIR`、`GIT_CONFIG_GLOBAL=/dev/null`、`RUSH_TOOL_STRICT=1`、Apple 明確指定 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`，10,000 次配對 bootstrap 95% 信賴區間。
+  - **Canonical `PWD`（`/private/var/...`，命中 `src/git/mod.rs` 等位元組捷徑）：**
+    - Homebrew `NOSYSTEM=1`：CPU `262.04 → 241.86 µs`（配對差 `-20.18 [-27.18, -14.35]`），elapsed `292.08 → 271.51 µs`，`3424 → 3683` 次/秒（負載 `5.90→5.74`）。
+    - Homebrew `SYSTEM=/dev/null`：CPU `245.82 → 234.35 µs`（配對差 `-11.47 [-14.37, -8.49]`），elapsed `277.39 → 264.73 µs`，`3605 → 3777` 次/秒（負載 `5.74→5.74`）。
+    - Apple `NOSYSTEM=1`：CPU `246.29 → 286.68 µs`（配對差 `+40.40 [+36.27, +45.12]`），elapsed `276.22 → 326.20 µs`，`3620 → 3066` 次/秒（負載 `5.74→6.25`）。
+    - Apple `SYSTEM=/dev/null`（仍讀內附層）：CPU `255.67 → 314.75 µs`（配對差 `+59.08 [+55.67, +62.73]`），elapsed `286.47 → 346.22 µs`，`3491 → 2888` 次/秒（負載 `6.25→6.55`）。
+    - 非 Git 對照 `:`：CPU `60.70 → 60.52 µs`（配對差 `-0.18 [-1.18, +0.84]`），elapsed `89.04 → 89.44 µs`，`11232 → 11181` 次/秒（負載 `6.55→7.78`）。
+  - **Raw `PWD`（`/var/...`，未命中 `src/git/mod.rs` 等位元組捷徑）：**
+    - Homebrew `NOSYSTEM=1`：CPU `243.90 → 267.31 µs`（配對差 `+23.41 [+21.49, +25.37]`），elapsed `272.40 → 294.03 µs`，`3671 → 3401` 次/秒（負載 `6.50→6.94`）。
+    - Homebrew `SYSTEM=/dev/null`：CPU `246.94 → 268.47 µs`（配對差 `+21.53 [+19.93, +23.20]`），elapsed `274.95 → 296.31 µs`，`3637 → 3375` 次/秒（負載 `6.94→6.54`）。
+    - Apple `NOSYSTEM=1`：CPU `245.02 → 314.44 µs`（配對差 `+69.42 [+68.31, +70.62]`），elapsed `272.82 → 342.25 µs`，`3665 → 2922` 次/秒（負載 `6.54→6.18`）。
+    - Apple `SYSTEM=/dev/null`（仍讀內附層）：CPU `246.85 → 338.03 µs`（配對差 `+91.19 [+89.08, +93.38]`），elapsed `274.67 → 366.69 µs`，`3641 → 2727` 次/秒（負載 `6.18→5.84`）。
+  - 前次 PR（`c41aeb1`）報告 `+6–7 µs` 而審查重測較大，主因是 `src/git/mod.rs` 的等位元組捷徑只在 canonical `PWD` 下生效並抵消約 20+ µs，且沙盒內基準（~250 µs）高於沙盒外（~175 µs）。Apple 路徑剩餘增量主要來自 `Info.plist` 檔頭讀取（~20.7 µs）、`access(X_OK)`（~11.0 µs）、`stat` 與 `lstat` 檢查，以及讀取內附層設定（~17.8 µs）。所有量測均在沙盒內執行，需交由維護者決定是否接受 Apple 路徑的驗證成本。
+- 先前獨立審查量測 `96ff84d8bc9e5b0e759a4beba2ab5599a26e75a0`（#331）至 `0bffb8e` 時，四種同原生路徑（Homebrew /dev/null、Homebrew NOSYSTEM、Apple 內附、Apple NOSYSTEM）每個新程序的 CPU 分別增加 59.66、71.15、97.27、77.57µs，同一程序 50 次 Git 的每次 CPU 分別增加 37.77、39.34、63.47、42.27µs；上述 `7139141`／`a3eef63` 的等位元組捷徑已將多呼叫增量縮至個位數微秒。
+- `/usr/bin/git` 與已確認的 Homebrew Cellar 安裝以外的 `git` 執行檔一律回退官方 git。
+- 非空 `SDKROOT`、非 `.app`/CLT 形態的 `DEVELOPER_DIR`、無效的 `xcode_select_link`，以及沒有該連結但有 `/Applications/Xcode.app` 時，不呼叫 `xcrun`，一律回退官方 git。
+- 標準路徑與安裝來源辨識仰賴路徑、symlink 結構與 bundle 形態啟發式檢查，不會執行也不會以簽章驗證每個二進位檔，因此不保證能分辨所有放在標準路徑上的包裝程式或替換執行檔。
+- 非原生命令仍透過 `PATH` 直接執行外部 `git`。
+
 ### 命令替換裡的單一命令（[#222](https://github.com/chrischeng-c4/rush/issues/222)）
 
 `x=$(git rev-parse HEAD)` 這種只有一個命令的替換走捷徑：shell 直接啟動它，不另外 fork 子 shell。捷徑原本把原生工具整個關掉，所以 git 一律啟動官方版本。現在捷徑裡的 git 和直接執行時走同一段程式：guard、找 `git`、原生執行、`RUSH_TOOL_STRICT`、交給官方 git 的紀錄。`command git …` 也是。原生 git 在 shell 行程裡執行。輸出超過管線容量、有錯誤訊息，或重導讓 stdout 離開替換時，由另一個子行程寫入：寫到沒有人讀的管線只結束子行程，不結束 shell。

@@ -4110,6 +4110,7 @@ mod tests {
         let no_env = EnvView {
             exported: &[],
             temp: &[],
+            git_program: None,
         };
         // check_submodule_dirty coverage (clean, head mismatch, modified, untracked, non-repo)
         let tmp = std::env::temp_dir().join(format!("rush-submod-{}", std::process::id()));
