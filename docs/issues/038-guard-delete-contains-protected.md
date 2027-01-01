@@ -2,14 +2,14 @@
 
 - 議題：[#330](https://github.com/chrischeng-c4/rush/issues/330)，屬於 [#101](https://github.com/chrischeng-c4/rush/issues/101)
 - 優先：P0
-- 狀態：設計完成，**尚未實作程式**（待主控通知後以 TDD 實作）
+- 狀態：已實作（`src/guard.rs`，測試見 `src/guard.rs` 與 `tests/agent_guard.rs`）
 
 ## 決策紀錄
 
 1. **移除垃圾桶規則（維護者 2026-12-31 決定，[#330](https://github.com/chrischeng-c4/rush/issues/330)）**：agent guard 下的 `rm`、`rmdir`、`unlink` 改為與 zsh 一致直接刪除。
 2. **拒絕刪除包含家目錄或 Git 專案根目錄的資料夾（維護者 2027-01-01 決定，[#330 留言](https://github.com/chrischeng-c4/rush/issues/330#issuecomment-8272920056)）**：例如 `rm -rf ~/Repos`。理由：改為直接刪除後救不回來。已知代價：放有 git clone 的暫存資料夾也會被擋，需要另外處理。
 3. **目前工作區「裡面」含其他 Git 根目錄時維持放行（維護者 2027-01-01 決定，[#330 留言](https://github.com/chrischeng-c4/rush/issues/330#issuecomment-8273014697)）**：例如建置工具下載的原始碼、submodule、`target/`、`vendor/` 內的 repo。已知代價：工作區裡若有別的 clone，裡面未推送的內容會直接刪除，救不回來。
-   - 註：此項最初列為「待維護者確認」，維護者已於 2027-01-01 在上述留言確認維持放行。本設計納入該決定，實作仍待主控確認後開始。
+   - 維護者已於 2027-01-01 在上述留言確認維持放行，本設計與實作皆依此決定完成。
 
 ## 適用範圍：哪些命令需要搜尋？
 
@@ -151,9 +151,9 @@
 - **裸儲存庫（bare repo）與權限受限目錄**：無 `.git` 的 bare repo 不會被此規則攔截；含無法讀取子目錄的目標一律 fail-closed 拒絕。
 - **TOCTOU 競態**：與既有路徑解析相同，若在 guard 檢查後、實際 `rm` 執行前有外部程序置換目錄內容，guard 無法防止（guard 用於防止 agent 誤操作，不是沙箱）。
 
-## 規劃的測試案例（待實作階段依 TDD 加入）
+## 驗證測試案例
 
-所有刪除測試皆僅在自建暫存目錄內執行，搭配假 `HOME` 與替身程式：
+所有刪除測試皆僅在自建暫存目錄內執行，搭配假 `HOME` 與替身程式（見 `src/guard.rs` 的 `recursive_rm_checks_home_and_git_root_containment`、`recursive_rm_enforces_scan_limits_fail_closed` 與 `tests/agent_guard.rs` 的 `recursive_rm_denies_dir_containing_home_or_git_root`）：
 1. 拒絕刪除包含假 `HOME` 的祖先資料夾（含大小寫／別名／symlink + 結尾 `/`）。
 2. 拒絕刪除包含 Git 目錄（`.git/`）與 Git worktree（`.git` 檔案含 `gitdir:`）的父資料夾（如模擬 `~/Repos`）及工作區外的 Git 根目錄本身。
 3. 目前工作區內的子資料夾含有 `.git/` 或 `.git` 檔案（submodule / 建置下載源碼）時維持放行。

@@ -2859,6 +2859,17 @@ impl<'a> Guard<'a> {
         home: Option<&Path>,
         rules: ProtectedRules<'_>,
     ) -> Verdict {
+        self.remove_with_limits(program, args, home, rules, DEFAULT_SCAN_LIMITS)
+    }
+
+    fn remove_with_limits(
+        &self,
+        program: &str,
+        args: Words,
+        home: Option<&Path>,
+        rules: ProtectedRules<'_>,
+        limits: ScanLimits,
+    ) -> Verdict {
         // BSD `rm', `rmdir' and `unlink' stop reading options at the first operand:
         // a later word that starts with `-' is a path.
         let mut operands: Vec<&Option<String>> = Vec::new();
@@ -2939,11 +2950,11 @@ impl<'a> Guard<'a> {
                 }
             },
         };
+        let recursive = rm_is_recursive(program, args);
+        let current_workspace = effective_cwd.as_deref().and_then(workspace_root);
         let mut git_roots: Vec<PathBuf> = Vec::new();
-        if let Some(ref c) = effective_cwd {
-            if let Some(r) = workspace_root(c) {
-                git_roots.push(r);
-            }
+        if let Some(ref r) = current_workspace {
+            git_roots.push(r.clone());
         }
         if let Some(ref c) = orig_cwd {
             if let Some(r) = workspace_root(c) {
@@ -3001,7 +3012,7 @@ impl<'a> Guard<'a> {
                 Some(ref s) => s,
                 None => {
                     let root_refs: Vec<&Path> = git_roots.iter().map(PathBuf::as_path).collect();
-                    match ProtectedSet::new(&root_refs, home, rules) {
+                    match ProtectedSet::new(current_workspace.as_deref(), &root_refs, home, rules) {
                         Ok(s) => protected.insert(s),
                         Err(reason) => {
                             return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
@@ -3011,6 +3022,11 @@ impl<'a> Guard<'a> {
             };
             if let Some(reason) = set.check(program, op, &target) {
                 return Verdict::Deny(reason);
+            }
+            if recursive {
+                if let Some(reason) = set.check_contains(program, op, &target, limits) {
+                    return Verdict::Deny(reason);
+                }
             }
         }
         if wrapper_unknown {
@@ -4649,12 +4665,186 @@ fn has_dynamic_path_chars(s: &str) -> bool {
     ]) || s.starts_with('=')
 }
 
+#[derive(Clone, Copy)]
+struct ScanLimits {
+    max_dirs: usize,
+    max_entries: usize,
+    max_depth: usize,
+}
+
+const DEFAULT_SCAN_LIMITS: ScanLimits = ScanLimits {
+    max_dirs: 10_000,
+    max_entries: 100_000,
+    max_depth: 64,
+};
+
+/// Whether `rm` is invoked recursively (`-r`, `-R`, `--recursive`, or a short flag
+/// cluster containing `r`/`R`, anywhere before `--` so GNU `rm` permutation is covered).
+fn rm_is_recursive(program: &str, args: Words) -> bool {
+    if program != "rm" {
+        return false;
+    }
+    for arg in args {
+        let Some(a) = arg.as_deref() else {
+            continue;
+        };
+        if a == "--" {
+            break;
+        }
+        if a == "--recursive"
+            || (a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].contains(['r', 'R']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_strict_ancestor_ids(out: &mut Vec<FileId>, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(anc) = cur {
+        collect_path_ids(out, anc);
+        cur = anc.parent();
+    }
+}
+
+fn is_git_entry_name(name: &std::ffi::OsStr) -> bool {
+    if cfg!(target_os = "macos") {
+        name.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+    } else {
+        name == ".git"
+    }
+}
+
+/// Whether a regular `.git` file is a Git worktree/submodule pointer (`gitdir: ...`).
+/// Unreadable `.git` files fail closed (`Err`).
+fn is_gitdir_file(path: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| {
+        format!(
+            "cannot read `{}` to verify Git metadata: {e}",
+            crate::raw::os_string(path)
+        )
+    })?;
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).map_err(|e| {
+        format!(
+            "cannot read `{}` to verify Git metadata: {e}",
+            crate::raw::os_string(path)
+        )
+    })?;
+    let mut slice = &buf[..n];
+    while let Some((first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    Ok(slice.starts_with(b"gitdir:"))
+}
+
+/// Bounded BFS check that `target` is neither a Git root nor contains one (including
+/// worktree/submodule `.git` files). Symlinks are never followed. Unreadable directories
+/// and exceeded limits fail closed (`Err`).
+fn check_contains_git_root(target: &Path, limits: ScanLimits) -> Result<(), String> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if !meta.file_type().is_dir() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect `{}` to check for Git repositories: {e}",
+                crate::raw::os_string(target)
+            ));
+        }
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((target.to_path_buf(), 0usize));
+    let mut dirs = 0usize;
+    let mut entries = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        dirs += 1;
+        if dirs > limits.max_dirs {
+            return Err(
+                "directory is too large to verify it contains no Git repository \
+                 (exceeded directory limit); remove smaller subdirectories instead"
+                    .into(),
+            );
+        }
+        let rd = std::fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "cannot read directory `{}` to check for Git repositories: {e}",
+                crate::raw::os_string(&dir)
+            )
+        })?;
+        for entry in rd {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "cannot read entry in `{}` to check for Git repositories: {e}",
+                    crate::raw::os_string(&dir)
+                )
+            })?;
+            entries += 1;
+            if entries > limits.max_entries {
+                return Err(
+                    "directory is too large to verify it contains no Git repository \
+                     (exceeded entry limit); remove smaller subdirectories instead"
+                        .into(),
+                );
+            }
+            let ft = entry.file_type().map_err(|e| {
+                format!(
+                    "cannot inspect `{}` to check for Git repositories: {e}",
+                    crate::raw::os_string(entry.path())
+                )
+            })?;
+            if is_git_entry_name(&entry.file_name()) {
+                let is_git_root = if ft.is_dir() || ft.is_symlink() {
+                    true
+                } else if ft.is_file() {
+                    is_gitdir_file(&entry.path())?
+                } else {
+                    true
+                };
+                if is_git_root {
+                    let msg = if depth == 0 {
+                        format!("is a Git root `{}'", crate::raw::os_string(&dir))
+                    } else {
+                        format!("contains Git root `{}'", crate::raw::os_string(&dir))
+                    };
+                    return Err(msg);
+                }
+            } else if ft.is_dir() {
+                if depth + 1 > limits.max_depth {
+                    return Err(
+                        "directory is too deep to verify it contains no Git repository; \
+                         remove smaller subdirectories instead"
+                            .into(),
+                    );
+                }
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolved protected locations and their file identities, computed once per delete command.
 struct ProtectedSet<'a> {
     rules: ProtectedRules<'a>,
     root_ids: Vec<FileId>,
+    current_workspace: Option<(PathBuf, Option<FileId>)>,
     git_roots: Vec<(PathBuf, Option<FileId>)>,
+    git_root_ancestor_ids: Vec<FileId>,
     home: Option<(PathBuf, Option<FileId>)>,
+    home_ancestor_ids: Vec<FileId>,
     trash: Option<(PathBuf, PathBuf, Vec<FileId>)>,
     prefix_ids: Vec<FileId>,
     exact_ids: Vec<FileId>,
@@ -4662,6 +4852,7 @@ struct ProtectedSet<'a> {
 
 impl<'a> ProtectedSet<'a> {
     fn new(
+        current_workspace: Option<&Path>,
         git_roots: &[&Path],
         home: Option<&Path>,
         rules: ProtectedRules<'a>,
@@ -4669,19 +4860,33 @@ impl<'a> ProtectedSet<'a> {
         let mut root_ids = Vec::new();
         collect_path_ids(&mut root_ids, Path::new("/"));
 
+        let current_workspace =
+            current_workspace.map(|root| (root.to_path_buf(), file_id_follow(root)));
         let git_roots: Vec<(PathBuf, Option<FileId>)> = git_roots
             .iter()
             .map(|root| (root.to_path_buf(), file_id_follow(root)))
             .collect();
+        let mut git_root_ancestor_ids = Vec::new();
+        for (root, _) in &git_roots {
+            collect_strict_ancestor_ids(&mut git_root_ancestor_ids, root);
+        }
 
+        let mut home_ancestor_ids = Vec::new();
         let (home_entry, trash_entry) =
             if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
                 let home_entry = match resolve_path(home_p, true) {
-                    Ok(h) => Some((h.path, h.target_id)),
+                    Ok(h) => {
+                        collect_strict_ancestor_ids(&mut home_ancestor_ids, &h.path);
+                        Some((h.path, h.target_id))
+                    }
                     Err(e) if e.contains("too many levels of symbolic links") => {
                         return Err(format!("cannot verify home directory ({e})"));
                     }
-                    Err(_) if home_p.is_absolute() => Some((lexical_normalize(home_p), None)),
+                    Err(_) if home_p.is_absolute() => {
+                        let lex = lexical_normalize(home_p);
+                        collect_strict_ancestor_ids(&mut home_ancestor_ids, &lex);
+                        Some((lex, None))
+                    }
                     Err(_) => None,
                 };
                 let trash_p = home_p.join(".Trash");
@@ -4737,12 +4942,72 @@ impl<'a> ProtectedSet<'a> {
         Ok(Self {
             rules,
             root_ids,
+            current_workspace,
             git_roots,
+            git_root_ancestor_ids,
             home: home_entry,
+            home_ancestor_ids,
             trash: trash_entry,
             prefix_ids,
             exact_ids,
         })
+    }
+
+    fn is_strictly_inside_workspace(&self, resolved: &ResolvedPath) -> bool {
+        let Some((ref root, root_id)) = self.current_workspace else {
+            return false;
+        };
+        if resolved.path == *root || !resolved.path.starts_with(root) {
+            return false;
+        }
+        match root_id {
+            Some(rid) => resolved.target_id != Some(rid) && resolved.ids.contains(&rid),
+            None => true,
+        }
+    }
+
+    /// Recursive `rm` containment checks (Issue #330 / docs/issues/038):
+    /// 1. Deny targets containing `$HOME` (O(depth) ancestor check).
+    /// 2. Deny targets containing any active Git root (O(depth) fast path).
+    /// 3. Allow subdirectories strictly inside the current Git workspace (even if they
+    ///    contain submodules or downloaded Git clones).
+    /// 4. Otherwise perform a bounded BFS scan to deny targets containing any Git root.
+    fn check_contains(
+        &self,
+        program: &str,
+        raw_op: &str,
+        resolved: &ResolvedPath,
+        limits: ScanLimits,
+    ) -> Option<String> {
+        let target = &resolved.path;
+        let target_id = resolved.target_id;
+        if let Some((ref home_canon, _)) = self.home {
+            if (home_canon.starts_with(target) && target != home_canon)
+                || target_id.is_some_and(|id| self.home_ancestor_ids.contains(&id))
+            {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' contains the home directory"
+                ));
+            }
+        }
+        for (root, _) in &self.git_roots {
+            if root.starts_with(target) && target != root {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' contains Git root `{}'",
+                    crate::raw::os_string(root)
+                ));
+            }
+        }
+        if target_id.is_some_and(|id| self.git_root_ancestor_ids.contains(&id)) {
+            return Some(format!("`{program}' target `{raw_op}' contains a Git root"));
+        }
+        if self.is_strictly_inside_workspace(resolved) {
+            return None;
+        }
+        if let Err(reason) = check_contains_git_root(target, limits) {
+            return Some(format!("`{program}' target `{raw_op}' {reason}"));
+        }
+        None
     }
 
     fn check(&self, program: &str, raw_op: &str, resolved: &ResolvedPath) -> Option<String> {
@@ -5755,6 +6020,76 @@ mod tests {
         }
 
         let _ = std::fs::set_permissions(&unreadable_git, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recursive_rm_enforces_scan_limits_fail_closed() {
+        let tmp = remove_layout("scan-limits");
+        let repo = tmp.join("repo");
+        let home = tmp.join("home");
+        let target = tmp.join("outside/tree");
+        std::fs::create_dir_all(&home).unwrap();
+        // 5 dirs across depth 4, ~12 entries total, no `.git`.
+        std::fs::create_dir_all(target.join("a/b/c/d")).unwrap();
+        for i in 0..8 {
+            std::fs::write(target.join(format!("f{i}.txt")), "x").unwrap();
+        }
+
+        let run = |limits: ScanLimits| {
+            let g = Guard {
+                cwd: Some(repo.clone()),
+                runtime: true,
+                moves: Cell::new(false),
+                leaves: false,
+                input: RefCell::default(),
+                depth: 0,
+                trap: false,
+                unrun: true,
+                unverified: Cell::new(None),
+                files: RefCell::new(None),
+                files_stay: false,
+                wrapper_dir: RefCell::new(None),
+                sources: None,
+                values: Values::default(),
+            };
+            let words = [
+                Some("-rf".to_string()),
+                Some(target.to_string_lossy().into_owned()),
+            ];
+            g.remove_with_limits("rm", &words, Some(&home), DEFAULT_PROTECTED_RULES, limits)
+        };
+
+        // Generous limits -> clean tree allowed.
+        assert!(matches!(run(DEFAULT_SCAN_LIMITS), Verdict::Allow));
+        // Directory limit exceeded -> fail closed (Deny).
+        assert!(matches!(
+            run(ScanLimits {
+                max_dirs: 2,
+                max_entries: 1000,
+                max_depth: 64,
+            }),
+            Verdict::Deny(_)
+        ));
+        // Entry limit exceeded -> fail closed (Deny).
+        assert!(matches!(
+            run(ScanLimits {
+                max_dirs: 1000,
+                max_entries: 5,
+                max_depth: 64,
+            }),
+            Verdict::Deny(_)
+        ));
+        // Depth limit exceeded -> fail closed (Deny).
+        assert!(matches!(
+            run(ScanLimits {
+                max_dirs: 1000,
+                max_entries: 1000,
+                max_depth: 2,
+            }),
+            Verdict::Deny(_)
+        ));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
