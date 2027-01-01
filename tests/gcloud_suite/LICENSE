@@ -1,0 +1,35 @@
+# Derived Data Attribution (Apache-2.0)
+
+The inventory files in this directory (`ga.tsv`, `beta.tsv`, `alpha.tsv`,
+`global_flags.tsv`, `metadata.tsv`) are generated statically by reading files from
+Google Cloud SDK 594.0.1 without executing the SDK.
+
+- Source: Google Cloud SDK 594.0.1 (macOS archive)
+- Archive SHA-256: 2e51f02d41d0d5f405e64f4db55f75dbc71de0c92ee4172c67a3d418427775a1
+- `data/cli/gcloud_completions.py` SHA-256: 93bc7772ff8eb600a1c00eeb495c0a2f311bafdcbba54ddd27bbeb0ea26e88c4
+- License: Apache License, Version 2.0 (Apache-2.0)
+- Modifications: Extracted command paths, release tracks, implementation kind,
+hook usage, read-only hints, and flag names/kinds into deterministic TSV tables.
+
+## Original Google Cloud SDK LICENSE
+
+The Google Cloud CLI and its source code are licensed under Apache
+License v. 2.0 (the "License"), unless otherwise specified by an alternate
+license file.
+
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Note that if you use the Google Cloud CLI with any Google Cloud Platform
+products, your use is additionally going to be governed by the license agreement
+or terms of service, as applicable, of the underlying Google Cloud Platform
+product with which you are using the Google Cloud CLI. For example, if you are
+using the Google Cloud CLI with Google App Engine, your use would additionally
+be governed by the Google App Engine Terms of Service.
+
+This also means that if you were to create works that call Google APIs, you
+would still need to agree to the terms of service (usually, Google's
+Developer Terms of Service at https://developers.google.com/terms) for those
+APIs separately, as this code does not grant you any special rights to use
+the services.
