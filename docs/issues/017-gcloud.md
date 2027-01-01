@@ -1,6 +1,6 @@
 # 017 `gcloud`
 
-本頁保留階段 7 的初始範圍和量測。階段 9 的現行指令、分頁、設定和認證行為見 [022c](022c-gcloud.md)、[022d](022d-storage.md)、[022h](022h-credentials.md)。
+本頁保留階段 7 的初始範圍和量測。階段 9 的現行指令、分頁、設定和認證行為見 [022c](022c-gcloud.md)、[022d](022d-storage.md)、[022h](022h-credentials.md)。完整原生支援的規格見 [040](040-gcloud-native.md)。
 
 - 狀態：已完成（`src/gcloud.rs`、`src/daemon.rs`、`tests/gcloud_parity.rs`）
 - 優先級：P1

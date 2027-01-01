@@ -1,5 +1,6 @@
 //! Shell state and command execution.
 
+mod agy_shell;
 mod fusion;
 mod hangar;
 
@@ -486,6 +487,16 @@ impl Shell {
 
     // ---------- command lookup ----------
 
+    fn is_executable_file(path: &str) -> bool {
+        let c = sys::cstr(path);
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            libc::stat(c.as_ptr(), &mut st) == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && libc::access(c.as_ptr(), libc::X_OK) == 0
+        }
+    }
+
     pub(crate) fn search_path(path: &str, name: &str) -> Option<String> {
         for dir in path.split(':') {
             let full = if dir.is_empty() {
@@ -493,15 +504,8 @@ impl Shell {
             } else {
                 format!("{dir}/{name}")
             };
-            let c = sys::cstr(&full);
-            unsafe {
-                let mut st: libc::stat = std::mem::zeroed();
-                if libc::stat(c.as_ptr(), &mut st) == 0
-                    && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && libc::access(c.as_ptr(), libc::X_OK) == 0
-                {
-                    return Some(full);
-                }
+            if Self::is_executable_file(&full) {
+                return Some(full);
             }
         }
         None
@@ -547,30 +551,37 @@ impl Shell {
         forge_original(&path, self.var_str("HOME")).then_some(Some(path))
     }
 
-    /// An in-process tool stands in for the system program only when the name
-    /// resolves to that program: `/bin/<name>` or `/usr/bin/<name>`.
-    pub fn git_usable(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
+    /// Resolves the exact `git` executable path when an in-process tool may stand in for it.
+    pub fn git_program(&mut self, arg0: &str, temp: &[(String, String)]) -> Option<String> {
         if !self.opts.tools {
-            return false;
+            return None;
         }
         let resolved = if arg0.contains('/') {
-            Some(arg0.to_string())
+            Self::is_executable_file(arg0).then(|| arg0.to_string())?
         } else {
             // a temporary `PATH` of the command comes first
-            self.command_path("git", temp)
+            self.command_path("git", temp)?
         };
         // The official test suite puts its own `git` first (028 section 7.2); no effect
         // in a release build.
         #[cfg(debug_assertions)]
-        if let (Some(dir), Some(path)) = (std::env::var_os("RUSH_TEST_STANDARD_DIR"), &resolved) {
-            if std::path::Path::new(path).parent() == Some(std::path::Path::new(&dir)) {
-                return true;
+        if let Some(dir) = std::env::var_os("RUSH_TEST_STANDARD_DIR") {
+            if std::path::Path::new(&resolved).parent() == Some(std::path::Path::new(&dir)) {
+                return Some(resolved);
             }
         }
         matches!(
-            resolved.as_deref(),
-            Some("/usr/bin/git" | "/opt/homebrew/bin/git" | "/usr/local/bin/git")
+            resolved.as_str(),
+            "/usr/bin/git" | "/opt/homebrew/bin/git" | "/usr/local/bin/git"
         )
+        .then_some(resolved)
+    }
+
+    /// An in-process tool stands in for the system program only when the name
+    /// resolves to that program: `/bin/<name>` or `/usr/bin/<name>`.
+    #[cfg(test)]
+    pub fn git_usable(&mut self, arg0: &str, temp: &[(String, String)]) -> bool {
+        self.git_program(arg0, temp).is_some()
     }
 
     pub fn tool_usable(&mut self, name: &str) -> bool {
@@ -2648,7 +2659,7 @@ impl Shell {
                     crate::agent::blocked_at_run(&reason);
                 }
             }
-            if self.git_usable(&argv[0], &temp) {
+            if let Some(git_path) = self.git_program(&argv[0], &temp) {
                 let cwd = cwd_text();
                 let exported: Vec<(String, String)> = self
                     .vars
@@ -2671,7 +2682,15 @@ impl Shell {
                     crate::git::fallback::stage(reason);
                 }
                 if let Some(res) = (utf8 && gate.is_none())
-                    .then(|| crate::git::try_run_git(&argv, &cwd, &exported, &temp))
+                    .then(|| {
+                        crate::git::try_run_git_with_program(
+                            &argv,
+                            &cwd,
+                            &exported,
+                            &temp,
+                            Some(std::path::Path::new(&git_path)),
+                        )
+                    })
                     .flatten()
                 {
                     self.telem_route = "rush_inproc";
@@ -3253,6 +3272,16 @@ impl Shell {
         if self.interactive {
             hangar::append_context(self, argv, temp, &mut cargs);
         }
+        let agy_temp = agy_shell::env_overrides(self, argv, &cargs, temp);
+        let agy_eff_temp: Vec<(String, String)>;
+        let eff_temp: &[(String, String)] = if agy_temp.is_empty() {
+            eff_temp
+        } else {
+            let mut merged = eff_temp.to_vec();
+            merged.extend(agy_temp);
+            agy_eff_temp = merged;
+            &agy_eff_temp
+        };
         let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         let reset_sigs = self.reset_sigs;

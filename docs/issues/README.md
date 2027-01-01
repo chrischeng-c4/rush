@@ -32,6 +32,7 @@
 | [026](026-gh-glab-native.md) | P0 | gh 與 glab 100% 原生支援（含登入），不需原版 | 規格，進度見 GitHub [#122](https://github.com/chrischeng-c4/rush/issues/122) | 012、013、016、018 |
 | [027](027-lighthouse-native.md) | P0 | 內建完整的 Lighthouse CLI（含效能分數），不需 Node.js | 規格，進度見 GitHub [#162](https://github.com/chrischeng-c4/rush/issues/162) | 010 |
 | [028](028-git-native.md) | P0 | git 完整原生支援，分階段，最後不需官方 git | 規格，進度見 GitHub [#230](https://github.com/chrischeng-c4/rush/issues/230) | 014、015 |
+| [040](040-gcloud-native.md) | P0 | gcloud 完整原生支援，分階段，最後不需原版 | 規格，進度見 GitHub [#391](https://github.com/chrischeng-c4/rush/issues/391) | 017、022c、022h |
 | [029](029-non-utf8-bytes.md) | P0 | 不是 UTF-8 的參數、環境變數與輸出原樣傳遞 | GitHub [#237](https://github.com/chrischeng-c4/rush/issues/237) | — |
 | [030](030-guard-sourced-files.md) | P0 | guard 檢查 `source` 的檔案 | GitHub [#245](https://github.com/chrischeng-c4/rush/issues/245) | — |
 | [031](031-grep-invalid-bytes.md) | P0 | 內建 `grep` 遇到無效的 UTF-8 時，和 `/usr/bin/grep` 相同 | GitHub [#243](https://github.com/chrischeng-c4/rush/issues/243) | 029 |

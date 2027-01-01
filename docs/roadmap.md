@@ -13,7 +13,7 @@
 **先做到 agent 的命令不必退回 zsh、bash 或 sh。** Rush 處理 shell 語意與管線，外部程式可以直接執行。只要相容性與 guard 允許，單一工具超出內建範圍時只交出那一段。使用者明確指定的 shell 與腳本解譯器仍須保留原本語意。
 
 1. **先支援組合。** 優先讓 `find`、`grep`、glob、`xargs` 和 `jq` 能和其他命令串接。測真正常用的整條管線，包含特殊檔名、引用、錯誤、空輸入和提前結束。見[管線驗收與量測](issues/021-agent-pipelines.md)。
-2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。例外是維護者指定完整原生支援的 `gws`（[024](issues/024-gws-native.md)）、`gh` 與 `glab`（2026-12-20，[026](issues/026-gh-glab-native.md)），以及 `git`（2026-12-23，分階段，[028](issues/028-git-native.md)）：目標是不安裝原版也能使用。
+2. **大型工具可以直接執行。** `git`、`gh` 等已有的內建子集繼續使用。其餘形式如 `git rm` 可直接執行原生 CLI。是否擴大子集取決於每次 CPU 差值、使用量、工程量和維護風險。保留直接執行可以是長期選擇。例外是維護者指定完整原生支援的 `gws`（[024](issues/024-gws-native.md)）、`gh` 與 `glab`（2026-12-20，[026](issues/026-gh-glab-native.md)）、`git`（2026-12-23，分階段，[028](issues/028-git-native.md)），以及 `gcloud`（2027-01-01，分階段，[040](issues/040-gcloud-native.md)）：目標是不安裝原版也能使用。
 3. **保留必要的相容路徑。** 若 Rush 無法保留方言、函式、alias 或 login 初始化，依 guard 決定是否在執行前交回相應 shell。移除既有回退仍需 trace 顯示 **14 天**沒有使用且使用者同意。受保護的刪除遵守第 4 節規則 5。
 4. **合併同一筆呼叫的相容段落。** 優先整條合併，遇到外部工具保留必要的 pipe。相容的前段和尾段仍可分別合併。見 [023](issues/023-partial-pipeline-fusion.md)。
 
@@ -193,8 +193,8 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 7. **互動模式保留工作控制。** 互動執行外部工具時，保留前景程序群組與 Ctrl-C、Ctrl-Z 的行為。`cd` 等改變 shell 狀態的 builtin 仍由 shell 自己執行。
 8. **agent 模式與目標 shell 的結果必須相同**。[011](issues/011-agent-mode-differs-from-zsh.md) 已處理 glob、排序與 BOM 等已知差異。Claude Code 的呼叫格式更新後，分別驗證外層 login shell 和內層 prefix，見 [020](issues/020-claude-prefix-fallbacks.md)。
 9. **分清楚直接執行與 shell 回退。** 工具的選項或格式超出內建範圍時，優先直接執行該工具。若 shell 語意無法保證，依第 0 節保留必要回退。不得因管線某一段失敗就重跑整條命令。
-10. **認證（D5 決定前）**：`gh`、`glab`、`gcloud` 只使用既有的登入；不印出、不儲存 token，也不寫入 trace。2026-12-20 起 `gh`、`glab` 例外：完整原生支援包含登入，rush 依原版的規則讀寫共用的設定與 keychain，只在使用者明確要求時印出 token（[026](issues/026-gh-glab-native.md#4-登入與憑證)）。
-11. **寫入命令**（`git` 寫入與網路、`gh` 寫入、`gcloud` 寫入）：每個命令各自有對一次性 repo 的測試，並有使用者對該命令的決定，才在 rush 內執行。會遺失工作或改變公開資料的命令，測試最嚴格，且 guard 必須看得到。`gh`、`glab` 例外：維護者 2026-12-20 的整批決定取代逐命令決定，測試只用本機假伺服器，不寫真實的 repo（[026](issues/026-gh-glab-native.md#5-寫入規則)、[#122](https://github.com/chrischeng-c4/rush/issues/122)）。
+10. **認證（D5 決定前）**：`gh`、`glab`、`gcloud` 只使用既有的登入；不印出、不儲存 token，也不寫入 trace。2026-12-20 起 `gh`、`glab` 例外：完整原生支援包含登入，rush 依原版的規則讀寫共用的設定與 keychain，只在使用者明確要求時印出 token（[026](issues/026-gh-glab-native.md#4-登入與憑證)）。2027-01-01 起 `gcloud` 同樣例外：登入、更新、撤銷時讀寫原版的憑證檔，只在使用者執行輸出 token 的指令時印出（[040](issues/040-gcloud-native.md#4-設定與登入)）。
+11. **寫入命令**（`git` 寫入與網路、`gh` 寫入、`gcloud` 寫入）：每個命令各自有對一次性 repo 的測試，並有使用者對該命令的決定，才在 rush 內執行。會遺失工作或改變公開資料的命令，測試最嚴格，且 guard 必須看得到。`gh`、`glab` 例外：維護者 2026-12-20 的整批決定取代逐命令決定，測試只用本機假伺服器，不寫真實的 repo（[026](issues/026-gh-glab-native.md#5-寫入規則)、[#122](https://github.com/chrischeng-c4/rush/issues/122)）。`gcloud` 階段 1 的設定與登入指令屬於 2027-01-01 的決定，範圍列在 [040](issues/040-gcloud-native.md#7-寫入)；雲端資源的寫入仍適用本規則。
 12. **script 語言與建置程式不改寫**：rush 直接啟動 `python3`、`perl`、`node`、`cargo`、`uv`、`docker` 等。
 
 ## 5. 階段與順序
@@ -274,7 +274,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 改寫 script 語言（`python3`、`perl`、`node`、`ruby` 等）與建置程式（`cargo`、`uv`、`docker` 等）。rush 直接啟動它們。
 - 在互動模式下，為提高 agent 覆蓋率而把外部工具搬進 shell 程序。REPL 的操作體驗仍是產品目標，見第 1 節和規則 7。
 
-- 為了內建率重寫整個 `jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)）、`gh` 與 `glab`（2026-12-20 決定：要在沒有原版的機器上使用，[026](issues/026-gh-glab-native.md)），以及 `git`（2026-12-23 決定，理由相同，[028](issues/028-git-native.md)）。
+- 為了內建率重寫整個 `jq` 或其他大型 CLI。以特定參數和組合的實際收益決定投入。例外是使用者指定的 `gws`（[024](issues/024-gws-native.md)）、`gh` 與 `glab`（2026-12-20 決定：要在沒有原版的機器上使用，[026](issues/026-gh-glab-native.md)）、`git`（2026-12-23 決定，理由相同，[028](issues/028-git-native.md)），以及 `gcloud`（2027-01-01 決定，理由相同，[040](issues/040-gcloud-native.md)）。
 
 ## 7. 待使用者決定
 
@@ -301,6 +301,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 - 依照 gh 的規則選 token：github.com 用呼叫端的 `GH_TOKEN` / `GITHUB_TOKEN`，其他主機只用 `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN`。沒有環境 token 時，`rush --daemon` 以呼叫端的 gh 設定目錄執行 `gh auth token --hostname <host>`，token 只快取於 daemon RAM，最多 10 分鐘、32 筆，`hosts.yml` 改變即失效。細節見 [daemon](daemon.md)。
 - 嚴格遵守規則 10：token 絕不寫入磁碟（`stats.json`、`debug-*.log`）、trace 或錯誤訊息（並套用 `TOKEN=`、`Bearer `、`ghp_`、`github_pat_`、`glpat-`、`ya29.` 遮罩）。
 - 例外（2026-12-20）：上述 daemon 快取仍只在記憶體。原生 `gh`、`glab` 在登入、登出、切換與 OAuth 更新時，寫入與原版共用的憑證位置（設定檔或 keychain），見 [026](issues/026-gh-glab-native.md#42-更新)。
+- 例外（2027-01-01）：原生 `gcloud` 在登入、切換、撤銷與 token 更新時，寫入與原版共用的 `credentials.db`、`access_tokens.db` 和 ADC 檔案，見 [040](issues/040-gcloud-native.md#4-設定與登入)。記錄、trace、統計與錯誤訊息仍一律不得含 token。
 - `gcloud auth print-access-token` 已由 [017](issues/017-gcloud.md) 實作。僅在使用者明確執行時輸出 token，其他讀取由 [022h](issues/022h-credentials.md) 的 RAM 快取與 SDK 取證處理。
 
 **其他待確認（未編號）**
