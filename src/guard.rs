@@ -4757,10 +4757,11 @@ const DEFAULT_SCAN_LIMITS: ScanLimits = ScanLimits {
     max_depth: 64,
 };
 
-/// Whether `rm` is invoked recursively (`-r`, `-R`, `--recursive`, or a short flag
-/// cluster containing `r`/`R`, anywhere before `--` so GNU `rm` permutation is covered).
-/// Before runtime, an unknown word (variable/expansion or dynamic text such as `*` from
-/// a double-quoted `trap`) before `--` is conservatively treated as potentially recursive.
+/// Whether `rm` is invoked recursively (`-r`, `-R`, `--recursive` or any unambiguous
+/// GNU prefix `--r`..`--recursiv`, or a short flag cluster containing `r`/`R`, anywhere
+/// before `--` so GNU `rm` permutation is covered). Before runtime, an unknown word
+/// (variable/expansion or dynamic text such as `*` from a double-quoted `trap`) before
+/// `--` is conservatively treated as potentially recursive.
 fn rm_is_recursive(program: &str, args: Words, runtime: bool) -> bool {
     if program != "rm" {
         return false;
@@ -4775,7 +4776,7 @@ fn rm_is_recursive(program: &str, args: Words, runtime: bool) -> bool {
         if !runtime && has_dynamic_path_chars(a) {
             return true;
         }
-        if a == "--recursive"
+        if (a.len() >= 3 && "--recursive".starts_with(a))
             || (a.starts_with('-')
                 && !a.starts_with("--")
                 && a.len() > 1

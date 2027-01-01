@@ -27,7 +27,7 @@
 ### 2. 遞迴刪除（`rm` 帶 `-r`、`-R`、`--recursive`）
 
 如何判定是否為遞迴：
-- 在 `--` 之前的參數中，檢查是否存在 `-r`、`-R`、`--recursive` 或含 `r`／`R` 的短選項組合（如 `-rf`、`-Rf`、`-fr`、`-vrf`）。
+- 在 `--` 之前的參數中，檢查是否存在 `-r`、`-R`、`--recursive`（含 GNU `rm` 接受的不含糊長選項縮寫 `--r` 至 `--recursiv`）或含 `r`／`R` 的短選項組合（如 `-rf`、`-Rf`、`-fr`、`-vrf`）。
 - BSD `rm` 遇到第一個運算元後停止解析選項，但 `PATH` 上若為 GNU `rm`（`grm` 或 Linux `rm`）則會重排選項（如 `rm dir -rf`）。為了 fail-closed，只要 `--` 之前任何以 `-` 開頭的參數含遞迴旗標，皆視為遞迴（即使該字在 BSD `rm` 是檔名，也只多做一次唯讀檢查，無安全性風險）。
 - 執行前檢查（`runtime = false`）時，若 `--` 之前出現未知字（例如 `trap 'rm $F <dir>' EXIT` 的變數、展開或雙引號 `trap` 轉出的 `*` 等動態字元），一律保守視為可能遞迴，對其餘寫明的目標照常執行包含檢查。
 
@@ -98,14 +98,14 @@
 | 狀況 | 處理 | 訊息要點 |
 |---|---|---|
 | 找到 `.git`（深度 0 或深度 >= 1） | `Verdict::Deny` | 指出目標包含（或本身即為）Git 根目錄 `<路徑>`，並提示若必須刪除請由使用者自行處理 |
-| 超過 `MAX_SCAN_DIRS`、`MAX_SCAN_ENTRIES` 或 `MAX_SCAN_DEPTH` | `Verdict::Deny` | 說明目標目錄過大（超過搜尋上限），guard 無法確認裡面不含 Git 根目錄；建議縮小目標子目錄或由使用者自行執行 |
+| 超過 `MAX_SCAN_DIRS`、`MAX_SCAN_ENTRIES` 或 `MAX_SCAN_DEPTH` | `Verdict::Deny` | 說明目標目錄過大（超過搜尋上限），guard 無法確認裡面不含 Git 根目錄；建議刪除較小的子目錄 |
 | `read_dir` 或讀取項目型別失敗（`EACCES`、`EPERM`、I/O 錯誤等） | `Verdict::Deny` | 說明無法讀取 `<目錄>`，無法確認裡面不含 Git 根目錄（fail-closed） |
 | 目標本身 `ENOENT`（不存在）或 `ENOTDIR`（非目錄） | 放行 | 不存在或非目錄不會刪除資料夾內容，交給 `rm` 回報與 zsh 相同的結果 |
 
 ### 靜態檢查（`runtime = false`）與執行時檢查（`runtime = true`）
 
-- 寫明字面路徑時，在 `check()`（執行前）與 `deny_argv()`（執行時）都會通過上述檢查。
-- 單次判斷內（例如 `values::second_look`、`env` 雙讀、重複運算元）會透過 `ScanCacheGuard` 快取同一 `(target, limits)` 的掃描結果，避免同一判斷內重複走訪。但 `check()` 與 `deny_argv()` 之間**刻意不共用快取**，以確保同一條命令裡前面的操作（如 `mv repo dir && rm -rf dir`）在 `rm` 執行前仍會重新檢查。
+- 寫明字面路徑時，`agent-prefix` 直接執行會掃描 **3 次**（`src/agent.rs` 靜態檢查 `guard::check` 1 次，加上 `src/shell.rs` 執行時的 2 次：`run_simple` 內的 `check_argv` 與啟動內建工具或外部程式前的 `deny_argv`）；交給 `zsh` 時掃描 **2 次**（`guard::check` 與 `deny_elsewhere` 內的 `guard::check`）。保留最後一次檢查，本 PR 不合併掃描。
+- 單次判斷內（例如 `values::second_look`、`env` 雙讀、重複運算元）會透過 `ScanCacheGuard` 快取同一 `(target, limits)` 的掃描結果，避免同一判斷內重複走訪。但 `check()` 與執行時檢查之間**刻意不共用快取**，以確保同一條命令裡前面的操作（如 `mv repo dir && rm -rf dir`）在 `rm` 執行前仍會重新檢查。
 - 目標為變數或樣式時：
   - 由 rush 執行時，`check()` 回傳 `Runtime`，展開後在 `deny_argv()` 以實際展開路徑執行步驟 A–C。
   - 交給其他 shell 或在 `sh -c` 內時，`Runtime` 維持拒絕（與既有規則一致）。
@@ -144,7 +144,7 @@
 - 誤刪父目錄（例如 `rm -rf ~/Repos`）因採 BFS，於第 1 層即在 **< 0.1 ms** 內命中並拒絕。
 - 超大型目錄的實際成本（含複審更正）：
   - 先前寫的 **~72 ms CPU（p95 133 ms）** 僅反映項目上限（`100,000` entries，如 `/tmp/cargo-target` 的 477 個目錄）觸發時的成本。
-  - 獨立複審（2027-01-01）實測大量空／小目錄樹（接近 `MAX_SCAN_DIRS = 10,000` 上限）時：**7,000 個資料夾**的目錄只掃一次約 **140 ms CPU**，因靜態檢查（`check`）與執行前檢查（`deny_argv`）各掃一次合計約 **402 ms CPU**；超過 `10,000` 個資料夾上限時單次約 **306 ms CPU**（兩次則可達 ~600 ms）。
+  - 獨立複審（2027-01-01）實測大量空／小目錄樹（接近 `MAX_SCAN_DIRS = 10,000` 上限）時：**7,000 個資料夾**的目錄只掃一次約 **140 ms CPU**，`agent-prefix` 直接執行因掃描 **3 次**（`guard::check` 1 次與 `src/shell.rs` 的 `check_argv`、`deny_argv` 各 1 次）合計約 **402 ms CPU**，交給 `zsh` 時掃描 **2 次**；超過 `10,000` 個資料夾上限時單次約 **306 ms CPU**。
   - 無上限掃描整個 `/tmp/cargo-target`（超過 100 萬項）則會耗費 **2.06 s CPU / 6.37 s wall**。
 - 非遞迴 `rm`、`rmdir`、`unlink`、刪除符號連結本身、以及刪除目前工作區內子目錄，皆為 **0 次額外 `read_dir`**。
 
