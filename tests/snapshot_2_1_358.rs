@@ -2316,10 +2316,17 @@ fn diagnostics_report_not_known_for_mutated_or_custom_grep_while_runtime_falls_b
             "{label}: unexpected check-claude-snapshot.sh output: {chk_s:?}"
         );
         if is_strict_candidate {
+            let chk_norm = chk_s.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
-                chk_s.contains("strict candidate")
-                    && chk_s.contains("claude_grep_function_v")
-                    && !chk_s.contains("CANNOT be added directly"),
+                chk_norm.contains("strict candidate")
+                    && chk_norm.contains("claude_grep_function_v")
+                    && chk_norm.contains("RUSH_AGENT_TRACE")
+                    && chk_norm.contains("en_US.UTF-8")
+                    && chk_norm
+                        .contains("cargo test --locked --test snapshot_<version> -- --nocapture")
+                    && chk_norm.contains("legacy 2.1.346 fixture")
+                    && chk_norm.contains("does NOT test the new candidate fixture")
+                    && !chk_norm.contains("CANNOT be added directly"),
                 "{label}: expected strict candidate registration steps, got {chk_s:?}"
             );
         } else {

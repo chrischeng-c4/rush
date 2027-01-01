@@ -151,12 +151,25 @@ Action required after Claude Code update (see README.md -> "Claude Code 改版�
   1. Save the new `function grep { ... }` into
      tests/fixtures/claude_grep_function_v<version>.txt (replacing paths with
      @HOME@, @BASE@, @PARENT@, @CLAUDE1@, @CLAUDE2@).
-  2. Verify stdout, stderr, exit status, and fallbacks in both C and
-     en_US.UTF-8 locales against the installed Claude Code version:
+  2. Add a version-specific parity test (e.g., tests/snapshot_<version>.rs,
+     modeled on tests/snapshot_2_1_358.rs) that loads
+     tests/fixtures/claude_grep_function_v<version>.txt directly and asserts:
+     - stdout, stderr, exit status, and fallbacks match /bin/zsh running the
+       original function in both C and en_US.UTF-8 locales
+     - `RUSH_AGENT_TRACE` routes supported commands to `rush` (so a silent
+       fallback to `zsh` cannot pass by accident)
+     - a mutated copy of the candidate fixture falls back to `zsh` with
+       `function not known`
+  3. Register a `KnownGrepVersion` entry (version, strict hash, fixture path,
+     opt_guard) in `KNOWN_GREP_VERSIONS` in src/agent.rs, then run your new
+     candidate test (and confirm it fails if the candidate fixture is wrong):
+     cargo test --locked --test snapshot_<version> -- --nocapture
+     Also run the legacy ugrep regression test (uses the fixed legacy 2.1.346
+     fixture `tests/fixtures/claude_grep_function.txt`; does NOT test the new
+     candidate fixture):
      cargo test --locked --test agent_prefix grep_function_of_claude_code
-  3. Add a `KnownGrepVersion` entry (version, strict hash, fixture path,
-     opt_guard) to `KNOWN_GREP_VERSIONS` in src/agent.rs only after parity
-     tests pass.
+  4. Commit the candidate fixture, `KNOWN_GREP_VERSIONS` entry, and new test
+     only after all checks above pass.
 EOF
         ;;
     *)
