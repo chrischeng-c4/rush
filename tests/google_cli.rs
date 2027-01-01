@@ -271,7 +271,7 @@ fn preserve_command_resolution_and_safe_fallbacks() {
         "kubectl get pods -o json",
         "kubectl get secrets -o json",
         "kubectl get pods -o json --watch",
-        "gcloud config set project new",
+        "gcloud run deploy new",
         "gsutil cp a b",
         "gws gmail users messages send",
         "gws modelarmor +sanitize-prompt",
