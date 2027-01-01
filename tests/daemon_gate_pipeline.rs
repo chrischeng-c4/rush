@@ -303,6 +303,9 @@ case "$mode" in
     ;;
   wait_file)
     cat >/dev/null
+    if [ -n "${3:-}" ]; then
+      printf "READY\n" > "$3"
+    fi
     while [ ! -f "$2" ]; do
       /bin/sleep 0.02
     done
@@ -705,19 +708,33 @@ fn early_exit_keeps_gate_until_all_stages_finish() {
     let path_env = write_fake_cargo(&tmp.path().join("bin"));
     let daemon = DaemonGuard::start(tmp.path(), 1);
 
-    // Stage 0 finishes quickly while Stage 1 sleeps 300ms.
-    // Gate must remain held (1) until Stage 1 finishes, then drop to 0.
+    // Stage 0 finishes quickly while Stage 1 stays alive waiting on go1.
+    // `ready1` is written only after `cat >/dev/null` sees EOF from Stage 0,
+    // so Stage 0 has definitely exited while Stage 1 still runs.
+    let go1 = tmp.path().join("early-go1");
+    let ready1 = tmp.path().join("early-ready1");
+    let script1 = format!(
+        "cargo fast_emit | cargo wait_file {} {}",
+        go1.display(),
+        ready1.display()
+    );
     let mut cmd = common::command(rush_bin());
-    cmd.args(["-c", "cargo fast_emit | cargo slow_consume"])
+    cmd.args(["-c", &script1])
         .env("PATH", &path_env)
         .env("RUSH_DAEMON_DIR", tmp.path());
     let mut child = spawn_rush_pgrp(&mut cmd);
-    thread::sleep(Duration::from_millis(120));
+    let ready_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ready_dl && !ready1.exists() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(ready1.exists(), "stage 1 did not observe stage 0 EOF");
+    thread::sleep(Duration::from_millis(60));
     let (active_mid, _) = daemon.gate_counts();
     assert_eq!(
         active_mid, 1,
         "gate released too early while stage 1 still running"
     );
+    std::fs::write(&go1, "go").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let st = loop {
         if let Some(s) = child.try_wait().unwrap() {
@@ -731,11 +748,20 @@ fn early_exit_keeps_gate_until_all_stages_finish() {
         thread::sleep(Duration::from_millis(15));
     };
     assert!(st.success());
+    let _ = child.wait();
     daemon.wait_gate_idle(Duration::from_secs(2));
 
-    // Stage 0 is SIGKILLed while Stage 1 sleeps 300ms: gate stays held until Stage 1 exits.
+    // Stage 0 is SIGKILLed while Stage 1 stays alive waiting on go2:
+    // gate must remain held (1) until Stage 1 exits.
     let pid_file = tmp.path().join("stage0.pid");
-    let script = format!("cargo hold {} | cargo slow_consume", pid_file.display());
+    let go2 = tmp.path().join("early-go2");
+    let ready2 = tmp.path().join("early-ready2");
+    let script = format!(
+        "cargo hold {} | cargo wait_file {} {}",
+        pid_file.display(),
+        go2.display(),
+        ready2.display()
+    );
     let mut cmd_k = common::command(rush_bin());
     cmd_k
         .args(["-c", &script])
@@ -757,12 +783,21 @@ fn early_exit_keeps_gate_until_all_stages_finish() {
     unsafe {
         libc::kill(stage0_pid, libc::SIGKILL);
     }
-    thread::sleep(Duration::from_millis(100));
+    let ready2_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ready2_dl && !ready2.exists() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        ready2.exists(),
+        "stage 1 did not observe stage 0 SIGKILL EOF"
+    );
+    thread::sleep(Duration::from_millis(60));
     let (active_after_k, _) = daemon.gate_counts();
     assert_eq!(
         active_after_k, 1,
         "gate released before stage 1 finished after stage 0 SIGKILL"
     );
+    std::fs::write(&go2, "go").unwrap();
     let wait_dl_k = Instant::now() + Duration::from_secs(5);
     loop {
         if child_k.try_wait().unwrap().is_some() {
@@ -775,6 +810,7 @@ fn early_exit_keeps_gate_until_all_stages_finish() {
         }
         thread::sleep(Duration::from_millis(15));
     }
+    let _ = child_k.wait();
     daemon.wait_gate_idle(Duration::from_secs(2));
 
     // Stage 1 exits early (SIGPIPE on upstream emit)
