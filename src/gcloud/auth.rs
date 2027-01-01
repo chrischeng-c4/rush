@@ -591,6 +591,12 @@ fn run_revoke(
     }
 
     let active_account = cfg.property("core", "account").map(str::to_string);
+    let target_cfg =
+        if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
+            None
+        } else {
+            Some(cfg.active_name.as_str())
+        };
     let targets: Vec<String> = if all {
         available.clone()
     } else if !requested.is_empty() {
@@ -617,6 +623,15 @@ fn run_revoke(
             "auth.revoke",
             "Invalid value for [accounts]: No credentials available to revoke.",
         );
+    }
+    if let Some(ref acct) = active_account {
+        if targets.iter().any(|t| t == acct) && target_cfg == Some("NONE") {
+            return err_out(
+                "auth.revoke",
+                &crate::gcloud::config_write::ConfigError::ReadOnlyConfiguration("NONE".into())
+                    .to_string(),
+            );
+        }
     }
 
     let mut stderr = String::new();
@@ -806,6 +821,47 @@ fn run_activate_service_account(
         }
     }
 
+    // Validate target configuration and property values BEFORE sending any OAuth
+    // exchange or writing any credential/config files so validation failures
+    // never leave half-written state.
+    let target_cfg =
+        if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
+            None
+        } else {
+            Some(cfg.active_name.as_str())
+        };
+    if cfg.active_name == "NONE" {
+        return Some(err_out(
+            "auth.activate-service-account",
+            &crate::gcloud::config_write::ConfigError::ReadOnlyConfiguration("NONE".into())
+                .to_string(),
+        ));
+    }
+    if let Some(name) = target_cfg {
+        let cfg_file = cfg
+            .config_dir
+            .join("configurations")
+            .join(format!("config_{name}"));
+        if !cfg_file.exists() && name != "default" {
+            return Some(err_out(
+                "auth.activate-service-account",
+                &format!("Cannot set property in configuration [{name}], it does not exist."),
+            ));
+        }
+    }
+    if let Err(e) =
+        crate::gcloud::config_write::validate_property_value("core", "account", key_email)
+    {
+        return Some(err_out("auth.activate-service-account", &e.to_string()));
+    }
+    if let Some(ref project) = flags.project {
+        if let Err(e) =
+            crate::gcloud::config_write::validate_property_value("core", "project", project)
+        {
+            return Some(err_out("auth.activate-service-account", &e.to_string()));
+        }
+    }
+
     let (account, normalized_cred, cached_token) =
         match token::validate_and_exchange_service_account(&json, oauth_base) {
             Ok(v) => v,
@@ -816,19 +872,32 @@ fn run_activate_service_account(
         Ok(s) => s,
         Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
     };
+    let prev_cred = store.credential(&account).ok().flatten();
+    let prev_token = store.access_token(&account).ok().flatten();
+    let prev_account = cfg.property("core", "account").map(str::to_string);
+
     if let Err(e) = store.save_credential(&account, &normalized_cred) {
         return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
     if let Err(e) = store.save_cached_token(&account, &cached_token) {
+        if let Some(old) = prev_cred.as_ref() {
+            let _ = store.save_credential(&account, old);
+        } else {
+            let _ = store.remove(&account);
+        }
         return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
 
-    let target_cfg =
-        if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
-            None
+    let rollback_store = || {
+        if let Some(old) = prev_cred.as_ref() {
+            let _ = store.save_credential(&account, old);
         } else {
-            Some(cfg.active_name.as_str())
-        };
+            let _ = store.remove(&account);
+        }
+        if let Some(old_tok) = prev_token.as_ref() {
+            let _ = store.save_cached_token(&account, old_tok);
+        }
+    };
     if let Err(e) = crate::gcloud::config_write::set_property(
         &cfg.config_dir,
         target_cfg,
@@ -836,6 +905,7 @@ fn run_activate_service_account(
         "account",
         &account,
     ) {
+        rollback_store();
         return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
     if let Some(ref project) = flags.project {
@@ -846,6 +916,26 @@ fn run_activate_service_account(
             "project",
             project,
         ) {
+            match prev_account.as_deref() {
+                Some(old) => {
+                    let _ = crate::gcloud::config_write::set_property(
+                        &cfg.config_dir,
+                        target_cfg,
+                        "core",
+                        "account",
+                        old,
+                    );
+                }
+                None => {
+                    let _ = crate::gcloud::config_write::unset_property(
+                        &cfg.config_dir,
+                        target_cfg,
+                        "core",
+                        "account",
+                    );
+                }
+            }
+            rollback_store();
             return Some(err_out("auth.activate-service-account", &e.to_string()));
         }
     }
