@@ -39,10 +39,10 @@ cargo run --example gcloud_coverage -- refresh                   # 不需 SDK，
 | `beta.tsv` | Beta 公開與隱藏指令清單 | 951,966 bytes (929.7 KiB) | 94,863 bytes (92.6 KiB) |
 | `alpha.tsv` | Alpha 公開與隱藏指令清單 | 1,148,842 bytes (1.10 MiB) | 114,152 bytes (111.5 KiB) |
 | `global_flags.tsv` | 16 個根層全域參數與型別 | 404 bytes | 274 bytes |
-| `status.tsv` | 每個指令目前由 rush 原生、部分支援或未支援的狀態、路由與旗標覆蓋數 | 1,026,763 bytes (1,002.7 KiB) | 103,223 bytes (100.8 KiB) |
+| `status.tsv` | 每個指令目前由 rush 原生、部分支援或未支援的狀態、路由與旗標覆蓋數 | 1,027,090 bytes (1,003.0 KiB) | 103,262 bytes (100.8 KiB) |
 | `metadata.tsv` | SDK 版本、tarball SHA-256、`gcloud_completions.py` SHA-256、授權與檔案統計 | 406 bytes | 307 bytes |
 | `LICENSE` | Google Cloud SDK 594.0.1 原始授權與 Apache-2.0 衍生資料聲明 | 1,747 bytes | 950 bytes |
-| **合計** | **全部 7 檔（純清單 4 檔為 3.11 MiB / 317.4 KiB gzip）** | **4,287,623 bytes (4.09 MiB)** | **429,503 bytes (419.4 KiB)** |
+| **合計** | **全部 7 檔（純清單 4 檔為 3.11 MiB / 317.4 KiB gzip）** | **4,287,950 bytes (4.09 MiB)** | **429,542 bytes (419.5 KiB)** |
 
 供階段 2 與階段 3 規劃參考的 SDK 原始檔案規模（594.0.1，未放進 repo）：
 
@@ -90,6 +90,22 @@ cargo run --example gcloud_coverage -- refresh                   # 不需 SDK，
 - `daemon`：`auth print-access-token`、`projects list`、`projects describe`、`container clusters list`、`container clusters describe`、`container node-pools list`、`compute instances list`、`compute instances describe`、`run services list`、`run services describe`、`storage ls`、`storage buckets list`、`storage objects describe`、`builds list`、`builds describe`、`artifacts repositories list`、`iam service-accounts list`、`logging read`、`sql instances list`、`sql instances describe`、`pubsub topics list`、`pubsub topics describe`、`pubsub subscriptions list`、`pubsub subscriptions describe`、`secrets list`、`secrets describe`、`secrets versions list`、`dns managed-zones list`、`dns managed-zones describe`、`scheduler jobs list`、`scheduler jobs describe`、`ai models list`、`services list`、`functions list`、`functions describe`
 
 （階段 1 的 #393 合併後，可用 `cargo run --example gcloud_coverage -- refresh` 自動反映新增的 `config`、`config configurations`、`auth` 與 `auth application-default` 指令。）
+
+### 3.2 階段 1 工作 A（#395：`config` 寫入與 `configurations`）合併後現況
+
+執行 `cargo run --locked --example gcloud_coverage -- refresh` 後：
+
+- **GA 公開指令**：5,972 個中，`native` **0**、`partial` **45**（較 3.1 起點 +8）、`unsupported` **5,927**。
+- **GA 隱藏指令**：80 個中，`native` **0**、`partial` **1**（`config get-value`）、`unsupported` **79**。
+- **Beta / Alpha**：全數 `unsupported`（5,020 / 6,042）。
+- **合計**：`native=0`、`partial=46`（11 個 `in-process`、35 個 `daemon`）、`unsupported=17,068`（`ga` 6,006 + `beta` 5,020 + `alpha` 6,042）。
+
+新增的 8 個 `in-process` 指令（`is_supported_config_command` 已改為共用 `parse_config_args` 與子指令旗標／格式檢查，避免對未支援旗標誤報為 `native`）：
+
+- `config set`（6/17）、`config unset`（6/17）
+- `config configurations activate`（6/16）、`config configurations create`（7/17，含 `--activate`）、`config configurations delete`（6/16）、`config configurations describe`（7/17，含 `--all`）、`config configurations list`（6/19）、`config configurations rename`（7/17，含 `--new-name`）
+
+這 8 個指令仍維持 `partial`，因為 16 個全域參數中尚有 10 個會交回原版（或以狀態 3 結束），且 `--installation`、`--filter`、`--limit`、`--sort-by` 尚未實作。
 
 ## 4. 與 040 v0.1 第 2 節近似數字的差異
 

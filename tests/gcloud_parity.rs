@@ -61,15 +61,77 @@ fn create_test_gcloud_config(tag: &str) -> PathBuf {
     base
 }
 
-fn real_gcloud_available() -> bool {
-    common::command("gcloud")
-        .arg("--version")
-        .env("CLOUDSDK_CONFIG", "/tmp/rgc-probe-none")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+const ISOLATED_PATH: &str = "/usr/bin:/bin";
+
+/// Trap executables named `gcloud`, `gsutil`, and `bq` placed under
+/// `<home>/google-cloud-sdk/bin` (a directory recognized by
+/// `google::standard_path`). Rush runs supported forms natively, and if any
+/// code path falls back to executing `gcloud`, `gsutil`, or `bq`, the trap
+/// logs the call and exits 99 instead of touching any real installation.
+struct TrapBin {
+    home: PathBuf,
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+impl TrapBin {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let home = unique_dir(tag);
+        let bin = home.join("google-cloud-sdk/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = home.join("trapped.log");
+        for name in ["gcloud", "gsutil", "bq"] {
+            let path = bin.join(name);
+            let script = format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> '{}'\nprintf 'ERROR: non-stub %s executed during test\\n' \"$0\" >&2\nexit 99\n",
+                log.display()
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self { home, bin, log }
+    }
+
+    fn path(&self) -> String {
+        format!("{}:{ISOLATED_PATH}", self.bin.display())
+    }
+
+    fn assert_clean(&self) {
+        if self.log.exists() {
+            let calls = std::fs::read_to_string(&self.log).unwrap_or_default();
+            panic!("test executed non-stub gcloud/gsutil/bq:\n{calls}");
+        }
+    }
+}
+
+impl Drop for TrapBin {
+    fn drop(&mut self) {
+        let triggered = self.log.exists();
+        let calls = if triggered {
+            std::fs::read_to_string(&self.log).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let _ = std::fs::remove_dir_all(&self.home);
+        if triggered && !std::thread::panicking() {
+            panic!("test executed non-stub gcloud/gsutil/bq:\n{calls}");
+        }
+    }
+}
+
+/// Only allow explicit opt-in reference comparison (`RUSH_GCLOUD_REFERENCE`),
+/// never searching the inherited `PATH`.
+fn real_gcloud_reference() -> Option<PathBuf> {
+    let raw = std::env::var_os("RUSH_GCLOUD_REFERENCE")?;
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() || !path.is_file() {
+        panic!(
+            "RUSH_GCLOUD_REFERENCE must be an absolute path to an executable gcloud: {}",
+            path.display()
+        );
+    }
+    Some(path)
 }
 
 fn run_rush_gcloud(
@@ -79,6 +141,8 @@ fn run_rush_gcloud(
 ) -> (i32, String, String) {
     let mut cmd = common::command(rush_bin());
     cmd.args(["-c", cmd_str])
+        .env("HOME", cfg_dir)
+        .env("PATH", ISOLATED_PATH)
         .env("CLOUDSDK_CONFIG", cfg_dir)
         .env_remove("CLOUDSDK_ACTIVE_CONFIG_NAME")
         .env_remove("CLOUDSDK_CORE_PROJECT")
@@ -87,6 +151,7 @@ fn run_rush_gcloud(
         .env_remove("CLOUDSDK_COMPUTE_ZONE")
         .env_remove("CLOUDSDK_BILLING_QUOTA_PROJECT")
         .env_remove("CLOUDSDK_AUTH_ACCESS_TOKEN")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
         .env_remove("RUSH_EXTERNAL");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -100,24 +165,32 @@ fn run_rush_gcloud(
 }
 
 fn run_real_gcloud(
+    ref_bin: &Path,
     args: &[&str],
+    home_dir: &Path,
     cfg_dir: &Path,
     extra_env: &[(&str, &str)],
 ) -> (i32, String, String) {
-    let mut cmd = common::command("gcloud");
+    let mut cmd = common::command(ref_bin);
     cmd.args(args)
+        .env("HOME", home_dir)
+        .env("PATH", ISOLATED_PATH)
         .env("CLOUDSDK_CONFIG", cfg_dir)
+        .env("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "true")
+        .env("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "true")
+        .env("CLOUDSDK_CORE_DISABLE_PROMPTS", "true")
         .env_remove("CLOUDSDK_ACTIVE_CONFIG_NAME")
         .env_remove("CLOUDSDK_CORE_PROJECT")
         .env_remove("CLOUDSDK_CORE_ACCOUNT")
         .env_remove("CLOUDSDK_COMPUTE_REGION")
         .env_remove("CLOUDSDK_COMPUTE_ZONE")
         .env_remove("CLOUDSDK_BILLING_QUOTA_PROJECT")
-        .env_remove("CLOUDSDK_AUTH_ACCESS_TOKEN");
+        .env_remove("CLOUDSDK_AUTH_ACCESS_TOKEN")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd.output().expect("run real gcloud");
+    let out = cmd.output().expect("run reference gcloud");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -157,6 +230,11 @@ impl DaemonGuard {
         cmd.args(["--daemon", "--dir"])
             .arg(dir)
             .args(["--gate-limit", "4"])
+            .env("HOME", dir)
+            .env("PATH", ISOLATED_PATH)
+            .env("CLOUDSDK_CONFIG", dir.join("gcloud-unused"))
+            .env_remove("CLOUDSDK_AUTH_ACCESS_TOKEN")
+            .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -435,12 +513,22 @@ fn config_get_value_and_list_inproc_zero_spawn_and_precedence() {
 
 #[test]
 fn config_parity_against_real_gcloud_both_locales() {
-    if !real_gcloud_available() {
-        eprintln!("skipping real gcloud parity check: gcloud not installed");
+    let Some(ref_bin) = real_gcloud_reference() else {
+        eprintln!(
+            "SKIPPED: RUSH_GCLOUD_REFERENCE is not set (expected explicit path to gcloud 594.0.1)"
+        );
         return;
-    }
+    };
 
     let cfg = create_test_gcloud_config("parity");
+    let ref_home = unique_dir("parity-ref-home");
+    let (_, ver_out, _) = run_real_gcloud(&ref_bin, &["--version"], &ref_home, &cfg, &[]);
+    if !ver_out.contains("Google Cloud SDK 594.0.1") {
+        eprintln!(
+            "NOTE: RUSH_GCLOUD_REFERENCE version differs from spec 594.0.1:\n{}",
+            ver_out.lines().next().unwrap_or("")
+        );
+    }
 
     type ParityCase<'a> = (&'a str, Vec<&'a str>, Vec<(&'a str, &'a str)>);
     let cases: Vec<ParityCase<'_>> = vec![
@@ -531,7 +619,8 @@ fn config_parity_against_real_gcloud_both_locales() {
             let mut env = extra.clone();
             env.push(("LC_ALL", locale));
             let (r_rc, r_out, r_err) = run_rush_gcloud(rush_cmd, &cfg, &env);
-            let (g_rc, g_out, g_err) = run_real_gcloud(gcloud_args, &cfg, &env);
+            let (g_rc, g_out, g_err) =
+                run_real_gcloud(&ref_bin, gcloud_args, &ref_home, &cfg, &env);
             assert_eq!(
                 r_rc, g_rc,
                 "exit code mismatch for `{rush_cmd}` (LC_ALL={locale})"
@@ -547,6 +636,51 @@ fn config_parity_against_real_gcloud_both_locales() {
         }
     }
 
+    let _ = std::fs::remove_dir_all(&ref_home);
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn test_helpers_isolate_path_home_and_trap_google_binaries() {
+    for dir in ISOLATED_PATH.split(':') {
+        for bin in ["gcloud", "gsutil", "bq"] {
+            assert!(
+                !Path::new(dir).join(bin).exists(),
+                "ISOLATED_PATH unexpectedly contains {bin} in {dir}"
+            );
+        }
+    }
+    let trap = TrapBin::new("trap-self-test");
+    let cfg = create_test_gcloud_config("trap-cfg");
+    let trap_path = trap.path();
+    // Default isolated PATH (no extra_env) must not inherit real gcloud from test runner.
+    let (rc, out, err) = run_rush_gcloud("gcloud config get project", &cfg, &[]);
+    assert_eq!((rc, out.as_str(), err.as_str()), (0, "demo-proj\n", ""));
+    // Native config command with standard-path TrapBin must stay in-process and never hit the trap.
+    let (rc, out, err) = run_rush_gcloud(
+        "gcloud config get project",
+        &cfg,
+        &[("HOME", trap.home.to_str().unwrap()), ("PATH", &trap_path)],
+    );
+    assert_eq!((rc, out.as_str(), err.as_str()), (0, "demo-proj\n", ""));
+    trap.assert_clean();
+
+    // Executing a non-stub gcloud/gsutil/bq via TrapBin must record and fail (exit 99).
+    for name in ["gcloud", "gsutil", "bq"] {
+        let out = common::command(trap.bin.join(name))
+            .env("HOME", &trap.home)
+            .env("CLOUDSDK_CONFIG", &cfg)
+            .env("PATH", &trap_path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(99), "{name} trap should exit 99");
+    }
+    let calls = std::fs::read_to_string(&trap.log).unwrap();
+    for name in ["gcloud", "gsutil", "bq"] {
+        assert!(calls.contains(name), "trap log missing {name}: {calls}");
+    }
+    // Clear log before Drop so the self-test itself passes cleanly.
+    let _ = std::fs::remove_file(&trap.log);
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
@@ -673,11 +807,15 @@ fn gcloud_daemon_api_mock_server_and_token_redaction() {
         }
     });
 
+    let trap = TrapBin::new("daemon-api-trap");
+    let trap_path = trap.path();
     let base_url = format!("http://{addr}");
     let dir = unique_dir("daemon-api");
     let daemon = DaemonGuard::start(
         &dir,
         &[
+            ("HOME", trap.home.to_str().unwrap()),
+            ("PATH", &trap_path),
             ("RUSH_GCLOUD_API_BASE", &base_url),
             ("NO_PROXY", "127.0.0.1,localhost"),
             ("no_proxy", "127.0.0.1,localhost"),
@@ -686,6 +824,8 @@ fn gcloud_daemon_api_mock_server_and_token_redaction() {
     let _ = daemon.rpc("{\"op\":\"set_debug\",\"session_id\":\"gc-dbg\",\"enabled\":true}");
 
     let common_env = [
+        ("HOME", trap.home.to_str().unwrap()),
+        ("PATH", trap_path.as_str()),
         ("RUSH_DAEMON_DIR", dir.to_str().unwrap()),
         ("HANGAR_SESSION_ID", "gc-dbg"),
         ("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.TEST_SECRET_TOKEN"),
@@ -777,6 +917,7 @@ fn gcloud_daemon_api_mock_server_and_token_redaction() {
 
     // 7. Verify `rush_daemon_calls > 0` and ZERO token leakage in stats.json, debug-*.log, or RPC status!
     thread::sleep(Duration::from_millis(120));
+    trap.assert_clean();
     let st = daemon.rpc("{\"op\":\"status\"}");
     assert!(
         !st.contains("\"rush_daemon_calls\":0"),

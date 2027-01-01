@@ -33,6 +33,7 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 | 來源 | 版本 | 授權 | 內容 |
 |---|---|---|---|
+| Google Cloud SDK（gcloud CLI） | 594.0.1（macOS 套件 sha256 `2e51f02d…775a1`） | Apache-2.0，Copyright 2014-2026 Google LLC | `src/gcloud.rs`、`src/gcloud/config_write.rs`（以及後續 #397、登入 PR 加入的 gcloud 檔案，只需在 `ORIGIN` 的 `files:` 補上檔名）。官方套件頂層與 `lib/googlecloudsdk/` 下沒有 NOTICE 檔；`third_party/ported/google-cloud-sdk-594.0.1/LICENSE` 取自套件頂層 `LICENSE`（指向 Apache-2.0 的簡短聲明），並從同套件的 `lib/third_party/google/auth/LICENSE` 逐字補上完整 Apache-2.0 全文 `LICENSE-APACHE`。 |
 | Google Workspace CLI（gws） | 0.22.5（commit `705fb0e`） | Apache-2.0，Copyright 2026 Google LLC | `src/google/workspace.rs`、`src/google/workspace/` 的 11 個檔案與 `shared.md`。上游 v0.22.5 沒有 NOTICE 檔，只附 LICENSE。 |
 | Lighthouse | 13.9.1（commit `a6af78f`；tag 物件是 `9f38e86`） | Apache-2.0，Copyright 2016-2022 Google LLC | `src/lighthouse.rs`、`src/lighthouse/` 的命令列與設定解析、訊息格式、載入頁面與收集資料、`-A`、SEO 的 9 項與報告，以及 `src/lighthouse/data/` 的官方輸出、報告資料、在頁面執行的 JavaScript（`page.z`）與兩個語言檔。上游沒有 NOTICE 檔。 |
 | trace_engine（Chrome DevTools） | 0.0.72 | **BSD-3-Clause**，Copyright 2014、2024 The Chromium Authors | `src/lighthouse/data/en-US.z`、`zh-TW.z` 內的 349 條訊息，以及 `src/lighthouse/network.rs` 中尋找主要文件的一段（#172）。 |
@@ -181,4 +182,5 @@ rush 的 `src/` 中有從其他專案移植，或依其原始碼產生的檔案�
 
 - 測試需要 `~/.cargo/registry` 內有已下載的套件。找不到時，測試會先執行 `cargo fetch --locked`。只有本機目標連結的套件找不到時才會失敗；其他目標的套件找不到時，略過它的授權檔檢查並印出提示。
 - 聲明只涵蓋上述四類內容。`tests/fixtures/google/gws-cli/` 的測試資料含 gws 產生的文字與 Google 的 Discovery 文件，不進執行檔，不在本聲明範圍內；但那個目錄附上 Apache-2.0 授權副本（`LICENSE`，和 `third_party/ported/googleworkspace-cli-0.22.5/LICENSE` 逐字相同，`SOURCE.md` 說明），隨原始碼散布時授權文字跟著走。
+- `tests/gcloud_suite/`（#396）的靜態指令覆蓋表 TSV 由 SDK 594.0.1 產生，不進執行檔，不在本聲明範圍內；該目錄附上來源與授權聲明（`tests/gcloud_suite/LICENSE` 含套件頂層 `LICENSE` 原文與衍生聲明，`metadata.tsv` 記錄版本、套件與 `gcloud_completions.py` 的 SHA-256）。
 - 標準函式庫的套件清單以 rlib 與 `library/Cargo.lock` 為準，只涵蓋 rush 的四個目標。換成其他目標（例如 Windows、wasm）要重做 3.1 的判斷。

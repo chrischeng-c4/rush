@@ -1,5 +1,8 @@
 //! Accelerated `gcloud` read-only subset (Issues 017 and 022).
 //!
+//! Ported in part from Google Cloud SDK 594.0.1 (Apache-2.0, Copyright Google LLC):
+//! property precedence, config/configurations command dispatch, and CLI messages.
+//!
 //! Two execution tiers:
 //! 1. In-process fast path (`try_run_gcloud`):
 //!    - `gcloud config get-value <section/property>` (and alias `config get`)
@@ -27,6 +30,7 @@
 //! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
+pub(crate) mod config_write;
 #[cfg(target_os = "macos")]
 pub(crate) mod errors;
 mod output;
@@ -189,7 +193,7 @@ fn parse_ini_into(
         if key.is_empty()
             || section
                 .as_mut()?
-                .insert(key, value.trim_start().to_owned())
+                .insert(key, config_write::unescape_ini_value(value.trim_start()))
                 .is_some()
         {
             return None;
@@ -315,67 +319,14 @@ fn builtin_default_property(section: &str, prop: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 fn is_known_property(section: &str, prop: &str) -> bool {
-    if builtin_default_property(section, prop).is_some() {
-        return true;
-    }
-    match section {
-        "core" => matches!(
-            prop,
-            "project"
-                | "account"
-                | "pass_credentials_to_gsutil"
-                | "disable_prompts"
-                | "disable_usage_reporting"
-                | "disable_file_logging"
-                | "log_http"
-                | "max_log_days"
-                | "custom_ca_certs_file"
-                | "default_regional_backend_service"
-                | "trace_token"
-                | "user_output_enabled"
-                | "console_log_format"
-        ),
-        "compute" => matches!(
-            prop,
-            "region" | "zone" | "image_family_scope" | "use_new_list_usable_subnets_api"
-        ),
-        "container" => matches!(
-            prop,
-            "cluster"
-                | "build_timeout"
-                | "use_client_certificate"
-                | "use_application_default_credentials"
-                | "use_v1_api_client"
-        ),
-        "run" => matches!(prop, "region" | "platform" | "cluster" | "cluster_location"),
-        "artifacts" => matches!(prop, "location" | "repository"),
-        "builds" => matches!(prop, "use_kaniko" | "kaniko_cache_ttl" | "timeout"),
-        "functions" => matches!(prop, "region" | "gen2"),
-        "dataproc" => matches!(prop, "region"),
-        "storage" => matches!(
-            prop,
-            "parallel_composite_upload_enabled" | "check_hashes" | "process_count" | "thread_count"
-        ),
-        "auth" => matches!(
-            prop,
-            "impersonate_service_account"
-                | "credential_file_override"
-                | "disable_credentials"
-                | "token_host"
-        ),
-        "proxy" => matches!(
-            prop,
-            "type" | "address" | "port" | "username" | "password" | "rdns"
-        ),
-        "sql" | "ai" => matches!(prop, "region"),
-        "deploy" => matches!(prop, "region" | "delivery_pipeline"),
-        "pubsub" => matches!(prop, "endpoint"),
-        "secrets" => matches!(prop, "locations" | "replication-policy"),
-        "accessibility" => matches!(prop, "screen_reader"),
-        "component_manager" => matches!(prop, "disable_update_check" | "additional_repositories"),
-        _ => false,
-    }
+    config_write::find_property(section, prop).is_ok()
+        || builtin_default_property(section, prop).is_some()
+        || matches!(
+            (section, prop),
+            ("container", "use_v1_api_client") | ("sql", "region") | ("pubsub", "endpoint")
+        )
 }
 
 #[derive(Default)]
@@ -759,6 +710,9 @@ fn identifier(s: &str) -> bool {
 }
 
 pub fn classify(args: &[String]) -> Option<&'static str> {
+    if is_supported_config_command(args) {
+        return Some("in-process");
+    }
     Some(match parse(args)?.1 {
         Read::ConfigGet(..) | Read::ConfigList(..) => "in-process",
         _ => "daemon",
@@ -774,29 +728,373 @@ impl LoadedConfig {
             .map(String::as_str)
     }
 
-    fn standard_auth(&self) -> bool {
+    fn nonstandard_auth_reason(&self) -> Option<&'static str> {
         let set = |s, k| {
             self.property(s, k)
                 .is_some_and(|v| !matches!(v, "false" | "False" | "0"))
         };
-        !set("auth", "impersonate_service_account")
-            && !set("auth", "credential_file_override")
-            && !set("auth", "access_token_file")
-            && !set("auth", "disable_credentials")
-            && !set("auth", "disable_ssl_validation")
-            && !set("core", "custom_ca_certs_file")
-            && !set("core", "format")
-            && !set("core", "default_format")
-            && !set("core", "log_http")
-            && !set("core", "trace_token")
-            && self
-                .property("core", "user_output_enabled")
-                .is_none_or(|s| matches!(s, "true" | "True" | "1"))
-            && !set("proxy", "address")
-            && !self.props.contains_key("api_endpoint_overrides")
-            && self
-                .property("core", "universe_domain")
-                .is_none_or(|v| v == "googleapis.com")
+        for (sec, prop, label) in [
+            (
+                "auth",
+                "impersonate_service_account",
+                "property 'auth/impersonate_service_account'",
+            ),
+            (
+                "auth",
+                "credential_file_override",
+                "property 'auth/credential_file_override'",
+            ),
+            (
+                "auth",
+                "access_token_file",
+                "property 'auth/access_token_file'",
+            ),
+            (
+                "auth",
+                "disable_credentials",
+                "property 'auth/disable_credentials'",
+            ),
+            (
+                "auth",
+                "disable_ssl_validation",
+                "property 'auth/disable_ssl_validation'",
+            ),
+            (
+                "core",
+                "custom_ca_certs_file",
+                "property 'core/custom_ca_certs_file'",
+            ),
+            ("core", "format", "property 'core/format'"),
+            ("core", "default_format", "property 'core/default_format'"),
+            ("core", "log_http", "property 'core/log_http'"),
+            ("core", "trace_token", "property 'core/trace_token'"),
+            ("proxy", "address", "property 'proxy/address'"),
+        ] {
+            if set(sec, prop) {
+                return Some(label);
+            }
+        }
+        if self
+            .property("core", "user_output_enabled")
+            .is_some_and(|s| !matches!(s, "true" | "True" | "1"))
+        {
+            return Some("property 'core/user_output_enabled'");
+        }
+        if self.props.contains_key("api_endpoint_overrides") {
+            return Some("section 'api_endpoint_overrides'");
+        }
+        if self
+            .property("core", "universe_domain")
+            .is_some_and(|v| v != "googleapis.com")
+        {
+            return Some("property 'core/universe_domain'");
+        }
+        None
+    }
+
+    fn standard_auth(&self) -> bool {
+        self.nonstandard_auth_reason().is_none()
+    }
+}
+
+fn path_value<'a>(env: &'a Env<'_>) -> &'a str {
+    env.temp
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .or_else(|| env.vars.get("PATH").map(|v| v.val.as_str()))
+        .unwrap_or("/usr/bin:/bin")
+}
+
+/// Whether an executable original `gcloud` can run in place of Rush.
+fn original_installed(arg0: &str, env: &Env<'_>) -> bool {
+    if arg0.contains('/') {
+        use std::os::unix::fs::PermissionsExt;
+        return Path::new(arg0)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    }
+    crate::shell::Shell::search_path(path_value(env), "gcloud").is_some()
+}
+
+/// Hand an unsupported form to the original `gcloud` when installed (or under
+/// `RUSH_TOOL_STRICT=1`); otherwise report why it is unsupported and exit 3
+/// instead of falling through to exit 127 (`command not found`).
+fn hand_over(arg0: &str, env: &Env<'_>, reason: &str) -> Option<CliOutput> {
+    if env.get("RUSH_TOOL_STRICT") == Some("1") || original_installed(arg0, env) {
+        return None;
+    }
+    Some(crate::google::local(
+        3,
+        String::new(),
+        format!(
+            "rush: gcloud: {reason} is not supported natively and requires the original gcloud\n"
+        ),
+    ))
+}
+
+fn transport_override_var(env: &Env<'_>) -> Option<&'static str> {
+    [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SSLKEYLOGFILE",
+    ]
+    .into_iter()
+    .find(|key| env.nonempty(key).is_some())
+}
+
+/// Hook point for Work B (`src/gcloud/auth.rs`) and Work C (`src/gcloud/login.rs`).
+///
+/// Return `Some(output)` when handled natively (including real auth/refresh/network
+/// errors, which must never be reported as "unsupported"). Return `None` to fall
+/// through to existing daemon reads (`auth print-access-token`) or unsupported hand-over.
+fn dispatch_auth(_prog: &str, _args: &[String], _env: &Env<'_>) -> Option<CliOutput> {
+    None
+}
+
+fn try_run_version(
+    prog: &str,
+    args: &[String],
+    env: &Env<'_>,
+) -> Option<Result<CliOutput, String>> {
+    let mut format: Option<&str> = None;
+    let mut saw_version = false;
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--version" | "-v" | "version" if !saw_version => saw_version = true,
+            "--format" => {
+                let Some(v) = iter.next() else {
+                    return Some(Err("flag '--format' for 'gcloud version'".into()));
+                };
+                if format.is_some() {
+                    return Some(Err("duplicate '--format' for 'gcloud version'".into()));
+                }
+                format = Some(v);
+            }
+            s if s.starts_with("--format=") => {
+                if format.is_some() {
+                    return Some(Err("duplicate '--format' for 'gcloud version'".into()));
+                }
+                format = Some(&s["--format=".len()..]);
+            }
+            "--quiet" | "-q" => {}
+            other => {
+                if saw_version {
+                    let flag = other.split_once('=').map_or(other, |(k, _)| k);
+                    return Some(Err(format!("argument '{flag}' for 'gcloud version'")));
+                }
+                return None;
+            }
+        }
+    }
+    if !saw_version {
+        return None;
+    }
+    if original_installed(prog, env) {
+        return Some(Err("command 'gcloud --version'".into()));
+    }
+    let rush_ver = env!("CARGO_PKG_VERSION");
+    match format {
+        None => Some(Ok(crate::google::local(
+            0,
+            format!("Google Cloud SDK 594.0.1\nrush {rush_ver}\n"),
+            String::new(),
+        ))),
+        Some("json") => {
+            let doc = Json::Object(vec![
+                ("Google Cloud SDK".into(), Json::Str("594.0.1".into())),
+                ("rush".into(), Json::Str(rush_ver.into())),
+            ]);
+            let mut out = String::new();
+            write_json_pretty(&doc, 0, &mut out);
+            out.push('\n');
+            Some(Ok(crate::google::local(0, out, String::new())))
+        }
+        Some(other) => {
+            let safe = sanitize_token(other);
+            Some(Err(format!(
+                "format '--format={safe}' for 'gcloud version'"
+            )))
+        }
+    }
+}
+
+fn sanitize_token(s: &str) -> String {
+    if !s.is_empty()
+        && s.len() <= 48
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'_' | b'.' | b',' | b'(' | b')' | b'[' | b']' | b':'
+                )
+        })
+    {
+        s.to_string()
+    } else {
+        "<value>".to_string()
+    }
+}
+
+fn describe_unsupported(args: &[String]) -> String {
+    if args.is_empty() {
+        return "command 'gcloud'".into();
+    }
+    if matches!(args[0].as_str(), "--help" | "-h") {
+        return format!("flag '{}'", args[0]);
+    }
+    let mut words: Vec<&str> = Vec::new();
+    let mut flags: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if let Some((k, v)) = arg.split_once('=') {
+            if k.starts_with('-') {
+                flags.push((k, Some(v)));
+                continue;
+            }
+        }
+        if arg.starts_with('-') {
+            flags.push((arg.as_str(), None));
+            if matches!(
+                arg.as_str(),
+                "--project"
+                    | "--account"
+                    | "--configuration"
+                    | "--format"
+                    | "--billing-project"
+                    | "--location"
+                    | "--region"
+                    | "--zone"
+                    | "--zones"
+                    | "--regions"
+                    | "--cluster"
+                    | "--limit"
+                    | "--filter"
+                    | "--flatten"
+                    | "--sort-by"
+                    | "--freshness"
+                    | "--order"
+                    | "--new-name"
+            ) {
+                skip_next = true;
+            }
+        } else if words.len() < 3
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && arg.len() <= 40
+        {
+            words.push(arg.as_str());
+        }
+    }
+    if let Some(&(f, _)) = flags.iter().find(|(k, _)| matches!(*k, "--help" | "-h")) {
+        return format!("flag '{f}'");
+    }
+    let known_cmd = matches!(
+        words.as_slice(),
+        ["config", "get" | "get-value" | "list" | "set" | "unset", ..]
+            | [
+                "config",
+                "configurations",
+                "list" | "create" | "activate" | "describe" | "rename" | "delete"
+            ]
+            | ["container", "clusters", "list" | "describe"]
+            | ["container", "node-pools", "list"]
+            | ["storage", "buckets", "list"]
+            | ["storage", "objects", "describe"]
+            | ["storage", "ls", ..]
+            | ["projects", "list" | "describe"]
+            | ["run", "services", "list" | "describe"]
+            | ["compute", "instances", "list" | "describe"]
+            | ["iam", "service-accounts", "list"]
+            | ["logging", "read", ..]
+            | ["builds", "list" | "describe"]
+            | ["artifacts", "repositories", "list"]
+            | ["services", "list"]
+            | ["auth", "print-access-token"]
+    );
+    let cmd_label = if words.is_empty() {
+        "gcloud".to_string()
+    } else {
+        format!("gcloud {}", words.join(" "))
+    };
+    if known_cmd {
+        // Point out the first unrecognized flag before checking `--format`.
+        for &(flag, _) in &flags {
+            let known_global = matches!(
+                flag,
+                "--project"
+                    | "--account"
+                    | "--configuration"
+                    | "--billing-project"
+                    | "--format"
+                    | "--quiet"
+                    | "-q"
+                    | "--location"
+                    | "--region"
+                    | "--zone"
+                    | "--zones"
+                    | "--regions"
+                    | "--cluster"
+                    | "--limit"
+                    | "--filter"
+                    | "--flatten"
+                    | "--sort-by"
+                    | "--freshness"
+                    | "--order"
+                    | "--raw"
+                    | "--enabled"
+                    | "--available"
+                    | "--v2"
+                    | "--long"
+                    | "-l"
+                    | "--recursive"
+                    | "-r"
+                    | "--readable-sizes"
+                    | "--all"
+                    | "--activate"
+                    | "--no-activate"
+                    | "--new-name"
+            );
+            if !known_global {
+                let safe = sanitize_token(flag);
+                return format!("flag '{safe}' for '{cmd_label}'");
+            }
+        }
+        for &(flag, val) in &flags {
+            if flag == "--format" {
+                if let Some(v) = val {
+                    let safe = sanitize_token(v);
+                    return format!("format '--format={safe}' for '{cmd_label}'");
+                }
+            }
+        }
+        if let Some(pos) = args.iter().position(|a| a == "--format") {
+            if let Some(v) = args.get(pos + 1) {
+                let safe = sanitize_token(v);
+                return format!("format '--format={safe}' for '{cmd_label}'");
+            }
+        }
+    }
+    if words.is_empty() {
+        let safe = sanitize_token(&args[0]);
+        format!("flag '{safe}'")
+    } else {
+        format!("command '{cmd_label}'")
     }
 }
 
@@ -811,25 +1109,77 @@ pub fn try_run_gcloud(
     {
         return None;
     }
-    let (mut flags, op) = parse(&argv[1..])?;
+    let args = &argv[1..];
+    let env = Env { vars, temp };
+
+    // 1. `--version` / `-v` / `version`
+    if let Some(ver) = try_run_version(prog, args, &env) {
+        return match ver {
+            Ok(out) => Some(out),
+            Err(reason) => hand_over(prog, &env, &reason),
+        };
+    }
+
+    // 2. `config` and `config configurations` (all in-process)
+    match try_run_config(prog, args, vars, temp, &env) {
+        ConfigDispatch::Handled(out) => return Some(out),
+        ConfigDispatch::Unsupported(reason) => return hand_over(prog, &env, &reason),
+        ConfigDispatch::NotConfig => {}
+    }
+
+    // 3. `auth` hook point for Work B (credentials/auth) and Work C (browser login)
+    if let Some(out) = dispatch_auth(prog, args, &env) {
+        return Some(out);
+    }
+
+    // 4. Existing read commands (daemon-accelerated)
+    let Some((mut flags, op)) = parse(args) else {
+        return hand_over(prog, &env, &describe_unsupported(args));
+    };
     if let Read::Token(Some(account)) = &op {
         flags.account = Some((*account).to_owned());
     }
-    let cfg = load_effective_config(prog, &flags, vars, temp)?;
+    let Some(cfg) = load_effective_config(prog, &flags, vars, temp) else {
+        return hand_over(prog, &env, "configuration override or invalid config file");
+    };
     let mut fields = Vec::new();
     match op {
         Read::ConfigGet(section, prop) => {
-            return run_config_get_value(&cfg, section, prop, flags.format.is_some())
+            return match run_config_get_value(&cfg, "get", section, prop, flags.format.as_deref()) {
+                Ok(out) => Some(out),
+                Err(reason) => hand_over(prog, &env, &reason),
+            };
         }
-        Read::ConfigList(key, fmt) => return run_config_list(&cfg, key, fmt),
-        _ if sys::isatty(1) || !cfg.standard_auth() => return None,
+        Read::ConfigList(key, fmt) => {
+            return match run_config_list(&cfg, key, false, fmt) {
+                Ok(out) => Some(out),
+                Err(reason) => hand_over(prog, &env, &reason),
+            };
+        }
+        _ if sys::isatty(1)
+            && (env.get("RUSH_TOOL_STRICT") == Some("1") || original_installed(prog, &env)) =>
+        {
+            return None;
+        }
+        _ if !cfg.standard_auth() => {
+            let reason = cfg
+                .nonstandard_auth_reason()
+                .unwrap_or("non-standard auth configuration");
+            return hand_over(prog, &env, reason);
+        }
         Read::Token(_) => field(&mut fields, "kind", "auth_token"),
-        Read::Storage(read) => read.fields(
-            &mut fields,
-            cfg.property("core", "project").filter(|s| identifier(s)),
-        )?,
+        Read::Storage(read) => {
+            let Some(()) = read.fields(
+                &mut fields,
+                cfg.property("core", "project").filter(|s| identifier(s)),
+            ) else {
+                return hand_over(prog, &env, &describe_unsupported(args));
+            };
+        }
         Read::Service(q) => {
-            q.fields(&mut fields, &cfg)?;
+            let Some(()) = q.fields(&mut fields, &cfg) else {
+                return hand_over(prog, &env, &describe_unsupported(args));
+            };
             if let Some(n) = flags.compute_page_size {
                 fields.push(("compute_page_size".into(), Json::Int(n)));
             }
@@ -855,37 +1205,61 @@ pub fn try_run_gcloud(
                 fields.push(("limit".into(), Json::Int(n)))
             }
             if !matches!(kind, "projects_list" | "project_describe") {
-                let project = cfg.property("core", "project").filter(|s| identifier(s))?;
+                let Some(project) = cfg.property("core", "project").filter(|s| identifier(s))
+                else {
+                    return hand_over(prog, &env, "missing core/project configuration");
+                };
                 field(&mut fields, "project", project);
             }
             let location = match kind {
                 "container_clusters_list" | "services_list" => Some(location.unwrap_or("-")),
-                "container_node_pools_list" | "cluster_describe" => Some(
-                    location
+                "container_node_pools_list" | "cluster_describe" => {
+                    let Some(loc) = location
                         .or_else(|| cfg.property("compute", "zone"))
-                        .or_else(|| cfg.property("compute", "region"))?,
-                ),
-                "service_describe" => Some(location.or_else(|| cfg.property("run", "region"))?),
+                        .or_else(|| cfg.property("compute", "region"))
+                    else {
+                        return hand_over(prog, &env, "missing --zone/--region/--location");
+                    };
+                    Some(loc)
+                }
+                "service_describe" => {
+                    let Some(loc) = location.or_else(|| cfg.property("run", "region")) else {
+                        return hand_over(prog, &env, "missing --region");
+                    };
+                    Some(loc)
+                }
                 _ => None,
             };
             if let Some(loc) = location {
                 if !identifier(loc) {
-                    return None;
+                    return hand_over(prog, &env, &describe_unsupported(args));
                 }
                 field(&mut fields, "location", loc);
             }
             if kind == "container_node_pools_list" {
-                let cluster = name
+                let Some(cluster) = name
                     .or_else(|| cfg.property("container", "cluster"))
-                    .filter(|s| identifier(s))?;
+                    .filter(|s| identifier(s))
+                else {
+                    return hand_over(prog, &env, "missing --cluster");
+                };
                 field(&mut fields, "cluster", cluster);
             } else if let Some(n) = name {
                 field(&mut fields, "name", n);
             }
         }
     }
+    if let Some(var) = transport_override_var(&env) {
+        return hand_over(prog, &env, &format!("environment variable '{var}'"));
+    }
     push_common_api_fields(&mut fields, &cfg, &flags, vars, temp);
-    let mut result = rpc(fields, &Env { vars, temp })?;
+    let Some(mut result) = rpc(fields, &env) else {
+        return hand_over(
+            prog,
+            &env,
+            &format!("daemon-accelerated {}", describe_unsupported(args)),
+        );
+    };
     if let Some(display) = flags.display {
         if result.status != 0 && display.sorted() {
             // Sorting requires the entire result before the first row can print.
@@ -896,7 +1270,10 @@ pub fn try_run_gcloud(
                     result.stderr.extend_from_slice(warning.as_bytes());
                 }
             }
-            result.stdout = display.render(&result.stdout)?;
+            let Some(rendered) = display.render(&result.stdout) else {
+                return hand_over(prog, &env, &describe_unsupported(args));
+            };
+            result.stdout = rendered;
             if result.status == 0 && result.stdout.is_empty() && display.default_table() {
                 result.stderr.extend_from_slice(b"Listed 0 items.\n");
             }
@@ -951,8 +1328,838 @@ pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<C
 }
 
 // ---------------------------------------------------------------------------
-// 1. In-Process Fast Path: `gcloud config get-value` / `config get`
+// 1. In-Process Fast Path: `gcloud config` & `gcloud config configurations`
 // ---------------------------------------------------------------------------
+
+enum ConfigDispatch {
+    Handled(CliOutput),
+    Unsupported(String),
+    NotConfig,
+}
+
+fn is_supported_config_command(args: &[String]) -> bool {
+    let parsed = parse_config_args(args, "gcloud config");
+    if parsed.unsupported.is_some() {
+        return false;
+    }
+    let flags_ok = |allow_all: bool, allow_activate: bool, allow_new_name: bool| {
+        (!parsed.all || allow_all)
+            && (!parsed.saw_activate_flag || allow_activate)
+            && (parsed.new_name.is_none() || allow_new_name)
+    };
+    let config_fmt_ok = |fmt: Option<&str>| match fmt {
+        None | Some("json") | Some("yaml") => true,
+        Some(s) => matches!(
+            parse_config_list_format(Some(s)),
+            Some(ConfigListFormat::Value(_))
+        ),
+    };
+    match parsed.words.as_slice() {
+        ["config", "set", _, _] | ["config", "unset", _] => flags_ok(false, false, false),
+        ["config", "configurations", "list"] => {
+            flags_ok(false, false, false) && config_fmt_ok(parsed.flags.format.as_deref())
+        }
+        ["config", "configurations", "create", _] => flags_ok(false, true, false),
+        ["config", "configurations", "activate", _] => flags_ok(false, false, false),
+        ["config", "configurations", "describe", _] => {
+            flags_ok(true, false, false) && config_fmt_ok(parsed.flags.format.as_deref())
+        }
+        ["config", "configurations", "rename", _] => flags_ok(false, false, true),
+        ["config", "configurations", "delete", rest @ ..] if !rest.is_empty() => {
+            flags_ok(false, false, false)
+        }
+        _ => false,
+    }
+}
+
+struct ConfigArgs<'a> {
+    words: Vec<&'a str>,
+    flags: GlobalFlags,
+    all: bool,
+    activate: bool,
+    saw_activate_flag: bool,
+    new_name: Option<&'a str>,
+    unsupported: Option<String>,
+}
+
+fn parse_config_args<'a>(args: &'a [String], cmd_label: &str) -> ConfigArgs<'a> {
+    let mut out = ConfigArgs {
+        words: Vec::new(),
+        flags: GlobalFlags::default(),
+        all: false,
+        activate: true,
+        saw_activate_flag: false,
+        new_name: None,
+        unsupported: None,
+    };
+    let mut iter = args.iter().map(String::as_str);
+    let mut after_double_dash = false;
+    while let Some(arg) = iter.next() {
+        if after_double_dash {
+            out.words.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        let negative_val = matches!(out.words.as_slice(), ["config", "set", _])
+            && arg.as_bytes().first() == Some(&b'-')
+            && arg.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        if !arg.starts_with('-') || arg == "-" || negative_val {
+            out.words.push(arg);
+            continue;
+        }
+        let (key, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let mut take_val = |slot: &mut Option<String>, name: &str| -> bool {
+            let Some(v) = inline.or_else(|| iter.next()) else {
+                out.unsupported = Some(format!("flag '{name}' for '{cmd_label}'"));
+                return false;
+            };
+            if slot.is_some() {
+                out.unsupported = Some(format!("duplicate flag '{name}' for '{cmd_label}'"));
+                return false;
+            }
+            *slot = Some(v.to_string());
+            true
+        };
+        match key {
+            "--project" => {
+                if !take_val(&mut out.flags.project, "--project") {
+                    break;
+                }
+            }
+            "--account" => {
+                if !take_val(&mut out.flags.account, "--account") {
+                    break;
+                }
+            }
+            "--billing-project" => {
+                if !take_val(&mut out.flags.billing_project, "--billing-project") {
+                    break;
+                }
+            }
+            "--configuration" => {
+                if !take_val(&mut out.flags.configuration, "--configuration") {
+                    break;
+                }
+            }
+            "--format" => {
+                if !take_val(&mut out.flags.format, "--format") {
+                    break;
+                }
+            }
+            "--quiet" | "-q" if inline.is_none() => out.flags.quiet = true,
+            "--all" if inline.is_none() => out.all = true,
+            "--activate" if inline.is_none() => {
+                out.activate = true;
+                out.saw_activate_flag = true;
+            }
+            "--no-activate" if inline.is_none() => {
+                out.activate = false;
+                out.saw_activate_flag = true;
+            }
+            "--new-name" => {
+                let Some(v) = inline.or_else(|| iter.next()) else {
+                    out.unsupported = Some(format!("flag '--new-name' for '{cmd_label}'"));
+                    break;
+                };
+                if out.new_name.is_some() {
+                    out.unsupported =
+                        Some(format!("duplicate flag '--new-name' for '{cmd_label}'"));
+                    break;
+                }
+                out.new_name = Some(v);
+            }
+            other => {
+                let safe = sanitize_token(other);
+                out.unsupported = Some(format!("flag '{safe}' for '{cmd_label}'"));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn gcloud_error(cmd_path: &str, code: i32, msg: &str) -> CliOutput {
+    crate::google::local(
+        code,
+        String::new(),
+        format!("ERROR: (gcloud.{cmd_path}) {msg}\n"),
+    )
+}
+
+fn config_active_override(
+    flags: &GlobalFlags,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> Option<String> {
+    if let Some(ref c) = flags.configuration {
+        if !c.is_empty() {
+            return Some(c.clone());
+        }
+    }
+    env_lookup(vars, temp, "CLOUDSDK_ACTIVE_CONFIG_NAME").filter(|s| !s.is_empty())
+}
+
+fn env_override_warning(
+    section: &str,
+    prop: &str,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> String {
+    let env_name = format!(
+        "CLOUDSDK_{}_{}",
+        section.to_ascii_uppercase().replace('-', "_"),
+        prop.to_ascii_uppercase().replace('-', "_")
+    );
+    if let Some(val) = env_lookup(vars, temp, &env_name).filter(|s| !s.is_empty()) {
+        let sensitive = matches!(
+            prop,
+            "client_secret"
+                | "password"
+                | "api_key"
+                | "gs_xml_secret_access_key"
+                | "access_token"
+                | "refresh_token"
+                | "private_key"
+        );
+        let shown = if sensitive {
+            "<redacted>".to_string()
+        } else {
+            ipc::redact_secrets(&val)
+        };
+        format!(
+            "WARNING: Property [{prop}] is overridden by environment setting [{env_name}={shown}]\n"
+        )
+    } else {
+        String::new()
+    }
+}
+
+fn try_run_config(
+    prog: &str,
+    args: &[String],
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+    env: &Env<'_>,
+) -> ConfigDispatch {
+    // Locate the first non-flag word without skipping global flag values.
+    let mut first_word = None;
+    let mut second_word = None;
+    let mut third_word = None;
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if arg == "--help" || arg == "-h" {
+            return ConfigDispatch::Unsupported(format!("flag '{arg}'"));
+        }
+        if arg.starts_with('-') {
+            if !arg.contains('=')
+                && matches!(
+                    arg,
+                    "--project"
+                        | "--account"
+                        | "--configuration"
+                        | "--format"
+                        | "--billing-project"
+                        | "--new-name"
+                )
+            {
+                iter.next();
+            }
+            continue;
+        }
+        if first_word.is_none() {
+            first_word = Some(arg);
+        } else if second_word.is_none() {
+            second_word = Some(arg);
+        } else if third_word.is_none() {
+            third_word = Some(arg);
+            break;
+        }
+    }
+    if first_word != Some("config") {
+        return ConfigDispatch::NotConfig;
+    }
+    let Some(sub) = second_word else {
+        return ConfigDispatch::Unsupported("command 'gcloud config'".into());
+    };
+    let cmd_label = match (sub, third_word) {
+        ("configurations", Some(csub)) => format!("gcloud config configurations {csub}"),
+        ("configurations", None) => "gcloud config configurations".to_string(),
+        _ => format!("gcloud config {sub}"),
+    };
+    let parsed = parse_config_args(args, &cmd_label);
+    if let Some(reason) = parsed.unsupported {
+        return ConfigDispatch::Unsupported(reason);
+    }
+
+    let check_unused =
+        |allow_all: bool, allow_activate: bool, allow_new_name: bool| -> Option<String> {
+            if parsed.all && !allow_all {
+                return Some(format!("flag '--all' for '{cmd_label}'"));
+            }
+            if parsed.saw_activate_flag && !allow_activate {
+                return Some(format!("flag '--activate' for '{cmd_label}'"));
+            }
+            if parsed.new_name.is_some() && !allow_new_name {
+                return Some(format!("flag '--new-name' for '{cmd_label}'"));
+            }
+            None
+        };
+
+    match parsed.words.as_slice() {
+        ["config", verb @ ("get" | "get-value"), rest @ ..] => {
+            if let Some(r) = check_unused(false, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let [raw_key] = rest else {
+                if rest.is_empty() {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        &format!("config.{verb}"),
+                        2,
+                        "argument SECTION/PROPERTY: Must be specified.",
+                    ));
+                }
+                return ConfigDispatch::Unsupported(format!(
+                    "extra arguments for 'gcloud config {verb}'"
+                ));
+            };
+            if let Some(fmt) = parsed.flags.format.as_deref() {
+                if !matches!(fmt, "json" | "value(.)") {
+                    let safe = sanitize_token(fmt);
+                    return ConfigDispatch::Unsupported(format!(
+                        "format '--format={safe}' for 'gcloud config {verb}'"
+                    ));
+                }
+            }
+            // Validate --configuration / CLOUDSDK_ACTIVE_CONFIG_NAME syntax before loading.
+            if let Some(ref c) = parsed.flags.configuration {
+                if !config_write::is_valid_config_name(c, true) {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        &format!("config.{verb}"),
+                        1,
+                        &config_write::ConfigError::InvalidName(c.clone()).to_string(),
+                    ));
+                }
+            }
+            if let Some(c) = env_lookup(vars, temp, "CLOUDSDK_ACTIVE_CONFIG_NAME") {
+                if !c.is_empty() && !config_write::is_valid_config_name(&c, true) {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        &format!("config.{verb}"),
+                        1,
+                        &config_write::ConfigError::InvalidName(c).to_string(),
+                    ));
+                }
+            }
+            let (section, prop) = match parse_property_string_strict(raw_key) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        &format!("config.{verb}"),
+                        1,
+                        &msg,
+                    ));
+                }
+            };
+            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+                return ConfigDispatch::Unsupported(
+                    "configuration override or invalid config file".into(),
+                );
+            };
+            match run_config_get_value(&cfg, verb, section, prop, parsed.flags.format.as_deref()) {
+                Ok(out) => ConfigDispatch::Handled(out),
+                Err(reason) => ConfigDispatch::Unsupported(reason),
+            }
+        }
+        ["config", "list", rest @ ..] if rest.len() <= 1 => {
+            if let Some(r) = check_unused(true, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let fmt = match parse_config_list_format(parsed.flags.format.as_deref()) {
+                Some(f) => f,
+                None => {
+                    let safe = sanitize_token(parsed.flags.format.as_deref().unwrap_or(""));
+                    return ConfigDispatch::Unsupported(format!(
+                        "format '--format={safe}' for 'gcloud config list'"
+                    ));
+                }
+            };
+            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+                return ConfigDispatch::Unsupported(
+                    "configuration override or invalid config file".into(),
+                );
+            };
+            match run_config_list(&cfg, rest.first().copied(), parsed.all, fmt) {
+                Ok(out) => ConfigDispatch::Handled(out),
+                Err(reason) => ConfigDispatch::Unsupported(reason),
+            }
+        }
+        ["config", "set", rest @ ..] => {
+            if let Some(r) = check_unused(false, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let [raw_prop, value] = rest else {
+                let msg = if rest.is_empty() {
+                    "argument SECTION/PROPERTY: Must be specified."
+                } else if rest.len() == 1 {
+                    "argument VALUE: Must be specified."
+                } else {
+                    return ConfigDispatch::Unsupported(
+                        "extra arguments for 'gcloud config set'".into(),
+                    );
+                };
+                return ConfigDispatch::Handled(gcloud_error("config.set", 2, msg));
+            };
+            let (section, prop) = match parse_property_string_strict(raw_prop) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.set",
+                        1,
+                        "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY",
+                    ));
+                }
+            };
+            let spec = match config_write::validate_property_value(&section, &prop, value) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ConfigDispatch::Handled(gcloud_error("config.set", 1, &e.to_string()));
+                }
+            };
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            let active_override = config_active_override(&parsed.flags, vars, temp);
+            if let Err(e) = config_write::set_property(
+                &config_dir,
+                active_override.as_deref(),
+                spec.section,
+                spec.name,
+                value,
+            ) {
+                return ConfigDispatch::Handled(gcloud_error("config.set", 1, &e.to_string()));
+            }
+            let mut stderr = env_override_warning(spec.section, spec.name, vars, temp);
+            stderr.push_str(&format!(
+                "Updated property [{}/{}].\n",
+                spec.section, spec.name
+            ));
+            ConfigDispatch::Handled(crate::google::local(0, String::new(), stderr))
+        }
+        ["config", "unset", rest @ ..] => {
+            if let Some(r) = check_unused(false, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let [raw_prop] = rest else {
+                if rest.is_empty() {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.unset",
+                        2,
+                        "argument SECTION/PROPERTY: Must be specified.",
+                    ));
+                }
+                return ConfigDispatch::Unsupported(
+                    "extra arguments for 'gcloud config unset'".into(),
+                );
+            };
+            let (section, prop) = match parse_property_string_strict(raw_prop) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.unset",
+                        1,
+                        "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY",
+                    ));
+                }
+            };
+            let spec = match config_write::find_property(&section, &prop) {
+                Ok(s) => s,
+                Err(e) => {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.unset",
+                        1,
+                        &e.to_string(),
+                    ));
+                }
+            };
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            let active_override = config_active_override(&parsed.flags, vars, temp);
+            if let Err(e) = config_write::unset_property(
+                &config_dir,
+                active_override.as_deref(),
+                spec.section,
+                spec.name,
+            ) {
+                return ConfigDispatch::Handled(gcloud_error("config.unset", 1, &e.to_string()));
+            }
+            let mut stderr = env_override_warning(spec.section, spec.name, vars, temp);
+            stderr.push_str(&format!(
+                "Unset property [{}/{}].\n",
+                spec.section, spec.name
+            ));
+            ConfigDispatch::Handled(crate::google::local(0, String::new(), stderr))
+        }
+        ["config", "configurations", "list"] => {
+            if let Some(r) = check_unused(false, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            let active_override = config_active_override(&parsed.flags, vars, temp);
+            let cfgs =
+                match config_write::list_configurations(&config_dir, active_override.as_deref()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return ConfigDispatch::Handled(gcloud_error(
+                            "config.configurations.list",
+                            1,
+                            &e.to_string(),
+                        ));
+                    }
+                };
+            match render_configurations_list(&cfgs, parsed.flags.format.as_deref()) {
+                Ok(stdout) => {
+                    ConfigDispatch::Handled(crate::google::local(0, stdout, String::new()))
+                }
+                Err(reason) => ConfigDispatch::Unsupported(reason),
+            }
+        }
+        ["config", "configurations", "create", rest @ ..] => {
+            if let Some(r) = check_unused(false, true, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let [name] = rest else {
+                if rest.is_empty() {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.configurations.create",
+                        2,
+                        "argument CONFIGURATION_NAME: Must be specified.",
+                    ));
+                }
+                return ConfigDispatch::Unsupported(
+                    "extra arguments for 'gcloud config configurations create'".into(),
+                );
+            };
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            if let Err(e) = config_write::create_configuration(&config_dir, name, parsed.activate) {
+                return ConfigDispatch::Handled(gcloud_error(
+                    "config.configurations.create",
+                    1,
+                    &e.to_string(),
+                ));
+            }
+            let mut stderr = format!("Created [{name}].\n");
+            if parsed.activate {
+                stderr.push_str(&format!("Activated [{name}].\n"));
+            } else {
+                stderr.push_str(&format!(
+                    "To use this configuration, activate it by running:\n  $ gcloud config configurations activate {name}\n\n"
+                ));
+            }
+            ConfigDispatch::Handled(crate::google::local(0, String::new(), stderr))
+        }
+        ["config", "configurations", "activate", rest @ ..] => {
+            if let Some(r) = check_unused(false, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let [name] = rest else {
+                if rest.is_empty() {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.configurations.activate",
+                        2,
+                        "argument CONFIGURATION_NAME: Must be specified.",
+                    ));
+                }
+                return ConfigDispatch::Unsupported(
+                    "extra arguments for 'gcloud config configurations activate'".into(),
+                );
+            };
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            if let Err(e) = config_write::activate_configuration(&config_dir, name) {
+                return ConfigDispatch::Handled(gcloud_error(
+                    "config.configurations.activate",
+                    1,
+                    &e.to_string(),
+                ));
+            }
+            ConfigDispatch::Handled(crate::google::local(
+                0,
+                String::new(),
+                format!("Activated [{name}].\n"),
+            ))
+        }
+        ["config", "configurations", "describe", rest @ ..] => {
+            if let Some(r) = check_unused(true, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let [name] = rest else {
+                if rest.is_empty() {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.configurations.describe",
+                        2,
+                        "argument CONFIGURATION_NAME: Must be specified.",
+                    ));
+                }
+                return ConfigDispatch::Unsupported(
+                    "extra arguments for 'gcloud config configurations describe'".into(),
+                );
+            };
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            let active_override = config_active_override(&parsed.flags, vars, temp);
+            let cfg = match config_write::describe_configuration(
+                &config_dir,
+                active_override.as_deref(),
+                name,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.configurations.describe",
+                        1,
+                        &e.to_string(),
+                    ));
+                }
+            };
+            match render_configuration_describe(&cfg, parsed.all, parsed.flags.format.as_deref()) {
+                Ok(stdout) => {
+                    ConfigDispatch::Handled(crate::google::local(0, stdout, String::new()))
+                }
+                Err(reason) => ConfigDispatch::Unsupported(reason),
+            }
+        }
+        ["config", "configurations", "rename", rest @ ..] => {
+            if let Some(r) = check_unused(false, false, true) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            let [old_name] = rest else {
+                if rest.is_empty() {
+                    return ConfigDispatch::Handled(gcloud_error(
+                        "config.configurations.rename",
+                        2,
+                        "argument CONFIGURATION_NAME: Must be specified.",
+                    ));
+                }
+                return ConfigDispatch::Unsupported(
+                    "extra arguments for 'gcloud config configurations rename'".into(),
+                );
+            };
+            let Some(new_name) = parsed.new_name else {
+                return ConfigDispatch::Handled(gcloud_error(
+                    "config.configurations.rename",
+                    2,
+                    "argument --new-name: Must be specified.",
+                ));
+            };
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            let active_override = config_active_override(&parsed.flags, vars, temp);
+            if let Err(e) = config_write::rename_configuration(
+                &config_dir,
+                active_override.as_deref(),
+                old_name,
+                new_name,
+            ) {
+                return ConfigDispatch::Handled(gcloud_error(
+                    "config.configurations.rename",
+                    1,
+                    &e.to_string(),
+                ));
+            }
+            ConfigDispatch::Handled(crate::google::local(
+                0,
+                String::new(),
+                format!("Renamed [{old_name}] to be [{new_name}].\n"),
+            ))
+        }
+        ["config", "configurations", "delete", rest @ ..] => {
+            if let Some(r) = check_unused(false, false, false) {
+                return ConfigDispatch::Unsupported(r);
+            }
+            if rest.is_empty() {
+                return ConfigDispatch::Handled(gcloud_error(
+                    "config.configurations.delete",
+                    2,
+                    "argument CONFIGURATION_NAMES [CONFIGURATION_NAMES ...]: Must be specified.",
+                ));
+            }
+            let Some(config_dir) =
+                resolve_config_dir(vars, temp).and_then(|p| std::path::absolute(p).ok())
+            else {
+                return ConfigDispatch::Unsupported(
+                    "configuration directory (HOME/CLOUDSDK_CONFIG not set)".into(),
+                );
+            };
+            let active_override = config_active_override(&parsed.flags, vars, temp);
+            if let Err(e) =
+                config_write::check_delete_active(&config_dir, active_override.as_deref(), rest)
+            {
+                return ConfigDispatch::Handled(gcloud_error(
+                    "config.configurations.delete",
+                    1,
+                    &e.to_string(),
+                ));
+            }
+            let mut stderr = String::from("The following configurations will be deleted:\n");
+            for name in rest {
+                stderr.push_str(&format!(" - {name}\n"));
+            }
+            let disable_prompts = parsed.flags.quiet
+                || env
+                    .nonempty("CLOUDSDK_CORE_DISABLE_PROMPTS")
+                    .is_some_and(|v| {
+                        matches!(
+                            v.to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "y" | "on"
+                        )
+                    })
+                || load_effective_config(prog, &parsed.flags, vars, temp)
+                    .and_then(|c| c.property("core", "disable_prompts").map(str::to_owned))
+                    .is_some_and(|v| {
+                        matches!(
+                            v.to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "y" | "on"
+                        )
+                    });
+            if !disable_prompts && !prompt_continue_delete(&mut stderr) {
+                stderr.push_str("ERROR: (gcloud.config.configurations.delete) Aborted by user.\n");
+                return ConfigDispatch::Handled(crate::google::local(1, String::new(), stderr));
+            }
+            match config_write::delete_configurations(&config_dir, active_override.as_deref(), rest)
+            {
+                Ok(deleted) => {
+                    for name in deleted {
+                        stderr.push_str(&format!("Deleted [{name}].\n"));
+                    }
+                    ConfigDispatch::Handled(crate::google::local(0, String::new(), stderr))
+                }
+                Err(e) => {
+                    stderr.push_str(&format!(
+                        "ERROR: (gcloud.config.configurations.delete) {e}\n"
+                    ));
+                    ConfigDispatch::Handled(crate::google::local(1, String::new(), stderr))
+                }
+            }
+        }
+        _ => ConfigDispatch::Unsupported(format!("command '{cmd_label}'")),
+    }
+}
+
+/// Interactive/piped yes/no confirmation matching SDK `console_io.PromptContinue(default=True)`.
+fn prompt_continue_delete(stderr: &mut String) -> bool {
+    use std::io::{BufRead, Write};
+    let interactive = sys::isatty(0) && sys::isatty(2);
+    if interactive {
+        let mut err = std::io::stderr();
+        let _ = err.write_all(stderr.as_bytes());
+        stderr.clear();
+        let _ = err.write_all(b"Do you want to continue (Y/n)?  ");
+        let _ = err.flush();
+    } else {
+        stderr.push_str("Do you want to continue (Y/n)?  ");
+    }
+    let stdin = std::io::stdin();
+    let mut handle = stdin.lock();
+    let mut line = String::new();
+    let accepted = loop {
+        line.clear();
+        match handle.read_line(&mut line) {
+            Ok(0) => break true, // EOF -> default True
+            Ok(_) => {
+                let ans = line.trim().to_ascii_lowercase();
+                if ans.is_empty() || matches!(ans.as_str(), "y" | "yes") {
+                    break true;
+                }
+                if matches!(ans.as_str(), "n" | "no") {
+                    break false;
+                }
+                if interactive {
+                    let mut err = std::io::stderr();
+                    let _ = err.write_all(b"Please enter 'y' or 'n':  ");
+                    let _ = err.flush();
+                } else {
+                    stderr.push_str("Please enter 'y' or 'n':  ");
+                }
+            }
+            Err(_) => break true,
+        }
+    };
+    if interactive {
+        let mut err = std::io::stderr();
+        let _ = err.write_all(b"\n");
+        let _ = err.flush();
+    } else {
+        stderr.push('\n');
+    }
+    accepted
+}
+
+fn parse_property_string_strict(raw: &str) -> Result<(String, String), String> {
+    if raw.is_empty() {
+        return Err("Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into());
+    }
+    if let Some((sec, prop)) = raw.split_once('/') {
+        if prop.is_empty() {
+            if !sec.is_empty() {
+                return Err(
+                    "Invalid value for [property]: You cannot call get on a SECTION/. Did you mean `gcloud config list SECTION`?"
+                        .into(),
+                );
+            }
+            return Err(
+                "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
+            );
+        }
+        let sec_l = if sec.is_empty() {
+            "core".to_string()
+        } else {
+            sec.to_ascii_lowercase()
+        };
+        Ok((sec_l, prop.to_ascii_lowercase()))
+    } else {
+        Ok(("core".to_string(), raw.to_ascii_lowercase()))
+    }
+}
 
 fn parse_property_string(raw: &str) -> Option<(String, String)> {
     if raw.is_empty() {
@@ -970,10 +2177,11 @@ fn parse_property_string(raw: &str) -> Option<(String, String)> {
 
 fn run_config_get_value(
     cfg: &LoadedConfig,
+    verb: &str,
     section: String,
     prop: String,
-    json_format: bool,
-) -> Option<CliOutput> {
+    fmt: Option<&str>,
+) -> Result<CliOutput, String> {
     let found_val = cfg
         .props
         .get(&section)
@@ -982,9 +2190,10 @@ fn run_config_get_value(
         .cloned()
         .or_else(|| builtin_default_property(&section, &prop).map(|s| s.to_string()));
 
-    // If not set and not a known property, fall back to real gcloud for exact validation error
-    if found_val.is_none() && !is_known_property(&section, &prop) {
-        return None;
+    if found_val.is_none() {
+        if let Err(e) = config_write::find_property(&section, &prop) {
+            return Ok(gcloud_error(&format!("config.{verb}"), 1, &e.to_string()));
+        }
     }
 
     let mut stderr = String::new();
@@ -998,7 +2207,7 @@ fn run_config_get_value(
     let mut stdout = String::new();
     match found_val {
         Some(v) => {
-            if json_format {
+            if fmt == Some("json") {
                 ipc::write_json_str(&v, &mut stdout);
                 stdout.push('\n');
             } else {
@@ -1011,7 +2220,7 @@ fn run_config_get_value(
         }
     }
 
-    Some(crate::google::local(0, stdout, stderr))
+    Ok(crate::google::local(0, stdout, stderr))
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +2230,7 @@ fn run_config_get_value(
 enum ConfigListFormat {
     Ini,
     Json,
+    Yaml,
     Value(Vec<String>),
 }
 
@@ -1028,6 +2238,7 @@ fn parse_config_list_format(fmt: Option<&str>) -> Option<ConfigListFormat> {
     match fmt {
         None => Some(ConfigListFormat::Ini),
         Some("json") => Some(ConfigListFormat::Json),
+        Some("yaml") => Some(ConfigListFormat::Yaml),
         Some(s) => {
             let inner = s.strip_prefix("value(")?.strip_suffix(')')?;
             if inner.is_empty() {
@@ -1047,64 +2258,140 @@ fn parse_config_list_format(fmt: Option<&str>) -> Option<ConfigListFormat> {
     }
 }
 
+fn yaml_scalar(s: &str, out: &mut String) -> Option<()> {
+    let quoted = s.is_empty()
+        || matches!(
+            s,
+            "true"
+                | "True"
+                | "TRUE"
+                | "false"
+                | "False"
+                | "FALSE"
+                | "null"
+                | "Null"
+                | "NULL"
+                | "~"
+                | "-"
+                | "?"
+                | "="
+        )
+        || s.trim() != s
+        || s.parse::<f64>().is_ok()
+        || s.starts_with([
+            '#', '*', '!', '&', '{', '[', '@', '%', ']', '}', ',', '|', '>', '"', '\'', '`',
+        ])
+        || s.starts_with("- ")
+        || s.starts_with("? ")
+        || s.starts_with("---")
+        || s.starts_with("...")
+        || s.ends_with(':')
+        || s.contains(": ")
+        || s.contains(" #");
+    if quoted {
+        out.push('\'');
+        out.push_str(&s.replace('\'', "''"));
+        out.push('\'');
+    } else {
+        out.push_str(s);
+    }
+    Some(())
+}
+
 fn run_config_list(
     cfg: &LoadedConfig,
     key: Option<&str>,
+    all: bool,
     fmt: ConfigListFormat,
-) -> Option<CliOutput> {
+) -> Result<CliOutput, String> {
     // Build filtered display structure: BTreeMap<section, BTreeMap<prop, Option<val>>>
-    // `None` value represents an explicitly requested unset property (`prop (unset)`).
+    // `None` value represents an unset property (`prop (unset)`).
     let mut display: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
 
     if let Some(arg) = key {
         if let Some(sec_only) = arg.strip_suffix('/') {
             let sec = sec_only.to_ascii_lowercase();
             if sec.is_empty() || sec.contains('/') {
-                return None;
+                return Ok(gcloud_error(
+                    "config.list",
+                    1,
+                    &format!("Section \"{sec}\" does not exist."),
+                ));
             }
-            if !KNOWN_SECTIONS_UPPER
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&sec))
-                && !cfg.props.contains_key(&sec)
-            {
-                return None;
+            let spec = config_write::find_section(&sec);
+            if spec.is_none() && !cfg.props.contains_key(&sec) {
+                return Ok(gcloud_error(
+                    "config.list",
+                    1,
+                    &format!("Section \"{sec}\" does not exist."),
+                ));
+            }
+            let mut m = BTreeMap::new();
+            if all {
+                if let Some(s) = spec {
+                    for prop in s.visible_properties() {
+                        m.insert(prop.to_string(), None);
+                    }
+                }
             }
             if let Some(entries) = cfg.props.get(&sec) {
-                let mut m = BTreeMap::new();
                 for (k, v) in entries {
                     if !v.is_empty() {
                         m.insert(k.clone(), Some(v.clone()));
                     }
                 }
-                if !m.is_empty() {
-                    display.insert(sec, m);
-                }
+            }
+            if !m.is_empty() {
+                display.insert(sec, m);
             }
         } else {
-            let (sec, prop) = parse_property_string(arg)?;
+            if all {
+                return Ok(gcloud_error(
+                    "config.list",
+                    1,
+                    "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.",
+                ));
+            }
+            let (sec, prop) = match parse_property_string_strict(arg) {
+                Ok(p) => p,
+                Err(msg) => return Ok(gcloud_error("config.list", 1, &msg)),
+            };
             let val = cfg
                 .props
                 .get(&sec)
                 .and_then(|s| s.get(&prop))
                 .filter(|v| !v.is_empty())
                 .cloned();
-            if val.is_none() && !is_known_property(&sec, &prop) {
-                return None;
+            if val.is_none() {
+                if let Err(e) = config_write::find_property(&sec, &prop) {
+                    return Ok(gcloud_error("config.list", 1, &e.to_string()));
+                }
             }
             let mut m = BTreeMap::new();
             m.insert(prop, val);
             display.insert(sec, m);
         }
     } else {
+        if all {
+            for s in config_write::visible_sections() {
+                let mut m = BTreeMap::new();
+                for prop in s.visible_properties() {
+                    m.insert(prop.to_string(), None);
+                }
+                if !m.is_empty() {
+                    display.insert(s.name.to_string(), m);
+                }
+            }
+        }
         for (sec, entries) in &cfg.props {
-            let mut m = BTreeMap::new();
+            let m = display.entry(sec.clone()).or_default();
             for (k, v) in entries {
                 if !v.is_empty() {
                     m.insert(k.clone(), Some(v.clone()));
                 }
             }
-            if !m.is_empty() {
-                display.insert(sec.clone(), m);
+            if m.is_empty() {
+                display.remove(sec);
             }
         }
     }
@@ -1139,21 +2426,15 @@ fn run_config_list(
             ));
         }
         ConfigListFormat::Json => {
-            let mut root_entries = Vec::with_capacity(display.len());
-            for (sec, entries) in &display {
-                let mut sec_entries = Vec::with_capacity(entries.len());
-                for (k, v_opt) in entries {
-                    let jv = match v_opt {
-                        Some(v) => Json::Str(v.clone()),
-                        None => Json::Null,
-                    };
-                    sec_entries.push((k.clone(), jv));
-                }
-                root_entries.push((sec.clone(), Json::Object(sec_entries)));
-            }
-            let root = Json::Object(root_entries);
+            let root = display_map_to_json(&display);
             write_json_pretty(&root, 0, &mut stdout);
             stdout.push('\n');
+        }
+        ConfigListFormat::Yaml => {
+            let root = display_map_to_json(&display);
+            if crate::google::render_yaml_with(&root, &mut stdout, yaml_scalar).is_none() {
+                return Err("format '--format=yaml' for 'gcloud config list'".into());
+            }
         }
         ConfigListFormat::Value(fields) => {
             let mut vals: Vec<&str> = Vec::with_capacity(fields.len());
@@ -1178,7 +2459,239 @@ fn run_config_list(
         }
     }
 
-    Some(crate::google::local(0, stdout, stderr))
+    Ok(crate::google::local(0, stdout, stderr))
+}
+
+fn display_map_to_json(display: &BTreeMap<String, BTreeMap<String, Option<String>>>) -> Json {
+    let mut root_entries = Vec::with_capacity(display.len());
+    for (sec, entries) in display {
+        let mut sec_entries = Vec::with_capacity(entries.len());
+        for (k, v_opt) in entries {
+            let jv = match v_opt {
+                Some(v) => Json::Str(v.clone()),
+                None => Json::Null,
+            };
+            sec_entries.push((k.clone(), jv));
+        }
+        root_entries.push((sec.clone(), Json::Object(sec_entries)));
+    }
+    Json::Object(root_entries)
+}
+
+fn named_config_to_json(cfg: &config_write::NamedConfig, include_unset: bool) -> Json {
+    let mut props_map: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
+    if include_unset {
+        for s in config_write::visible_sections() {
+            let mut m = BTreeMap::new();
+            for prop in s.visible_properties() {
+                m.insert(prop.to_string(), None);
+            }
+            if !m.is_empty() {
+                props_map.insert(s.name.to_string(), m);
+            }
+        }
+    }
+    for (sec, entries) in &cfg.properties {
+        let m = props_map.entry(sec.clone()).or_default();
+        for (k, v) in entries {
+            m.insert(k.clone(), Some(v.clone()));
+        }
+    }
+    Json::Object(vec![
+        ("is_active".into(), Json::Bool(cfg.is_active)),
+        ("name".into(), Json::Str(cfg.name.clone())),
+        ("properties".into(), display_map_to_json(&props_map)),
+    ])
+}
+
+fn extract_config_field(cfg: &config_write::NamedConfig, field: &str) -> String {
+    match field {
+        "name" => cfg.name.clone(),
+        "is_active" => if cfg.is_active { "True" } else { "False" }.to_string(),
+        _ => {
+            if let Some(rest) = field.strip_prefix("properties.") {
+                if let Some((sec, prop)) = rest.split_once('.') {
+                    return cfg
+                        .properties
+                        .get(sec)
+                        .and_then(|s| s.get(prop))
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            String::new()
+        }
+    }
+}
+
+fn format_table(rows: &[Vec<String>]) -> String {
+    let Some(first) = rows.first() else {
+        return String::new();
+    };
+    let mut widths = vec![0usize; first.len()];
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            let cw: usize = cell.chars().map(crate::editor::char_width).sum();
+            *w = (*w).max(cw);
+        }
+    }
+    let mut out = String::new();
+    for row in rows {
+        let start = out.len();
+        for (i, cell) in row.iter().enumerate() {
+            out.push_str(cell);
+            if i + 1 < row.len() {
+                let cw: usize = cell.chars().map(crate::editor::char_width).sum();
+                let pad = widths[i].saturating_sub(cw) + 2;
+                out.extend(std::iter::repeat_n(' ', pad));
+            }
+        }
+        let trimmed = out[start..].trim_end_matches(' ').len();
+        out.truncate(start + trimmed);
+        out.push('\n');
+    }
+    out
+}
+
+fn render_configurations_list(
+    cfgs: &[config_write::NamedConfig],
+    fmt: Option<&str>,
+) -> Result<String, String> {
+    match fmt {
+        None => {
+            let show_universe = cfgs.iter().any(|c| {
+                c.properties
+                    .get("core")
+                    .and_then(|m| m.get("universe_domain"))
+                    .is_some_and(|v| !v.is_empty() && v != "googleapis.com")
+            });
+            let mut rows = Vec::with_capacity(cfgs.len() + 1);
+            if show_universe {
+                rows.push(vec![
+                    "NAME".into(),
+                    "IS_ACTIVE".into(),
+                    "ACCOUNT".into(),
+                    "PROJECT".into(),
+                    "UNIVERSE_DOMAIN".into(),
+                    "COMPUTE_DEFAULT_ZONE".into(),
+                    "COMPUTE_DEFAULT_REGION".into(),
+                ]);
+            } else {
+                rows.push(vec![
+                    "NAME".into(),
+                    "IS_ACTIVE".into(),
+                    "ACCOUNT".into(),
+                    "PROJECT".into(),
+                    "COMPUTE_DEFAULT_ZONE".into(),
+                    "COMPUTE_DEFAULT_REGION".into(),
+                ]);
+            }
+            for c in cfgs {
+                let get = |s: &str, p: &str| {
+                    c.properties
+                        .get(s)
+                        .and_then(|m| m.get(p))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let mut row = vec![
+                    c.name.clone(),
+                    if c.is_active { "True" } else { "False" }.into(),
+                    get("core", "account"),
+                    get("core", "project"),
+                ];
+                if show_universe {
+                    row.push(get("core", "universe_domain"));
+                }
+                row.push(get("compute", "zone"));
+                row.push(get("compute", "region"));
+                rows.push(row);
+            }
+            Ok(format_table(&rows))
+        }
+        Some("json") => {
+            let arr = Json::Array(
+                cfgs.iter()
+                    .map(|c| named_config_to_json(c, false))
+                    .collect(),
+            );
+            let mut out = String::new();
+            write_json_pretty(&arr, 0, &mut out);
+            out.push('\n');
+            Ok(out)
+        }
+        Some("yaml") => {
+            let mut out = String::new();
+            for (i, c) in cfgs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str("---\n");
+                }
+                let doc = named_config_to_json(c, false);
+                if crate::google::render_yaml_with(&doc, &mut out, yaml_scalar).is_none() {
+                    return Err(
+                        "format '--format=yaml' for 'gcloud config configurations list'".into(),
+                    );
+                }
+            }
+            Ok(out)
+        }
+        Some(s) => {
+            if let Some(ConfigListFormat::Value(fields)) = parse_config_list_format(Some(s)) {
+                let mut out = String::new();
+                for c in cfgs {
+                    let vals: Vec<String> =
+                        fields.iter().map(|f| extract_config_field(c, f)).collect();
+                    out.push_str(&vals.join("\t"));
+                    out.push('\n');
+                }
+                Ok(out)
+            } else {
+                let safe = sanitize_token(s);
+                Err(format!(
+                    "format '--format={safe}' for 'gcloud config configurations list'"
+                ))
+            }
+        }
+    }
+}
+
+fn render_configuration_describe(
+    cfg: &config_write::NamedConfig,
+    all: bool,
+    fmt: Option<&str>,
+) -> Result<String, String> {
+    let doc = named_config_to_json(cfg, all);
+    match fmt {
+        None | Some("yaml") => {
+            let mut out = String::new();
+            if crate::google::render_yaml_with(&doc, &mut out, yaml_scalar).is_none() {
+                return Err(
+                    "format '--format=yaml' for 'gcloud config configurations describe'".into(),
+                );
+            }
+            Ok(out)
+        }
+        Some("json") => {
+            let mut out = String::new();
+            write_json_pretty(&doc, 0, &mut out);
+            out.push('\n');
+            Ok(out)
+        }
+        Some(s) => {
+            if let Some(ConfigListFormat::Value(fields)) = parse_config_list_format(Some(s)) {
+                let vals: Vec<String> = fields
+                    .iter()
+                    .map(|f| extract_config_field(cfg, f))
+                    .collect();
+                Ok(format!("{}\n", vals.join("\t")))
+            } else {
+                let safe = sanitize_token(s);
+                Err(format!(
+                    "format '--format={safe}' for 'gcloud config configurations describe'"
+                ))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1952,27 +3465,41 @@ mod tests {
         let s = config_file_signature(&config, "default");
         std::fs::write(config.join("credentials.db"), b"changed").unwrap();
         assert_ne!(s, config_file_signature(&config, "default"));
+        let strict = [("RUSH_TOOL_STRICT".to_string(), "1".to_string())];
         for invalid in ["../foo", "bad/name", "bad name", ".", "UPPER", "--account"] {
-            assert!(get(
-                &[
-                    "gcloud",
-                    "config",
-                    "get",
-                    "project",
-                    "--configuration",
-                    invalid
-                ],
-                &[]
-            )
-            .is_none());
-            assert!(get(
-                &get_project,
-                &[("CLOUDSDK_ACTIVE_CONFIG_NAME".into(), invalid.into())]
-            )
-            .is_none());
+            assert_eq!(
+                get(
+                    &[
+                        "gcloud",
+                        "config",
+                        "get",
+                        "project",
+                        "--configuration",
+                        invalid
+                    ],
+                    &[]
+                )
+                .unwrap()
+                .status,
+                1
+            );
+            assert_eq!(
+                get(
+                    &get_project,
+                    &[("CLOUDSDK_ACTIVE_CONFIG_NAME".into(), invalid.into())]
+                )
+                .unwrap()
+                .status,
+                1
+            );
         }
         for key in ["project/", "/", "/name", "", "section/prop/extra"] {
-            assert!(get(&["gcloud", "config", "get-value", key], &[]).is_none());
+            assert_eq!(
+                get(&["gcloud", "config", "get-value", key], &[])
+                    .unwrap()
+                    .status,
+                1
+            );
         }
         for name in [
             "auth/credential_file_override",
@@ -1983,18 +3510,40 @@ mod tests {
             assert!(String::from_utf8(o.stdout).unwrap().contains("null"));
         }
         for key in ["no_such_key", "no_such_section/", "/", "a/b/"] {
-            assert!(get(&["gcloud", "config", "list", key], &[]).is_none());
+            assert_eq!(
+                get(&["gcloud", "config", "list", key], &[]).unwrap().status,
+                1
+            );
         }
         for fmt in ["value()", "value(a,b!)", "value(a,,b)", "json(f)"] {
-            assert!(get(&["gcloud", "config", "list", "--format", fmt], &[]).is_none());
+            assert_eq!(
+                get(&["gcloud", "config", "list", "--format", fmt], &[])
+                    .unwrap()
+                    .status,
+                3
+            );
+            assert!(get(&["gcloud", "config", "list", "--format", fmt], &strict).is_none());
         }
+        assert_eq!(
+            get(
+                &get_project,
+                &[("CLOUDSDK_CORE_PROJECT".into(), String::new())]
+            )
+            .unwrap()
+            .status,
+            3
+        );
         assert!(get(
             &get_project,
-            &[("CLOUDSDK_CORE_PROJECT".into(), String::new())]
+            &[
+                ("CLOUDSDK_CORE_PROJECT".into(), String::new()),
+                ("RUSH_TOOL_STRICT".into(), "1".into())
+            ]
         )
         .is_none());
         std::fs::write(&active, "[core]\nproject=\n").unwrap();
-        assert!(get(&get_project, &[]).is_none());
+        assert_eq!(get(&get_project, &[]).unwrap().status, 3);
+        assert!(get(&get_project, &strict).is_none());
         std::fs::write(&active, "[core]\nproject=p\n").unwrap();
         for (key, value) in [
             ("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "custom"),
@@ -2056,7 +3605,9 @@ mod tests {
             ("HOME", tmp.to_str().unwrap()),
         ]);
 
-        // Basic fallbacks
+        let strict = [("RUSH_TOOL_STRICT".to_string(), "1".to_string())];
+
+        // Basic bypasses and unsupported exit-3 / strict-None behavior
         assert!(try_run_gcloud(&[], &vars, &[]).is_none());
         assert!(try_run_gcloud(&sv(&["other", "config", "list"]), &vars, &[]).is_none());
         assert!(try_run_gcloud(
@@ -2065,22 +3616,23 @@ mod tests {
             &[("RUSH_EXTERNAL".into(), "1".into())]
         )
         .is_none());
-        assert!(try_run_gcloud(&sv(&["gcloud"]), &vars, &[]).is_none());
-        assert!(try_run_gcloud(&sv(&["gcloud", "unknown"]), &vars, &[]).is_none());
-        assert!(try_run_gcloud(
-            &sv(&["gcloud", "config", "set", "project", "x"]),
-            &vars,
-            &[]
-        )
-        .is_none());
-        assert!(try_run_gcloud(&sv(&["gcloud", "auth", "login"]), &vars, &[]).is_none());
-        assert!(try_run_gcloud(
-            &sv(&["gcloud", "container", "clusters", "create"]),
-            &vars,
-            &[]
-        )
-        .is_none());
-        assert!(try_run_gcloud(&sv(&["gcloud", "storage", "cp", "a", "b"]), &vars, &[]).is_none());
+        for unsup in [
+            &["gcloud"][..],
+            &["gcloud", "unknown"][..],
+            &["gcloud", "auth", "login"][..],
+            &["gcloud", "container", "clusters", "create"][..],
+            &["gcloud", "storage", "cp", "a", "b"][..],
+        ] {
+            assert_eq!(
+                try_run_gcloud(&sv(unsup), &vars, &[]).unwrap().status,
+                3,
+                "{unsup:?}"
+            );
+            assert!(
+                try_run_gcloud(&sv(unsup), &vars, &strict).is_none(),
+                "{unsup:?}"
+            );
+        }
 
         // config get-value & config get with all global flag forms
         let r = try_run_gcloud(
@@ -2137,13 +3689,17 @@ mod tests {
         .expect("known unset");
         assert_eq!(r.status, 0);
         assert_eq!(String::from_utf8_lossy(&r.stdout), "");
-        // Unknown property falls back
-        assert!(try_run_gcloud(
-            &sv(&["gcloud", "config", "get-value", "bogus/prop"]),
-            &vars,
-            &[]
-        )
-        .is_none());
+        // Unknown property reports SDK error (exit 1)
+        assert_eq!(
+            try_run_gcloud(
+                &sv(&["gcloud", "config", "get-value", "bogus/prop"]),
+                &vars,
+                &[]
+            )
+            .unwrap()
+            .status,
+            1
+        );
 
         // Exercise is_known_property across sections
         for (sec, prop, expect) in [
@@ -2333,34 +3889,19 @@ mod tests {
             &[],
         );
 
-        // API arg validation fallbacks (missing --format=json or unknown flags)
-        assert!(try_run_gcloud(
-            &sv(&["gcloud", "container", "clusters", "list"]),
-            &vars,
-            &[]
-        )
-        .is_none());
-        assert!(try_run_gcloud(
-            &sv(&[
+        // API arg validation fallbacks (exit 3 without original, None under RUSH_TOOL_STRICT=1)
+        for api_bad in [
+            &["gcloud", "container", "clusters", "list"][..],
+            &[
                 "gcloud",
                 "container",
                 "clusters",
                 "list",
                 "--format=json",
-                "--bogus"
-            ]),
-            &vars,
-            &[]
-        )
-        .is_none());
-        assert!(try_run_gcloud(
-            &sv(&["gcloud", "container", "node-pools", "list", "--format=json"]),
-            &vars,
-            &[]
-        )
-        .is_none());
-        assert!(try_run_gcloud(
-            &sv(&[
+                "--bogus",
+            ][..],
+            &["gcloud", "container", "node-pools", "list", "--format=json"][..],
+            &[
                 "gcloud",
                 "container",
                 "node-pools",
@@ -2368,25 +3909,27 @@ mod tests {
                 "--cluster",
                 "c1",
                 "--format=json",
-                "--bogus"
-            ]),
-            &vars,
-            &[]
-        )
-        .is_none());
-        assert!(try_run_gcloud(
-            &sv(&[
+                "--bogus",
+            ][..],
+            &[
                 "gcloud",
                 "storage",
                 "buckets",
                 "list",
                 "--format=json",
-                "--bogus"
-            ]),
-            &vars,
-            &[]
-        )
-        .is_none());
+                "--bogus",
+            ][..],
+        ] {
+            assert_eq!(
+                try_run_gcloud(&sv(api_bad), &vars, &[]).unwrap().status,
+                3,
+                "{api_bad:?}"
+            );
+            assert!(
+                try_run_gcloud(&sv(api_bad), &vars, &strict).is_none(),
+                "{api_bad:?}"
+            );
+        }
 
         // push_common_api_fields directly
         let flags = GlobalFlags {
@@ -2490,11 +4033,35 @@ mod tests {
             &vars,
             &[],
         );
-        // Table-driven fallback matrix for unsupported/malformed gcloud CLI forms
+        // Newly native commands succeed without original gcloud.
+        assert_eq!(
+            try_run_gcloud(&sv(&["gcloud", "--version"]), &vars, &[])
+                .unwrap()
+                .status,
+            0
+        );
+        assert_eq!(
+            try_run_gcloud(
+                &sv(&["gcloud", "config", "list", "--format=yaml"]),
+                &vars,
+                &[]
+            )
+            .unwrap()
+            .status,
+            0
+        );
+        assert_eq!(
+            try_run_gcloud(&sv(&["gcloud", "config", "get-value"]), &vars, &[])
+                .unwrap()
+                .status,
+            2
+        );
+
+        // Table-driven matrix for unsupported gcloud CLI forms (exit 3 without original,
+        // None under RUSH_TOOL_STRICT=1).
         let fallback_cases: &[&[&str]] = &[
             &["gcloud"],
             &["gcloud", "--help"],
-            &["gcloud", "--version"],
             &[
                 "gcloud",
                 "compute",
@@ -2503,14 +4070,10 @@ mod tests {
                 "--format=unsupported",
             ],
             &["gcloud", "config"],
-            &["gcloud", "config", "set", "core/project", "p1"],
-            &["gcloud", "config", "get-value"],
             &["gcloud", "config", "get-value", "a", "b"],
             &["gcloud", "config", "get-value", "--unknown", "core/project"],
             &["gcloud", "config", "list", "--unknown"],
-            &["gcloud", "config", "list", "--format=yaml"],
             &["gcloud", "config", "configurations"],
-            &["gcloud", "config", "configurations", "activate", "default"],
             &["gcloud", "config", "configurations", "list", "--unknown"],
             &["gcloud", "container"],
             &["gcloud", "container", "clusters"],
@@ -2548,9 +4111,14 @@ mod tests {
             &["gcloud", "auth", "print-access-token", "--unknown"],
         ];
         for case in fallback_cases {
+            assert_eq!(
+                try_run_gcloud(&sv(case), &vars, &[]).unwrap().status,
+                3,
+                "expected exit 3 for gcloud {case:?}"
+            );
             assert!(
-                try_run_gcloud(&sv(case), &vars, &[]).is_none(),
-                "expected fallback None for gcloud {case:?}"
+                try_run_gcloud(&sv(case), &vars, &strict).is_none(),
+                "expected strict fallback None for gcloud {case:?}"
             );
         }
 
