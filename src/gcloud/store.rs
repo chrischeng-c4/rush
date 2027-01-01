@@ -754,7 +754,9 @@ impl AccountSnapshot {
     }
 }
 
-fn snapshot_legacy_dir(dir: &Path) -> Result<(bool, Vec<(String, Vec<u8>, u32)>), StoreError> {
+type LegacyDirSnapshot = (bool, Vec<(String, Vec<u8>, u32)>);
+
+fn snapshot_legacy_dir(dir: &Path) -> Result<LegacyDirSnapshot, StoreError> {
     match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, Vec::new())),
         Err(e) => {
