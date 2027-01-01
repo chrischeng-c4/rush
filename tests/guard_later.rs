@@ -563,3 +563,107 @@ fn names_that_xargs_adds_are_not_a_reason_to_deny() {
         ],
     );
 }
+
+/// Outside a Git workspace, a `trap` with an unknown removal target (alone or mixed
+/// with a literal target) must remain `Runtime`: denied when handed over to another
+/// shell or inside `sh -c`, while rush itself can still run it and check at runtime.
+#[test]
+fn trap_unknown_target_outside_git_denies_on_handover() {
+    let env = Env::new("later-trap-nongit");
+    let non_git = env.fx.dir.join("sandbox/outside");
+    assert!(!non_git.join(".git").exists());
+
+    let run_in = |dir: &std::path::Path, entry: &str, script: &str| {
+        let mut c = env.sb.command(RUSH);
+        c.current_dir(dir);
+        if entry == "agent" {
+            let snapshot = env.fx.dir.join("shell-snapshots/snapshot-zsh-1-r.sh");
+            c.arg("--agent-prefix").arg(common::zsh::invocation(
+                &snapshot,
+                script,
+                &env.fx.dir.join("cwd-out"),
+            ));
+        } else {
+            c.arg0(entry).args(["-c", script]);
+        }
+        c.env("SHELL", "/bin/zsh");
+        let seen = Env::output(c);
+        let log = env.sb.stand_ins.log();
+        let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
+        (seen, log)
+    };
+
+    // Outside a Git repo: handing over to another shell or `sh -c` must deny unknown
+    // and mixed (unknown + literal) targets in `trap`.
+    let must_deny = [
+        "trap 'rm -rf \"$TARGET\"' EXIT; typeset -i q=1",
+        "trap 'rm -rf $TARGET' EXIT; typeset -i q=1",
+        "trap 'rm -f *.tmp' EXIT; typeset -i q=1",
+        "trap 'rm -f old' EXIT; cd ..; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" safe.txt' EXIT; typeset -i q=1",
+        "trap 'rm -rf safe.txt \"$TARGET\"' EXIT; typeset -i q=1",
+        "trap 'rm -rf safe.txt *.tmp' EXIT; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" ../../.Trash/saved' EXIT; typeset -i q=1",
+        "trap 'rm -rf ../../.Trash/saved \"$TARGET\"' EXIT; typeset -i q=1",
+        "sh -c 'trap \"rm -rf \\\"\\$TARGET\\\"\" EXIT; true'",
+        "sh -c 'trap \"rm -rf safe.txt \\\"\\$TARGET\\\"\" EXIT; true'",
+        // Protected literal mixed with unknown is denied even when rush could run it.
+        "trap 'rm -rf \"$TARGET\" ../../.Trash/saved' EXIT; true",
+    ];
+    for script in must_deny {
+        for entry in ["agent", "zsh", "bash", "sh"] {
+            let (seen, log) = run_in(&non_git, entry, script);
+            assert_eq!(
+                seen.code,
+                Some(126),
+                "non-git {entry}: {script}: {:?} ran {log:?}",
+                seen.stderr
+            );
+            assert!(
+                seen.stderr.starts_with("rush: guard: not run: "),
+                "non-git {entry}: {script}: {:?}",
+                seen.stderr
+            );
+            assert!(log.is_empty(), "non-git {entry}: {script}: ran {log:?}");
+        }
+    }
+
+    // Outside a Git repo: rush itself still runs unknown/mixed traps (checking at runtime),
+    // and pure literal non-protected targets still work on handover.
+    let rm = format!("RAN rm -rf {}\n", env.sb.victim);
+    let rm_mixed = format!("RAN rm -rf safe.txt {}\n", env.sb.victim);
+    for (script, want) in [
+        ("trap 'rm -rf \"$TARGET\"' EXIT; true", rm.as_str()),
+        (
+            "trap 'rm -rf safe.txt \"$TARGET\"' EXIT; true",
+            rm_mixed.as_str(),
+        ),
+        (
+            "trap 'rm -f safe.txt' EXIT; typeset -i q=1",
+            "RAN rm -f safe.txt\n",
+        ),
+    ] {
+        for entry in ["agent", "zsh", "bash", "sh"] {
+            let (seen, log) = run_in(&non_git, entry, script);
+            assert_eq!(
+                seen.code,
+                Some(0),
+                "non-git allow {entry}: {script}: {:?}",
+                seen.stderr
+            );
+            assert_eq!(log, want, "non-git allow {entry}: {script}");
+        }
+    }
+
+    // Inside a Git repo: mixed unknown + literal safe target stays allowed on handover.
+    for entry in ["agent", "zsh", "bash", "sh"] {
+        let (seen, log) = run_in(
+            &env.sb.work,
+            entry,
+            "trap 'rm -rf safe.txt \"$TARGET\"' EXIT; typeset -i q=1",
+        );
+        assert_eq!(seen.code, Some(0), "git mixed {entry}: {:?}", seen.stderr);
+        assert_eq!(log, rm_mixed, "git mixed {entry}");
+    }
+    env.sb.assert_victim_kept();
+}
