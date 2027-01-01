@@ -1501,10 +1501,10 @@ impl LegacyDaemonGuard {
                         continue;
                     }
                     if let Some((pid, reply)) = fifo_queue.pop_front() {
-                        if write_fifo_reply_raw(&dir_bg, &reply, b"{\"ok\":true,\"wait_us\":0}\n") {
-                            if fifo_holders.insert(pid) {
-                                *gate_active += 1;
-                            }
+                        if write_fifo_reply_raw(&dir_bg, &reply, b"{\"ok\":true,\"wait_us\":0}\n")
+                            && fifo_holders.insert(pid)
+                        {
+                            *gate_active += 1;
                         }
                         continue;
                     }
