@@ -90,6 +90,36 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
 
 `gws` 也需要 client。兩者可以放在同一個 GCP 專案，但範圍不同，建議各用一個 client，並先確認驗證和使用者上限是否以專案計算。
 
+#### 桌面型 client 與 PKCE 下是否仍需 `client_secret`（2027-01-01 查核官方文件）
+
+- **官方文件結論：**
+  1. [OAuth 2.0 for Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app) 明確指出桌面應用程式屬於公開用戶端（public client），無法保密，要求在取得授權碼時一律使用 PKCE（S256）；在「Step 5: Exchange authorization code for refresh and access tokens」與「Refresh an access token」兩個端點參數表中，皆將 `client_secret` 標示為 **Optional**，官方範例 HTTP POST 請求亦省略 `client_secret`。
+  2. [Manage OAuth Clients](https://support.google.com/cloud/answer/6158849) 說明公開用戶端（原生應用程式）無法安全保存密鑰，且自 2025 年起新建 client 的 `client_secret` 只在建立當下可見一次，並明文禁止把 client secret 寫進程式碼或版本控制系統。
+  3. [Using OAuth 2.0 to Access Google APIs](https://developers.google.com/identity/protocols/oauth2) 提到建立已安裝應用程式憑證時仍會產生 `client_id` 與（某些情況下的）`client_secret`，並加註在桌面情境中該值不具機密性。
+  4. [OAuth API Verification FAQs](https://support.google.com/cloud/answer/9110914) 指出 OAuth 同意畫面、範圍審核與未驗證 app 的 100 名使用者上限皆以 **GCP 專案**為單位。因此 `gcloud` 與 `gws` 若放在同一個 Rustation 專案，會共用同意畫面、驗證狀態與 100 人上限。
+- **建立 Rustation client 後必須實測的風險：** 雖然官方文件將 `client_secret` 標示為 Optional，但 Google Cloud Console 建立 **Desktop app** 型態的 client 時仍會附帶產生一個 `client_secret`，且實務上 `https://oauth2.googleapis.com/token` 過去對附有 secret 的 Desktop client 在省略 `client_secret` 時曾回傳 `400 invalid_request ("client_secret is missing.")`。維護者建立完 Rustation 專案與桌面型 client 後，必須依 [Rustation OAuth client 建立指南](../gcloud-oauth-setup.md) 實測一次「純 PKCE、不送 `client_secret`」的授權碼換發與 refresh 流程；若 Google 實機仍強制要求 `client_secret`，因本專案不得將任何密鑰寫入 repo，需由維護者決定改採本機設定／`--client-id-file` 或其他方案。
+- **與原版 `gcloud`／ADC 函式庫的相容性：** 原版 SDK 594.0.1 使用的 `google.oauth2.credentials.Credentials.from_authorized_user_info` 檢查 `credentials.db` 與 `application_default_credentials.json` 必須存在 `"client_secret"` 鍵（值可為空字串 `""`）。Rush 在未配置 `client_secret` 時，憑證 JSON 會寫入 `"client_secret": ""`，送往 `token` 端點時則只在 `client_secret` 非空時才附加該欄位。
+- 維護者建立 Rustation 專案、同意畫面與桌面型 client 的逐步說明見 [docs/gcloud-oauth-setup.md](../gcloud-oauth-setup.md)。
+
+### 4.6 階段 1 工作 C：瀏覽器登入與共用 OAuth 流程
+
+範圍涵蓋 `gcloud auth login`、`gcloud auth application-default login` 的原生瀏覽器與無瀏覽器登入流程，以及與 `gws` 共用的 OAuth 基礎模組。
+
+- **共用 OAuth 模組（`src/google/oauth.rs`）：** 從 `src/google/workspace/login.rs` 抽出 PKCE（S256）、`state` 隨機產生、本機回環（`127.0.0.1` 與 `::1` 同埠監聽與回呼解析）、逾時與訊號取消（`SIGINT`/`SIGTERM`/`SIGHUP`）、URL query 編解碼、表單編碼（`application/x-www-form-urlencoded`）與 `base64_url`。`gws auth login` 改呼叫共用模組，行為與現有測試維持完全不變。
+- **OAuth client 集中位置：** Rush 自己的 `gcloud` client ID 集中定義在 `src/gcloud/login.rs` 的單一常數（`RUSH_OAUTH_CLIENT_ID`），目前留空待維護者建立 Rustation client 後填入。絕不使用 Google 原版 `gcloud` 的 client，亦不得將任何 `client_secret` 寫入程式碼庫。未設定 client 時（且未提供 `--client-id-file` 或測試覆寫），不送出網路請求也不修改本機狀態，而在 stderr 清楚說明原因與替代方式（提供 `--client-id-file`、使用 `auth activate-service-account` 或 `CLOUDSDK_AUTH_ACCESS_TOKEN`）。
+- **`gcloud auth login`：**
+  - 支援 `[ACCOUNT]`、`--brief`、`--force`、`--activate` / `--no-activate` / `--do-not-activate`、`--enable-gdrive-access`、`--update-adc`、`--add-quota-project-to-adc`、`--no-launch-browser`、`--no-browser`、`--remote-bootstrap=<URL>`、`--client-id-file=<FILE>`，以及全域 `--project`、`--account`、`--configuration`、`--quiet` / `-q`。`--cred-file`、`--login-config`、未知旗標或自訂代理／CA 依第 6 節於執行前交給原版（無原版時狀態 3）。
+  - 預設流程：監聽本機隨機回環埠、使用 PKCE（S256）與每次重新產生的 `state`，印出授權 URL 並於 macOS 嘗試開啟瀏覽器；收到單次有效回呼後立即關閉監聽器，向 `https://oauth2.googleapis.com/token` 換取 token，驗證 `cloud-platform` scope 與帳號 email（若有指定 `[ACCOUNT]` 須一致），再寫入原版相容的 `authorized_user` JSON（呼叫工作 B 的 `store::Store::save_credential` 與 `save_access_token`）並以工作 A 的 `config_write::set_property` 設定 `core/account`（以及指定時的 `core/project`）。若指定 `--update-adc`，另更新 `application_default_credentials.json`。
+  - 無瀏覽器流程：`--no-launch-browser` 不自動開啟瀏覽器，仍以本機回環監聽（並支援在終端機直接貼回包含 `code` 與 `state` 的回呼 URL，避免依賴僅限 Google 原版 client 的 `sdk.cloud.google.com/authcode.html`）；`--no-browser` 與 `--remote-bootstrap` 對照原版雙機輔助流程，由遠端印出帶 PKCE 與 `state` 的 bootstrap 指令、有瀏覽器端確認後完成授權並回傳重導 URL，原端核對 `state` 後完成換發。
+- **`gcloud auth application-default login`：**
+  - 支援 `[ACCOUNT]`、`--client-id-file=<FILE>`、`--scopes=<SCOPES>`、`--disable-quota-project`、`--no-launch-browser`、`--no-browser`、`--remote-bootstrap=<URL>` 與共用旗標。
+  - 預設請求 `openid`、`userinfo.email`、`cloud-platform`、`sqlservice.login`；若 `--scopes` 未包含 `cloud-platform` 則依原版拒絕。
+  - 只寫入 `<config_dir>/application_default_credentials.json`（權限 `0o600`、原子寫入），絕不寫入 `credentials.db`、不更新 `core/account`，確保 CLI 帳號與 ADC 兩套身分完全隔離。
+- **安全性與錯誤分類：**
+  - 取消、逾時、瀏覽器回傳 `error=`、`state` 不符、帳號不符、未同意 `cloud-platform`、換發失敗或網路錯誤時，不改動任何既有憑證或設定。
+  - 明確區分「未設定 OAuth client」、「登入被拒／憑證無效／取消／逾時」與「網路錯誤」，絕不回報為「不支援」。
+  - 授權碼、`code_verifier`、access token、refresh token、ID token 與 `client_secret` 絕不出現在記錄、trace、統計或錯誤訊息；token 請求只送往允許的 Google 主機（debug 測試經 `RUSH_GCLOUD_OAUTH_BASE` 指向本機回環位址）。
+
 ## 5. 架構
 
 1. **指令樹。** 由工具從固定版本的 SDK 產生指令、參數與說明的資料，連同版本和雜湊記錄下來。執行時不需要 SDK。放進執行檔前先量測大小與啟動成本；其他指令的啟動成本不得增加。
