@@ -552,13 +552,20 @@ fn cmd_status(settings_path: &Path) -> i32 {
         Some(snap) => {
             let snap_str = snap.to_string_lossy();
             match agent::grep_hash_check(&snap_str) {
-                Some((h, true)) => {
+                Some(agent::GrepHashStatus::Known(h, _)) => {
                     let _ = writeln!(out, "snapshot: {} ({h:#018x} known)", snap.display());
                 }
-                Some((h, false)) => {
+                Some(agent::GrepHashStatus::UnknownStrict(h)) => {
                     let _ = writeln!(
                         out,
-                        "snapshot: {} ({h:#018x} not known; run scripts/check-claude-snapshot.sh)",
+                        "snapshot: {} ({h:#018x} not known, strict candidate; run scripts/check-claude-snapshot.sh)",
+                        snap.display()
+                    );
+                }
+                Some(agent::GrepHashStatus::DiagnosticOnly(h)) => {
+                    let _ = writeln!(
+                        out,
+                        "snapshot: {} ({h:#018x} not known, diagnostic only; run scripts/check-claude-snapshot.sh)",
                         snap.display()
                     );
                 }
