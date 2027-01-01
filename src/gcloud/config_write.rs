@@ -6,6 +6,8 @@
 //! - `lib/googlecloudsdk/core/configurations/named_configs.py`
 //! - `lib/googlecloudsdk/core/configurations/properties_file.py`
 //! - `lib/googlecloudsdk/core/properties/parsers.py`
+//! - `lib/googlecloudsdk/core/properties/validators.py`
+//! - `lib/googlecloudsdk/core/properties/exceptions.py`
 //! - `lib/googlecloudsdk/core/properties/sections/*.py`
 
 use std::collections::BTreeMap;
