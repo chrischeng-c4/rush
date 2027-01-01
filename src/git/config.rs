@@ -138,6 +138,7 @@ pub struct GitConfig {
     pub has_grep_config: bool,
     pub has_branch_sort: bool,
     pub has_hooks_path: bool,
+    pub has_hook_config: bool,
     pub commit_gpgsign: bool,
     pub tag_gpgsign: bool,
     pub has_commit_template: bool,
@@ -631,6 +632,8 @@ impl GitConfig {
                 self.has_diff_config = true;
             } else if k.starts_with("filter.") {
                 self.has_filter_config = true;
+            } else if k.starts_with("hook.") {
+                self.has_hook_config = true;
             } else if k.starts_with("status.") {
                 self.has_status_config = true;
             } else if k.starts_with("grep.") {
@@ -1102,6 +1105,18 @@ bar
         assert!(all_cfg.log_show_signature);
         assert!(all_cfg.quote_path_false);
         assert!(all_cfg.has_hooks_path);
+        assert!(!all_cfg.has_hook_config);
+        for snippet in [
+            "[hook \"chk\"]\n\tevent = pre-push\n\tcommand = false\n",
+            "[hook.chk]\n\tevent = post-index-change\n\tcommand = true\n",
+            "[HOOK \"CHK\"]\n\tEVENT = post-checkout\n\tCOMMAND = true\n",
+            "[hook]\n\tevent = post-index-change\n\tcommand = true\n",
+        ] {
+            let mut hcfg = GitConfig::default();
+            hcfg.parse_str(snippet).unwrap();
+            hcfg.finalize();
+            assert!(hcfg.has_hook_config, "{snippet}");
+        }
         assert!(all_cfg.commit_gpgsign);
         assert!(all_cfg.tag_gpgsign);
         assert!(all_cfg.has_commit_template);

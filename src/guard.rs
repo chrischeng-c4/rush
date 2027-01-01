@@ -258,6 +258,17 @@ fn is_guarded(program: &str) -> bool {
         || SHELLS.contains(&program)
 }
 
+/// Programs that the guard restricts or inspects; `RUSTERM_AGENT_ARGS` never
+/// adds arguments to them.
+pub(crate) fn is_protected_name(program: &str) -> bool {
+    always_denied(program).is_some()
+        || is_remove(program)
+        || SHELLS.contains(&program)
+        || WRAPPERS.contains(&program)
+        || RUNNERS.contains(&program)
+        || OTHERS.contains(&program)
+}
+
 /// The words as a program gets them: rush leaves a NUL out when it starts one, and other
 /// shells end the word there.
 fn without_nul(words: Words) -> [Vec<Option<String>>; 2] {
