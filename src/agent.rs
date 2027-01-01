@@ -1538,7 +1538,20 @@ fn grep_diagnostic_hash(body: &[&str], home: &str) -> u64 {
     h
 }
 
-fn grep_hash_status(snapshot: &str) -> Option<(u64, Option<&'static KnownGrepVersion>)> {
+/// Result of inspecting a snapshot's `function grep` block for diagnostics.
+///
+/// Only `Known` and `UnknownStrict` come from a unique `function grep { ... }` that
+/// passed strict verification (`grep_function_hash`). `DiagnosticOnly` is computed
+/// strictly for operator visibility and must never be registered in `KNOWN_GREP_VERSIONS`
+/// or consulted for runtime routing.
+#[derive(Clone, Copy)]
+pub(crate) enum GrepHashStatus {
+    Known(u64, &'static KnownGrepVersion),
+    UnknownStrict(u64),
+    DiagnosticOnly(u64),
+}
+
+fn grep_hash_status(snapshot: &str) -> Option<GrepHashStatus> {
     let (data, _) = read_file(snapshot, false)?;
     let text = String::from_utf8_lossy(&data).into_owned();
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1554,15 +1567,20 @@ fn grep_hash_status(snapshot: &str) -> Option<(u64, Option<&'static KnownGrepVer
     let body = &lines[start..=start + len];
     if unique {
         if let Some(h) = grep_function_hash(body, &home) {
-            return Some((h, lookup_grep_version(h)));
+            return Some(match lookup_grep_version(h) {
+                Some(v) => GrepHashStatus::Known(h, v),
+                None => GrepHashStatus::UnknownStrict(h),
+            });
         }
     }
-    Some((grep_diagnostic_hash(body, &home), None))
+    Some(GrepHashStatus::DiagnosticOnly(grep_diagnostic_hash(
+        body, &home,
+    )))
 }
 
 /// Check a snapshot file's `function grep` hash against `KNOWN_GREP_VERSIONS`.
-pub(crate) fn grep_hash_check(snapshot: &str) -> Option<(u64, bool)> {
-    grep_hash_status(snapshot).map(|(h, ver)| (h, ver.is_some()))
+pub(crate) fn grep_hash_check(snapshot: &str) -> Option<GrepHashStatus> {
+    grep_hash_status(snapshot)
 }
 
 /// Locate the most recently modified `~/.claude/shell-snapshots/snapshot-zsh-*.sh`.
@@ -1590,15 +1608,31 @@ pub(crate) fn latest_claude_snapshot() -> Option<std::path::PathBuf> {
 }
 
 /// Prints the hash of the `function grep` of a snapshot: `rush --agent-grep-hash <snapshot>`.
-/// Add verified hashes and their versioned fixtures to `KNOWN_GREP_VERSIONS`.
+/// Only strict candidate hashes may be registered with versioned fixtures in `KNOWN_GREP_VERSIONS`.
 pub fn print_grep_hash(snapshot: &str) -> i32 {
     match grep_hash_status(snapshot) {
-        Some((h, ver)) => {
-            let status = match ver {
-                Some(v) => format!("known ({}, {})", v.version, v.fixture),
-                None => "function not known".to_string(),
-            };
-            sys::write_all(1, format!("{h:#018x} {status}\n").as_bytes());
+        Some(GrepHashStatus::Known(h, v)) => {
+            sys::write_all(
+                1,
+                format!("{h:#018x} known ({}, {})\n", v.version, v.fixture).as_bytes(),
+            );
+            0
+        }
+        Some(GrepHashStatus::UnknownStrict(h)) => {
+            sys::write_all(
+                1,
+                format!("{h:#018x} function not known: strict candidate\n").as_bytes(),
+            );
+            0
+        }
+        Some(GrepHashStatus::DiagnosticOnly(h)) => {
+            sys::write_all(
+                1,
+                format!(
+                    "{h:#018x} function not known: diagnostic only; not eligible for KNOWN_GREP_VERSIONS\n"
+                )
+                .as_bytes(),
+            );
             0
         }
         None => 1,

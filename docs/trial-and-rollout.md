@@ -79,8 +79,9 @@ When Claude Code updates, `~/.claude/shell-snapshots/snapshot-zsh-*.sh` may upda
 sh scripts/check-claude-snapshot.sh
 ```
 
-- **`known` (exit 0)**: `function grep` matches `GREP_FUNCTION_HASH`; in-process `grep` acceleration is active.
-- **`not known` (exit 1)**: `rush` safely falls back all `grep` calls to `zsh` (correctness preserved, speed reduced). Follow the printed `README.md` ("Claude Code 改版後") steps to update `tests/fixtures/claude_grep_function.txt`, update `GREP_FUNCTION_HASH` in `src/agent.rs`, and re-run `cargo test --test agent_prefix grep_function_of_claude_code`.
+- **`known` (exit 0)**: `function grep` matches a verified entry in `KNOWN_GREP_VERSIONS`; in-process `grep` acceleration is active.
+- **`function not known: strict candidate` (exit 1)**: `rush` safely falls back all `grep` calls to `zsh` (correctness preserved, speed reduced). The printed hash passed strict verification (`grep_function_hash`). Save the anonymized function to `tests/fixtures/claude_grep_function_v<version>.txt`, verify stdout/stderr/status/fallbacks in both `C` and `en_US.UTF-8` locales (including `cargo test --locked --test agent_prefix grep_function_of_claude_code`), then add a `KnownGrepVersion` entry (version, strict hash, fixture path, `opt_guard`) to `KNOWN_GREP_VERSIONS` in `src/agent.rs`.
+- **`function not known: diagnostic only; ...` (exit 1)**: `function grep` is duplicated or failed strict verification (`grep_function_hash`). This hash is for diagnostics only and **cannot** be added directly to `KNOWN_GREP_VERSIONS`. Check for duplicate definitions or update the strict verification rules in `src/agent.rs` first, then re-run `sh scripts/check-claude-snapshot.sh` to obtain a strict candidate hash.
 
 ## 5. Instant Rollback
 
