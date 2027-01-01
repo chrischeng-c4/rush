@@ -1874,7 +1874,7 @@ impl Shell {
 
     fn run_pipe_with_gate(&mut self, cmds: &[Command], first: Option<fusion::Group>) -> R {
         let prev_group = self.gate_group.clone();
-        let pipe_gate = if !self.interactive && self.pipe_gate_depth == 0 {
+        let mut pipe_gate = if !self.interactive && self.pipe_gate_depth == 0 {
             self.pipeline_heavy_tool(cmds).and_then(|tool| {
                 let ignore_held = self.gate_group.is_some();
                 let (grp, join) = self
@@ -1895,18 +1895,29 @@ impl Shell {
         } else {
             None
         };
+        let legacy_daemon = pipe_gate.as_ref().is_some_and(|g| !g.group_supported);
+        if legacy_daemon {
+            // An older protocol-2 daemon omits `"group":true` and cannot admit
+            // nested stages (such as `rush -c 'cargo ...'`) into a parent slot.
+            // Release the slot immediately and fall back to the pre-group
+            // per-stage behavior instead of holding a slot across stages.
+            drop(pipe_gate.take());
+            self.gate_group = None;
+        }
         if let Some(ref g) = pipe_gate {
             self.telem_gate_wait_us = self.telem_gate_wait_us.saturating_add(g.wait_us);
             self.pipe_gate_depth += 1;
             if let Some(fd) = g.uds_fd() {
                 self.internal_fds.push(fd);
             }
-            if g.group_supported {
-                if let Some(ref active) = g.active_group {
-                    self.gate_group = Some(format!("j:{active}"));
-                }
+            if let Some(ref active) = g.active_group {
+                self.gate_group = Some(format!("j:{active}"));
             }
-        } else if !self.interactive && self.pipe_gate_depth == 0 && crate::ipc::daemon_available() {
+        } else if !legacy_daemon
+            && !self.interactive
+            && self.pipe_gate_depth == 0
+            && crate::ipc::daemon_available()
+        {
             let already_coop = self
                 .gate_group
                 .as_deref()
@@ -3722,22 +3733,35 @@ impl Shell {
         }
         let mut gate_temp: Vec<(String, String)>;
         let pass_held = heavy_tool.is_some() && (gate_guard.is_some() || self.pipe_gate_depth > 0);
-        let child_group: Option<String> = if let Some(ref g) = gate_guard {
+        let (child_group, clear_group) = if let Some(ref g) = gate_guard {
             if g.group_supported {
-                g.active_group.as_ref().map(|active| format!("j:{active}"))
+                (
+                    g.active_group.as_ref().map(|active| format!("j:{active}")),
+                    false,
+                )
             } else {
-                None
+                // Legacy daemon: rely on `RUSH_GATE_HELD=1` and clear any
+                // inherited `RUSH_GATE_GROUP` so nested heavy commands do not
+                // ignore `RUSH_GATE_HELD=1` and re-queue on the legacy daemon.
+                let has_env_group = self.gate_group.is_some()
+                    || self
+                        .vars
+                        .get("RUSH_GATE_GROUP")
+                        .is_some_and(|v| v.exported && !v.val.is_empty());
+                (None, has_env_group)
             }
         } else {
-            self.gate_group.clone()
+            (self.gate_group.clone(), false)
         };
-        let eff_temp: &[(String, String)] = if pass_held || child_group.is_some() {
+        let eff_temp: &[(String, String)] = if pass_held || child_group.is_some() || clear_group {
             gate_temp = temp.to_vec();
             if pass_held {
                 gate_temp.push(("RUSH_GATE_HELD".to_string(), "1".to_string()));
             }
             if let Some(grp) = child_group {
                 gate_temp.push(("RUSH_GATE_GROUP".to_string(), grp));
+            } else if clear_group {
+                gate_temp.push(("RUSH_GATE_GROUP".to_string(), String::new()));
             }
             &gate_temp
         } else {
