@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::sys;
 
 static REPLY_SEQ: AtomicU64 = AtomicU64::new(1);
+static GATE_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+static GATE_GROUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
 // Minimal zero-dependency JSON value, parser, and serializer
@@ -1306,8 +1308,17 @@ fn send_dgram_nonblock(path: &Path, payload: &[u8]) {
 
 /// Return the canonical heavy tool name if `argv` invokes a gated heavy build/test tool.
 pub fn classify_heavy_tool(argv: &[String]) -> Option<&'static str> {
-    let prog = argv.first()?.rsplit('/').next()?;
-    match prog {
+    let prog = argv.first()?;
+    classify_heavy_tool_iter(prog, argv[1..].iter().map(String::as_str))
+}
+
+/// Zero-allocation heavy tool classification from a command name and argument iterator.
+pub fn classify_heavy_tool_iter<'a>(
+    prog: &str,
+    mut args: impl Iterator<Item = &'a str>,
+) -> Option<&'static str> {
+    let base = prog.rsplit('/').next()?;
+    match base {
         "cargo" => Some("cargo"),
         "rustc" => Some("rustc"),
         "tsc" => Some("tsc"),
@@ -1315,17 +1326,13 @@ pub fn classify_heavy_tool(argv: &[String]) -> Option<&'static str> {
         "xcodebuild" => Some("xcodebuild"),
         "swift" => Some("swift"),
         "go" => {
-            let sub = first_subcmd(&argv[1..])?;
-            if matches!(sub, "build" | "test") {
-                Some("go")
-            } else {
-                None
-            }
+            let sub = args.find(|a| !a.starts_with('-'))?;
+            matches!(sub, "build" | "test").then_some("go")
         }
         "npm" | "pnpm" | "yarn" | "bun" => {
-            let sub = first_subcmd(&argv[1..])?;
+            let sub = args.find(|a| !a.starts_with('-'))?;
             if matches!(sub, "run" | "test" | "build") {
-                match prog {
+                match base {
                     "npm" => Some("npm"),
                     "pnpm" => Some("pnpm"),
                     "yarn" => Some("yarn"),
@@ -1339,18 +1346,47 @@ pub fn classify_heavy_tool(argv: &[String]) -> Option<&'static str> {
     }
 }
 
-fn first_subcmd(args: &[String]) -> Option<&str> {
-    for a in args {
-        if !a.starts_with('-') {
-            return Some(a.as_str());
-        }
+/// Generate a process- and monotonic-time-unique gate group token.
+pub fn new_gate_group_id() -> String {
+    let pid = unsafe { libc::getpid() } as u32;
+    let seq = GATE_GROUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = mono_ns();
+    format!("{pid}-{ts:x}-{seq}")
+}
+
+/// Parse `RUSH_GATE_GROUP` into `(cooperative_group, join_only_group)`.
+/// - `"j:<id>"` -> `(None, Some(id))`
+/// - `"p:<id>"` -> `(Some(id), None)`
+/// - `"p:<id>,<anc>"` -> `(Some(id), Some(anc))`
+pub fn parse_gate_group_env(val: &str) -> (Option<&str>, Option<&str>) {
+    if let Some(id) = val.strip_prefix("j:") {
+        return (None, (!id.is_empty()).then_some(id));
     }
-    None
+    if let Some(rest) = val.strip_prefix("p:") {
+        if let Some((grp, anc)) = rest.split_once(',') {
+            return (
+                (!grp.is_empty()).then_some(grp),
+                (!anc.is_empty()).then_some(anc),
+            );
+        }
+        return ((!rest.is_empty()).then_some(rest), None);
+    }
+    (None, None)
+}
+
+/// Cheap local check whether a trusted daemon runtime directory appears active
+/// or mid-handover. Performs no RPC.
+pub fn daemon_available() -> bool {
+    let dir = daemon_dir(None);
+    trusted_daemon_dir(&dir)
+        && (dir.join("rpc.sock").exists()
+            || dir.join("rpc.fifo").exists()
+            || dir.join("upgrading").exists())
 }
 
 enum GateTransport {
     Uds(i32),
-    Fifo { dir: PathBuf, pid: u32 },
+    Fifo { dir: PathBuf, pid: u32, lease: u64 },
 }
 
 /// RAII handle holding a gate slot over either an `FD_CLOEXEC` `rpc.sock`
@@ -1358,6 +1394,8 @@ enum GateTransport {
 pub struct GateGuard {
     transport: GateTransport,
     pub wait_us: u64,
+    pub active_group: Option<String>,
+    pub group_supported: bool,
 }
 
 impl Drop for GateGuard {
@@ -1369,7 +1407,7 @@ impl Drop for GateGuard {
                     *fd = -1;
                 }
             }
-            GateTransport::Fifo { dir, pid } => {
+            GateTransport::Fifo { dir, pid, lease } => {
                 if !trusted_daemon_dir(dir) {
                     return;
                 }
@@ -1380,7 +1418,8 @@ impl Drop for GateGuard {
                     0,
                 );
                 if fd >= 0 {
-                    let msg = format!("{{\"op\":\"gate_release\",\"pid\":{pid}}}\n");
+                    let msg =
+                        format!("{{\"op\":\"gate_release\",\"pid\":{pid},\"lease\":{lease}}}\n");
                     let _ =
                         unsafe { libc::write(fd, msg.as_ptr() as *const libc::c_void, msg.len()) };
                     sys::close(fd);
@@ -1394,15 +1433,26 @@ impl Drop for GateGuard {
 /// Tries `rpc.sock` first, then automatically falls back to `rpc.fifo` (Seatbelt-safe).
 /// Fail-open: returns `None` if interactive, already holding a gate (`RUSH_GATE_HELD=1`),
 /// or if neither transport is available.
+#[allow(dead_code)]
 pub fn acquire_gate(tool: &str) -> Option<GateGuard> {
-    if (sys::isatty(0) && sys::isatty(1)) || gate_held() {
+    acquire_gate_with_group(tool, None, None, false)
+}
+
+/// Acquire a concurrency gate slot with optional daemon-tracked group/join tokens.
+pub fn acquire_gate_with_group(
+    tool: &str,
+    group: Option<&str>,
+    join: Option<&str>,
+    ignore_held_env: bool,
+) -> Option<GateGuard> {
+    if (sys::isatty(0) && sys::isatty(1)) || (!ignore_held_env && gate_held()) {
         return None;
     }
     let dir = daemon_dir(None);
     if !trusted_daemon_dir(&dir) {
         return None;
     }
-    across_switch(&dir, || try_gate(tool, &dir))
+    across_switch(&dir, || try_gate(tool, &dir, group, join))
 }
 
 /// Tries `attempt` again for up to 6 s while it fails and a daemon hands over to the next.
@@ -1462,16 +1512,30 @@ fn upgrade_in_progress(dir: &Path) -> bool {
 /// Content of `upgrading`: the daemon that holds the switch, or the time between two.
 pub(crate) const MARKER_PID: &str = "pid ";
 pub(crate) const MARKER_HANDOFF: &str = "handoff";
-fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
+fn try_gate(
+    tool: &str,
+    dir: &Path,
+    group: Option<&str>,
+    join: Option<&str>,
+) -> Option<GateGuard> {
     let pid = unsafe { libc::getpid() } as u32;
+    let lease = GATE_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
     let sid = session_id();
-    let req = Json::Object(vec![
+    let mut fields = vec![
         ("op".into(), Json::Str("gate_acquire".into())),
         ("pid".into(), Json::Int(pid as i64)),
+        ("lease".into(), Json::Int(lease as i64)),
         ("session_id".into(), Json::Str(sid)),
         ("tool".into(), Json::Str(tool.into())),
         ("weight".into(), Json::Int(1)),
-    ]);
+    ];
+    if let Some(g) = group {
+        fields.push(("group".into(), Json::Str(g.into())));
+    }
+    if let Some(j) = join {
+        fields.push(("join".into(), Json::Str(j.into())));
+    }
+    let req = Json::Object(fields);
 
     // 1. Try UDS primary transport
     let sock_path = dir.join("rpc.sock");
@@ -1499,9 +1563,13 @@ fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
             return None;
         }
         let wait_us = resp.get_u64("wait_us").unwrap_or(0);
+        let group_supported = resp.get_bool("group") == Some(true);
+        let active_group = resp.get_str("active_group").map(str::to_owned);
         return Some(GateGuard {
             transport: GateTransport::Uds(fd),
             wait_us,
+            active_group,
+            group_supported,
         });
     }
 
@@ -1511,12 +1579,17 @@ fn try_gate(tool: &str, dir: &Path) -> Option<GateGuard> {
         return None;
     }
     let wait_us = resp.get_u64("wait_us").unwrap_or(0);
+    let group_supported = resp.get_bool("group") == Some(true);
+    let active_group = resp.get_str("active_group").map(str::to_owned);
     Some(GateGuard {
         transport: GateTransport::Fifo {
             dir: dir.to_owned(),
             pid,
+            lease,
         },
         wait_us,
+        active_group,
+        group_supported,
     })
 }
 
@@ -2228,16 +2301,28 @@ mod tests {
             let _g1 = GateGuard {
                 transport: GateTransport::Uds(sp[0]),
                 wait_us: 0,
+                active_group: None,
+                group_supported: false,
             };
             let _g2 = GateGuard {
                 transport: GateTransport::Fifo {
                     dir: dir.clone(),
                     pid: 123,
+                    lease: 1,
                 },
                 wait_us: 0,
+                active_group: Some("g1".into()),
+                group_supported: true,
             };
         }
         sys::close(sp[1]);
+
+        assert_eq!(parse_gate_group_env("j:abc"), (None, Some("abc")));
+        assert_eq!(parse_gate_group_env("p:abc"), (Some("abc"), None));
+        assert_eq!(parse_gate_group_env("p:abc,def"), (Some("abc"), Some("def")));
+        assert_eq!(parse_gate_group_env("bad"), (None, None));
+        assert_eq!(parse_gate_group_env("j:"), (None, None));
+        assert!(!new_gate_group_id().is_empty());
 
         // `send_dgram_nonblock` fallback to `telem.fifo`
         let tfifo = dir.join("telem.fifo");
