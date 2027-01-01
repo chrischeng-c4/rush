@@ -16,7 +16,7 @@ pub fn run_daemon(_args: &[String]) -> i32 {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, VecDeque};
     use std::fs::OpenOptions;
     use std::io::Write as IoWrite;
     use std::os::unix::fs::OpenOptionsExt;
@@ -154,6 +154,7 @@ mod imp {
         holding_gate: bool,
         queued_gate: bool,
         gate_enqueued_ns: u64,
+        gate_group: Option<String>,
         /// A request of this connection was taken from `read_buf`.
         served: bool,
     }
@@ -165,8 +166,33 @@ mod imp {
                 holding_gate: false,
                 queued_gate: false,
                 gate_enqueued_ns: 0,
+                gate_group: None,
                 served: false,
             }
+        }
+    }
+
+    struct FifoGateWaiter {
+        pid: u32,
+        lease: u64,
+        reply_name: String,
+        enqueued_ns: u64,
+        group: Option<String>,
+    }
+
+    fn is_gate_group(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+
+    fn format_gate_ok(wait_us: u64, active_group: Option<&str>) -> String {
+        match active_group {
+            Some(g) => {
+                format!("{{\"ok\":true,\"wait_us\":{wait_us},\"group\":true,\"active_group\":\"{g}\"}}\n")
+            }
+            None => format!("{{\"ok\":true,\"wait_us\":{wait_us},\"group\":true}}\n"),
         }
     }
 
@@ -369,9 +395,10 @@ mod imp {
         estimated_saved_cpu_us: u64,
         gate_limit: usize,
         gate_active: usize,
+        gate_groups: HashMap<String, usize>,
         gate_queue: VecDeque<i32>,
-        fifo_gate_holders: HashSet<u32>,
-        fifo_gate_queue: VecDeque<(u32, String, u64)>,
+        fifo_gate_holders: HashMap<(u32, u64), Option<String>>,
+        fifo_gate_queue: VecDeque<FifoGateWaiter>,
         total_gate_wait_us: u64,
         sessions: HashMap<String, SessionStats>,
         forms: HashMap<(String, String), FormStats>, // (form, route) -> stats
@@ -429,8 +456,9 @@ mod imp {
                 estimated_saved_cpu_us: 0,
                 gate_limit: gate_limit.max(1),
                 gate_active: 0,
+                gate_groups: HashMap::new(),
                 gate_queue: VecDeque::new(),
-                fifo_gate_holders: HashSet::new(),
+                fifo_gate_holders: HashMap::new(),
                 fifo_gate_queue: VecDeque::new(),
                 total_gate_wait_us: 0,
                 sessions: HashMap::new(),
@@ -944,19 +972,60 @@ mod imp {
                 }
                 self.finalize_cmd(cmd, end_ts, cpu_us, 0);
             }
-            self.release_fifo_gate(pid);
+            self.release_fifo_gate(pid, None);
         }
 
-        fn release_fifo_gate(&mut self, pid: u32) {
-            let mut changed = false;
-            if self.fifo_gate_holders.remove(&pid) {
-                self.gate_active = self.gate_active.saturating_sub(1);
-                changed = true;
+        fn release_gate_slot(&mut self, group: Option<String>) {
+            match group {
+                Some(g) => {
+                    if let Some(cnt) = self.gate_groups.get_mut(&g) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            self.gate_groups.remove(&g);
+                            self.gate_active = self.gate_active.saturating_sub(1);
+                        }
+                    }
+                }
+                None => {
+                    self.gate_active = self.gate_active.saturating_sub(1);
+                }
             }
-            let before = self.fifo_gate_queue.len();
-            self.fifo_gate_queue.retain(|(p, _, _)| *p != pid);
-            if self.fifo_gate_queue.len() != before {
-                changed = true;
+        }
+
+        fn release_fifo_gate(&mut self, pid: u32, lease: Option<u64>) {
+            let mut changed = false;
+            match lease {
+                Some(l) => {
+                    if let Some(group) = self.fifo_gate_holders.remove(&(pid, l)) {
+                        self.release_gate_slot(group);
+                        changed = true;
+                    }
+                    let before = self.fifo_gate_queue.len();
+                    self.fifo_gate_queue
+                        .retain(|w| !(w.pid == pid && w.lease == l));
+                    if self.fifo_gate_queue.len() != before {
+                        changed = true;
+                    }
+                }
+                None => {
+                    let keys: Vec<(u32, u64)> = self
+                        .fifo_gate_holders
+                        .keys()
+                        .copied()
+                        .filter(|(p, _)| *p == pid)
+                        .collect();
+                    for k in keys {
+                        if let Some(group) = self.fifo_gate_holders.remove(&k) {
+                            self.release_gate_slot(group);
+                            changed = true;
+                        }
+                    }
+                    let before = self.fifo_gate_queue.len();
+                    self.fifo_gate_queue.retain(|w| w.pid != pid);
+                    if self.fifo_gate_queue.len() != before {
+                        changed = true;
+                    }
+                }
             }
             if changed {
                 self.dirty = true;
@@ -1038,6 +1107,75 @@ mod imp {
             self.dirty = true;
         }
 
+        fn wake_group_waiters(&mut self, group: &str) {
+            let mut keep_uds = VecDeque::with_capacity(self.gate_queue.len());
+            let mut match_uds = Vec::new();
+            while let Some(fd) = self.gate_queue.pop_front() {
+                let matches = self
+                    .clients
+                    .get(&fd)
+                    .is_some_and(|c| c.queued_gate && c.gate_group.as_deref() == Some(group));
+                if matches {
+                    match_uds.push(fd);
+                } else {
+                    keep_uds.push_back(fd);
+                }
+            }
+            self.gate_queue = keep_uds;
+
+            for fd in match_uds {
+                let Some(client) = self.clients.get_mut(&fd) else {
+                    continue;
+                };
+                if !client.queued_gate {
+                    continue;
+                }
+                client.queued_gate = false;
+                let wait_us = ipc::mono_ns().saturating_sub(client.gate_enqueued_ns) / 1000;
+                let resp = format_gate_ok(wait_us, Some(group));
+                if sys::write_all(fd, resp.as_bytes()) {
+                    client.holding_gate = true;
+                    *self.gate_groups.entry(group.to_string()).or_insert(0) += 1;
+                    self.total_gate_wait_us = self.total_gate_wait_us.saturating_add(wait_us);
+                    self.dirty = true;
+                } else {
+                    self.clients.remove(&fd);
+                    sys::close(fd);
+                }
+            }
+
+            let mut keep_fifo = VecDeque::with_capacity(self.fifo_gate_queue.len());
+            let mut match_fifo = Vec::new();
+            while let Some(w) = self.fifo_gate_queue.pop_front() {
+                if w.group.as_deref() == Some(group) {
+                    match_fifo.push(w);
+                } else {
+                    keep_fifo.push_back(w);
+                }
+            }
+            self.fifo_gate_queue = keep_fifo;
+
+            for w in match_fifo {
+                if unsafe { libc::kill(w.pid as libc::pid_t, 0) } != 0
+                    && sys::errno() == libc::ESRCH
+                {
+                    continue;
+                }
+                let wait_us = ipc::mono_ns().saturating_sub(w.enqueued_ns) / 1000;
+                let resp = format_gate_ok(wait_us, Some(group));
+                if write_fifo_reply(&self.dir, &w.reply_name, resp.as_bytes()) {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        self.fifo_gate_holders.entry((w.pid, w.lease))
+                    {
+                        e.insert(Some(group.to_string()));
+                        *self.gate_groups.entry(group.to_string()).or_insert(0) += 1;
+                    }
+                    self.total_gate_wait_us = self.total_gate_wait_us.saturating_add(wait_us);
+                    self.dirty = true;
+                }
+            }
+        }
+
         fn drain_gate_queue(&mut self) {
             while self.gate_active < self.gate_limit {
                 if let Some(fd) = self.gate_queue.pop_front() {
@@ -1048,34 +1186,66 @@ mod imp {
                         continue;
                     }
                     client.queued_gate = false;
+                    let group = client.gate_group.clone();
                     let wait_us = ipc::mono_ns().saturating_sub(client.gate_enqueued_ns) / 1000;
-                    let resp = format!("{{\"ok\":true,\"wait_us\":{wait_us}}}\n");
+                    let resp = format_gate_ok(wait_us, group.as_deref());
                     if sys::write_all(fd, resp.as_bytes()) {
                         client.holding_gate = true;
-                        self.gate_active += 1;
+                        match &group {
+                            Some(g) => {
+                                if let Some(cnt) = self.gate_groups.get_mut(g) {
+                                    *cnt += 1;
+                                } else {
+                                    self.gate_groups.insert(g.clone(), 1);
+                                    self.gate_active += 1;
+                                }
+                            }
+                            None => self.gate_active += 1,
+                        }
                         self.total_gate_wait_us = self.total_gate_wait_us.saturating_add(wait_us);
                         self.dirty = true;
+                        if let Some(g) = group {
+                            self.wake_group_waiters(&g);
+                        }
                     } else {
                         self.clients.remove(&fd);
                         sys::close(fd);
                     }
                     continue;
                 }
-                if let Some((pid, reply_name, enqueued_ns)) = self.fifo_gate_queue.pop_front() {
+                if let Some(w) = self.fifo_gate_queue.pop_front() {
                     // Verify process is still alive before granting slot
-                    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+                    if unsafe { libc::kill(w.pid as libc::pid_t, 0) } != 0
                         && sys::errno() == libc::ESRCH
                     {
                         continue;
                     }
-                    let wait_us = ipc::mono_ns().saturating_sub(enqueued_ns) / 1000;
-                    let resp = format!("{{\"ok\":true,\"wait_us\":{wait_us}}}\n");
-                    if write_fifo_reply(&self.dir, &reply_name, resp.as_bytes()) {
-                        if self.fifo_gate_holders.insert(pid) {
-                            self.gate_active += 1;
+                    let wait_us = ipc::mono_ns().saturating_sub(w.enqueued_ns) / 1000;
+                    let resp = format_gate_ok(wait_us, w.group.as_deref());
+                    if write_fifo_reply(&self.dir, &w.reply_name, resp.as_bytes()) {
+                        let mut activated_group = None;
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            self.fifo_gate_holders.entry((w.pid, w.lease))
+                        {
+                            e.insert(w.group.clone());
+                            match w.group {
+                                Some(g) => {
+                                    if let Some(cnt) = self.gate_groups.get_mut(&g) {
+                                        *cnt += 1;
+                                    } else {
+                                        self.gate_groups.insert(g.clone(), 1);
+                                        self.gate_active += 1;
+                                        activated_group = Some(g);
+                                    }
+                                }
+                                None => self.gate_active += 1,
+                            }
                         }
                         self.total_gate_wait_us = self.total_gate_wait_us.saturating_add(wait_us);
                         self.dirty = true;
+                        if let Some(g) = activated_group {
+                            self.wake_group_waiters(&g);
+                        }
                     }
                     continue;
                 }
@@ -1088,7 +1258,7 @@ mod imp {
             kq_del_read(kq, fd);
             if let Some(c) = self.clients.remove(&fd) {
                 if c.holding_gate {
-                    self.gate_active = self.gate_active.saturating_sub(1);
+                    self.release_gate_slot(c.gate_group);
                     self.dirty = true;
                 }
                 if c.queued_gate {
@@ -1226,19 +1396,50 @@ mod imp {
                     false
                 }
                 "gate_acquire" => {
+                    let join = req
+                        .get_str("join")
+                        .filter(|s| is_gate_group(s))
+                        .map(str::to_owned);
+                    let group = req
+                        .get_str("group")
+                        .filter(|s| is_gate_group(s))
+                        .map(str::to_owned);
+                    let join_active = join.filter(|j| self.gate_groups.contains_key(j));
+                    let group_active = if join_active.is_none() {
+                        group
+                            .as_ref()
+                            .filter(|g| self.gate_groups.contains_key(*g))
+                            .cloned()
+                    } else {
+                        None
+                    };
                     if let Some(client) = self.clients.get_mut(&fd) {
                         if client.holding_gate || client.queued_gate {
-                            let _ = sys::write_all(fd, b"{\"ok\":true,\"wait_us\":0}\n");
+                            let resp = format_gate_ok(0, client.gate_group.as_deref());
+                            let _ = sys::write_all(fd, resp.as_bytes());
                             return false;
                         }
-                        if self.gate_active < self.gate_limit {
+                        if let Some(active_g) = join_active.or(group_active) {
                             client.holding_gate = true;
+                            client.gate_group = Some(active_g.clone());
+                            *self.gate_groups.entry(active_g.clone()).or_insert(0) += 1;
+                            self.dirty = true;
+                            let resp = format_gate_ok(0, Some(&active_g));
+                            let _ = sys::write_all(fd, resp.as_bytes());
+                        } else if self.gate_active < self.gate_limit {
+                            client.holding_gate = true;
+                            client.gate_group = group.clone();
+                            if let Some(ref g) = group {
+                                self.gate_groups.insert(g.clone(), 1);
+                            }
                             self.gate_active += 1;
                             self.dirty = true;
-                            let _ = sys::write_all(fd, b"{\"ok\":true,\"wait_us\":0}\n");
+                            let resp = format_gate_ok(0, group.as_deref());
+                            let _ = sys::write_all(fd, resp.as_bytes());
                         } else {
                             client.queued_gate = true;
                             client.gate_enqueued_ns = ipc::mono_ns();
+                            client.gate_group = group;
                             self.gate_queue.push_back(fd);
                             self.dirty = true;
                         }
@@ -1262,7 +1463,7 @@ mod imp {
                 }
                 "gate_release" => {
                     if let Some(pid) = req.get_u64("pid") {
-                        self.release_fifo_gate(pid as u32);
+                        self.release_fifo_gate(pid as u32, req.get_u64("lease"));
                     }
                     let _ = sys::write_all(fd, b"{\"ok\":true}\n");
                     false
@@ -1281,7 +1482,7 @@ mod imp {
             let op = req.get_str("op").unwrap_or("");
             if op == "gate_release" {
                 if let Some(pid) = req.get_u64("pid") {
-                    self.release_fifo_gate(pid as u32);
+                    self.release_fifo_gate(pid as u32, req.get_u64("lease"));
                 }
                 return;
             }
@@ -1356,12 +1557,10 @@ mod imp {
                         );
                         return;
                     }
-                    if self.fifo_gate_holders.contains(&pid) {
-                        let _ = write_fifo_reply(
-                            &self.dir,
-                            reply_name,
-                            b"{\"ok\":true,\"wait_us\":0}\n",
-                        );
+                    let lease = req.get_u64("lease").unwrap_or(0);
+                    if let Some(existing_group) = self.fifo_gate_holders.get(&(pid, lease)) {
+                        let resp = format_gate_ok(0, existing_group.as_deref());
+                        let _ = write_fifo_reply(&self.dir, reply_name, resp.as_bytes());
                         return;
                     }
                     // Watch process exit via kqueue EVFILT_PROC | NOTE_EXIT (SIGKILL-proof!)
@@ -1369,22 +1568,47 @@ mod imp {
                         // Process already exited (ESRCH)
                         return;
                     }
-                    if self.gate_active < self.gate_limit {
-                        if self.fifo_gate_holders.insert(pid) {
-                            self.gate_active += 1;
-                        }
-                        self.dirty = true;
-                        let _ = write_fifo_reply(
-                            &self.dir,
-                            reply_name,
-                            b"{\"ok\":true,\"wait_us\":0}\n",
-                        );
+                    let join = req
+                        .get_str("join")
+                        .filter(|s| is_gate_group(s))
+                        .map(str::to_owned);
+                    let group = req
+                        .get_str("group")
+                        .filter(|s| is_gate_group(s))
+                        .map(str::to_owned);
+                    let join_active = join.filter(|j| self.gate_groups.contains_key(j));
+                    let group_active = if join_active.is_none() {
+                        group
+                            .as_ref()
+                            .filter(|g| self.gate_groups.contains_key(*g))
+                            .cloned()
                     } else {
-                        self.fifo_gate_queue.push_back((
+                        None
+                    };
+                    if let Some(active_g) = join_active.or(group_active) {
+                        self.fifo_gate_holders
+                            .insert((pid, lease), Some(active_g.clone()));
+                        *self.gate_groups.entry(active_g.clone()).or_insert(0) += 1;
+                        self.dirty = true;
+                        let resp = format_gate_ok(0, Some(&active_g));
+                        let _ = write_fifo_reply(&self.dir, reply_name, resp.as_bytes());
+                    } else if self.gate_active < self.gate_limit {
+                        self.fifo_gate_holders.insert((pid, lease), group.clone());
+                        if let Some(ref g) = group {
+                            self.gate_groups.insert(g.clone(), 1);
+                        }
+                        self.gate_active += 1;
+                        self.dirty = true;
+                        let resp = format_gate_ok(0, group.as_deref());
+                        let _ = write_fifo_reply(&self.dir, reply_name, resp.as_bytes());
+                    } else {
+                        self.fifo_gate_queue.push_back(FifoGateWaiter {
                             pid,
-                            reply_name.to_string(),
-                            ipc::mono_ns(),
-                        ));
+                            lease,
+                            reply_name: reply_name.to_string(),
+                            enqueued_ns: ipc::mono_ns(),
+                            group,
+                        });
                         self.dirty = true;
                     }
                 }
@@ -2331,9 +2555,105 @@ mod imp {
             );
             assert!(ipc::read_line_fd(rf).unwrap().contains("\"ok\":true"));
             // Dead pid queued directly -> skipped in drain_gate_queue
-            st.fifo_gate_queue.push_back((999_999, "r1.fifo".into(), 0));
+            st.fifo_gate_queue.push_back(FifoGateWaiter {
+                pid: 999_999,
+                lease: 0,
+                reply_name: "r1.fifo".into(),
+                enqueued_ns: 0,
+                group: None,
+            });
             st.handle_fifo_rpc_line(kq, &format!(r#"{{"op":"gate_release","pid":{my_pid}}}"#));
             assert_eq!(st.gate_active, 0);
+
+            // Gate group sharing, queued group wake-up, join-only verification, and FIFO per-lease release
+            let (g1s, g1c) = make_socketpair();
+            let (g2s, g2c) = make_socketpair();
+            let (g3s, g3c) = make_socketpair();
+            st.clients.insert(g1s, RpcClient::new());
+            st.clients.insert(g2s, RpcClient::new());
+            st.clients.insert(g3s, RpcClient::new());
+            // g1 acquires group "grpA"; g2 joins "grpA" without consuming a second slot
+            assert!(!st.handle_rpc_line(kq, g1s, r#"{"op":"gate_acquire","group":"grpA"}"#));
+            let r_g1 = ipc::read_line_fd(g1c).unwrap();
+            assert!(r_g1.contains("\"group\":true") && r_g1.contains("\"active_group\":\"grpA\""));
+            assert_eq!(st.gate_active, 1);
+            assert!(!st.handle_rpc_line(kq, g2s, r#"{"op":"gate_acquire","group":"grpA"}"#));
+            assert!(ipc::read_line_fd(g2c)
+                .unwrap()
+                .contains("\"active_group\":\"grpA\""));
+            assert_eq!(st.gate_active, 1);
+            // g3 with a different group queues; another FIFO waiter in "grpB" also queues
+            assert!(!st.handle_rpc_line(kq, g3s, r#"{"op":"gate_acquire","group":"grpB"}"#));
+            st.handle_fifo_rpc_line(
+                kq,
+                &format!(
+                    r#"{{"op":"gate_acquire","pid":{my_pid},"lease":42,"group":"grpB","reply":"r1.fifo"}}"#
+                ),
+            );
+            assert_eq!(st.gate_queue.len(), 1);
+            assert_eq!(st.fifo_gate_queue.len(), 1);
+            // Closing g1 leaves g2 holding "grpA", so gate_active stays 1 and grpB stays queued
+            st.close_client(kq, g1s);
+            assert_eq!(st.gate_active, 1);
+            assert_eq!(st.gate_queue.len(), 1);
+            // Closing g2 frees "grpA" and wakes BOTH g3 (UDS) and FIFO lease 42 in "grpB"
+            st.close_client(kq, g2s);
+            assert!(ipc::read_line_fd(g3c)
+                .unwrap()
+                .contains("\"active_group\":\"grpB\""));
+            assert!(ipc::read_line_fd(rf)
+                .unwrap()
+                .contains("\"active_group\":\"grpB\""));
+            assert_eq!(st.gate_active, 1);
+            assert_eq!(st.gate_queue.len(), 0);
+            assert_eq!(st.fifo_gate_queue.len(), 0);
+            // A second FIFO lease on the same pid joins "grpB"; releasing lease 42 keeps lease 43 active
+            st.handle_fifo_rpc_line(
+                kq,
+                &format!(
+                    r#"{{"op":"gate_acquire","pid":{my_pid},"lease":43,"join":"grpB","reply":"r1.fifo"}}"#
+                ),
+            );
+            assert!(ipc::read_line_fd(rf)
+                .unwrap()
+                .contains("\"active_group\":\"grpB\""));
+            st.close_client(kq, g3s);
+            assert_eq!(st.gate_active, 1);
+            st.handle_fifo_rpc_line(
+                kq,
+                &format!(r#"{{"op":"gate_release","pid":{my_pid},"lease":42}}"#),
+            );
+            assert_eq!(st.gate_active, 1);
+            st.handle_fifo_rpc_line(
+                kq,
+                &format!(r#"{{"op":"gate_release","pid":{my_pid},"lease":43}}"#),
+            );
+            assert_eq!(st.gate_active, 0);
+            assert!(st.gate_groups.is_empty());
+            // Stale join after "grpB" released must NOT bypass when slot is held by "grpC"
+            let (g4s, g4c) = make_socketpair();
+            let (g5s, g5c) = make_socketpair();
+            st.clients.insert(g4s, RpcClient::new());
+            st.clients.insert(g5s, RpcClient::new());
+            assert!(!st.handle_rpc_line(kq, g4s, r#"{"op":"gate_acquire","group":"grpC"}"#));
+            assert!(ipc::read_line_fd(g4c)
+                .unwrap()
+                .contains("\"active_group\":\"grpC\""));
+            assert!(!st.handle_rpc_line(
+                kq,
+                g5s,
+                r#"{"op":"gate_acquire","join":"grpB","group":"grpD"}"#
+            ));
+            assert_eq!(st.gate_queue.len(), 1);
+            st.close_client(kq, g4s);
+            assert!(ipc::read_line_fd(g5c)
+                .unwrap()
+                .contains("\"active_group\":\"grpD\""));
+            st.close_client(kq, g5s);
+            assert_eq!(st.gate_active, 0);
+            for fd in [g1c, g2c, g3c, g4c, g5c] {
+                sys::close(fd);
+            }
 
             // FIFO pool dispatch
             st.handle_fifo_rpc_line(kq, r#"{"op":"gcloud_read","argv":[],"reply":"r1.fifo"}"#);
