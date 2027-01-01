@@ -720,7 +720,8 @@ fn tty_stdout_runs_supported_reads_natively_without_original_gcloud() {
             }
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
-            let body = r#"{"projects":[{"projectId":"tty-proj","name":"TTY Proj","projectNumber":"42"}]}"#;
+            let body =
+                r#"{"projects":[{"projectId":"tty-proj","name":"TTY Proj","projectNumber":"42"}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
