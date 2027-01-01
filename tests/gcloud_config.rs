@@ -673,3 +673,166 @@ fn unsupported_gcloud_forms_with_original_installed_hand_over_once() {
         );
     }
 }
+
+#[test]
+fn sensitive_env_override_is_redacted_in_config_set_warning() {
+    let h = Home::new("393a-redact");
+    let (rc, out, err) = h.run_env(
+        "gcloud config set auth/client_secret new-val",
+        &[("CLOUDSDK_AUTH_CLIENT_SECRET", "super-secret-client-val")],
+    );
+    assert_eq!(rc, 0, "out={out:?} err={err:?}");
+    assert!(
+        !err.contains("super-secret-client-val"),
+        "client_secret leaked in stderr: {err:?}"
+    );
+    assert!(err.contains("CLOUDSDK_AUTH_CLIENT_SECRET"), "err={err:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn tty_stdout_runs_supported_reads_natively_without_original_gcloud() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let h = Home::new("393a-tty");
+    assert_eq!(h.run("gcloud config set project tty-proj").0, 0);
+
+    // Loopback mock API server serving `projects list`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            if stop_srv.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = r#"{"projects":[{"projectId":"tty-proj","name":"TTY Proj","projectNumber":"42"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    // Start isolated rush daemon with PATH lacking gcloud.
+    let ddir = h.root().join("daemon");
+    fs::create_dir_all(&ddir).unwrap();
+    let mut dcmd = common::command(RUSH);
+    dcmd.args(["--daemon", "--dir"])
+        .arg(&ddir)
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSH_GCLOUD_API_BASE", &base)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut daemon = dcmd.spawn().unwrap();
+    let sock = ddir.join("rpc.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && UnixStream::connect(&sock).is_err() {
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Run `gcloud projects list --format=json` with stdout attached to a real PTY.
+    let (mut master, mut slave) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let stdout_tty = unsafe { Stdio::from_raw_fd(slave) };
+    let mut cmd = common::command(RUSH);
+    cmd.args(["-c", "gcloud projects list --format=json"])
+        .current_dir(h.work())
+        .env("HOME", h.root())
+        .env("CLOUDSDK_CONFIG", h.cfg())
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("RUSH_DAEMON_DIR", &ddir)
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.fake-tty-tok")
+        .stdin(Stdio::null())
+        .stdout(stdout_tty)
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut master_file = unsafe { fs::File::from_raw_fd(master) };
+    let mut pty_out = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match master_file.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => pty_out.extend_from_slice(&tmp[..n]),
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    unsafe {
+        libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = daemon.wait();
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    srv.join().unwrap();
+
+    let pty_text = String::from_utf8_lossy(&pty_out);
+    let err_text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected TTY read to succeed without original gcloud: pty={pty_text:?} err={err_text:?}"
+    );
+    assert!(
+        pty_text.contains("\"projectId\": \"tty-proj\""),
+        "pty={pty_text:?}"
+    );
+}
+
+#[test]
+fn config_set_and_rename_preserve_restrictive_permissions() {
+    let h = Home::new("393a-perms");
+    assert_eq!(h.run("gcloud config set project perm-proj").0, 0);
+    let cfg_file = h.cfg().join("configurations/config_default");
+    fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Updating an existing 0600 file must not widen its permissions.
+    assert_eq!(h.run("gcloud config set compute/region us-central1").0, 0);
+    let mode = fs::metadata(&cfg_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "config_default mode widened to {mode:o}");
+
+    // Renaming a 0600 inactive config must preserve 0600 on the destination.
+    assert_eq!(
+        h.run("gcloud config configurations create secret-cfg --no-activate")
+            .0,
+        0
+    );
+    let old_file = h.cfg().join("configurations/config_secret-cfg");
+    fs::set_permissions(&old_file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        h.run("gcloud config configurations rename secret-cfg --new-name=renamed-cfg")
+            .0,
+        0
+    );
+    let new_file = h.cfg().join("configurations/config_renamed-cfg");
+    let new_mode = fs::metadata(&new_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(new_mode, 0o600, "renamed mode widened to {new_mode:o}");
+}
