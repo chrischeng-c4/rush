@@ -933,13 +933,10 @@ fn is_valid_project_id(value: &str) -> bool {
             rest
         }
     };
-    if !is_lower_id_label(id_part, false) {
-        return false;
-    }
-    // Deliberate strictness matching SDK validators.py comment
-    // "We specifically disallow project number": reject pure-digit IDs while
-    // keeping legacy IDs with a leading digit (e.g. `123-legacy`).
-    !id_part.bytes().all(|c| c.is_ascii_digit())
+    // Match SDK 594.0.1 `_VALID_PROJECT_REGEX` actual runtime behavior:
+    // pure-numeric IDs (e.g. `123456789101`) are accepted even though the
+    // upstream comment says otherwise.
+    is_lower_id_label(id_part, false)
 }
 
 fn looks_like_project_name(value: &str) -> bool {
@@ -1129,7 +1126,7 @@ fn validate_integer(
     value: &str,
     positive: bool,
 ) -> Result<(), ConfigError> {
-    let Ok(n) = value.parse::<i64>() else {
+    let Ok(n) = value.trim().parse::<i64>() else {
         return Err(invalid_prop(
             section,
             name,
@@ -1156,7 +1153,7 @@ fn validate_integer(
 }
 
 fn parse_duration_seconds(raw: &str) -> Result<f64, String> {
-    if let Ok(secs) = raw.parse::<i64>() {
+    if let Ok(secs) = raw.trim().parse::<i64>() {
         return Ok(secs as f64);
     }
     let upper = raw.to_ascii_uppercase();
