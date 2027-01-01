@@ -2280,3 +2280,308 @@ fn classify_rejects_unsupported_flags_and_forms_on_auth_commands() {
         );
     }
 }
+
+fn sqlite_query(db: &Path, sql: &str) -> Vec<Vec<String>> {
+    if !db.exists() {
+        return Vec::new();
+    }
+    let script = r#"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+try:
+    for r in con.execute(sys.argv[2]).fetchall():
+        print("\t".join("" if c is None else str(c).replace("\n", "\\n") for c in r))
+except sqlite3.OperationalError as e:
+    if "no such table" not in str(e):
+        raise
+finally:
+    con.close()
+"#;
+    let out = run_python(script, &[db.to_str().unwrap(), sql]);
+    assert!(
+        out.status.success(),
+        "sqlite_query failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.split('\t').map(str::to_string).collect())
+        .collect()
+}
+
+#[test]
+fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
+    let Some(mock) = MockServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/token") => (
+            200,
+            r#"{"access_token":"ya29.new-sa-tok","expires_in":3600,"token_type":"Bearer"}"#.into(),
+        ),
+        ("POST", "/revoke") => (200, "{}".into()),
+        _ => (404, "{}".into()),
+    }) else {
+        return;
+    };
+
+    // Case A: activate-service-account when legacy_credentials cannot be created (no prior cred)
+    {
+        let tmp = TempDir::new("rollback-act-new");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        write_active_config(&cfg, Some("old@example.com"), Some("old-proj"));
+        // Make legacy_credentials a regular file so mkdir fails.
+        fs::write(cfg.join("legacy_credentials"), b"not-a-dir").unwrap();
+
+        let email = "new-sa@demo-proj.iam.gserviceaccount.com";
+        let (sa_json, _) =
+            make_service_account_key(tmp.path(), email, "https://oauth2.googleapis.com/token");
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            &format!(
+                "gcloud auth activate-service-account --key-file={}",
+                sa_json.display()
+            ),
+            &env,
+        ));
+        assert_eq!(rc, 1, "must fail when legacy_credentials is blocked: {err}");
+        let accounts = sqlite_query(
+            &cfg.join("credentials.db"),
+            "SELECT account_id FROM credentials",
+        );
+        assert!(
+            accounts.is_empty(),
+            "credentials.db must NOT keep new row when legacy_credentials fails: {accounts:?}"
+        );
+        let tokens = sqlite_query(
+            &cfg.join("access_tokens.db"),
+            "SELECT account_id FROM access_tokens",
+        );
+        assert!(
+            tokens.is_empty(),
+            "access_tokens.db must NOT have stray row when legacy_credentials fails: {tokens:?}"
+        );
+        let active_ini = fs::read_to_string(cfg.join("configurations/config_default")).unwrap();
+        assert!(
+            active_ini.contains("account = old@example.com"),
+            "core/account must stay old@example.com: {active_ini}"
+        );
+    }
+
+    // Case B: activate-service-account when account HAD old credential and NO old token cache,
+    // and legacy_credentials path is blocked -> old credential stays, NO stray token cache row.
+    {
+        let tmp = TempDir::new("rollback-act-old-nocache");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let email = "same-sa@demo-proj.iam.gserviceaccount.com";
+        let old_cred = r#"{"type":"authorized_user","client_id":"old-cid","client_secret":"old-csec","refresh_token":"1//old-refresh"}"#;
+        write_active_config(&cfg, Some("old@example.com"), Some("old-proj"));
+        seed_sqlite_credential(&cfg, email, old_cred);
+        fs::write(cfg.join("legacy_credentials"), b"not-a-dir").unwrap();
+
+        let (sa_json, _) =
+            make_service_account_key(tmp.path(), email, "https://oauth2.googleapis.com/token");
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            &format!(
+                "gcloud auth activate-service-account --key-file={}",
+                sa_json.display()
+            ),
+            &env,
+        ));
+        assert_eq!(rc, 1, "must fail when legacy_credentials is blocked: {err}");
+        let rows = sqlite_query(
+            &cfg.join("credentials.db"),
+            "SELECT value FROM credentials WHERE account_id='same-sa@demo-proj.iam.gserviceaccount.com'",
+        );
+        assert_eq!(rows.len(), 1, "old credential row must remain");
+        assert!(
+            rows[0][0].contains("old-cid"),
+            "old credential MUST be preserved (not replaced): {:?}",
+            rows[0][0]
+        );
+        let tokens = sqlite_query(
+            &cfg.join("access_tokens.db"),
+            "SELECT account_id FROM access_tokens WHERE account_id='same-sa@demo-proj.iam.gserviceaccount.com'",
+        );
+        assert!(
+            tokens.is_empty(),
+            "NO stray token cache row may exist when rollback runs: {tokens:?}"
+        );
+    }
+
+    // Case C: activate-service-account when account HAD old credential and NO old token cache,
+    // and config write fails (config_default read-only) -> old credential restored AND NO stray token cache row.
+    {
+        let tmp = TempDir::new("rollback-act-cfg-fail");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let email = "cfgfail-sa@demo-proj.iam.gserviceaccount.com";
+        let old_cred = r#"{"type":"authorized_user","client_id":"old-cid2","client_secret":"old-csec2","refresh_token":"1//old-refresh2"}"#;
+        write_active_config(&cfg, Some("old@example.com"), Some("old-proj"));
+        seed_sqlite_credential(&cfg, email, old_cred);
+        // Make legacy dir exist with old marker file.
+        let leg = cfg.join("legacy_credentials").join(email);
+        fs::create_dir_all(&leg).unwrap();
+        fs::write(leg.join("adc.json"), old_cred).unwrap();
+        // Make configurations directory unwritable so atomic temp file creation fails.
+        let cfgs_dir = cfg.join("configurations");
+        fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (sa_json, _) =
+            make_service_account_key(tmp.path(), email, "https://oauth2.googleapis.com/token");
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            &format!(
+                "gcloud auth activate-service-account --key-file={}",
+                sa_json.display()
+            ),
+            &env,
+        ));
+        fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(rc, 1, "must fail when configurations dir is read-only: {err}");
+        let rows = sqlite_query(
+            &cfg.join("credentials.db"),
+            "SELECT value FROM credentials WHERE account_id='cfgfail-sa@demo-proj.iam.gserviceaccount.com'",
+        );
+        assert_eq!(rows.len(), 1, "old credential row must be restored");
+        assert!(
+            rows[0][0].contains("old-cid2"),
+            "old credential MUST be restored identically: {:?}",
+            rows[0][0]
+        );
+        let tokens = sqlite_query(
+            &cfg.join("access_tokens.db"),
+            "SELECT account_id FROM access_tokens WHERE account_id='cfgfail-sa@demo-proj.iam.gserviceaccount.com'",
+        );
+        assert!(
+            tokens.is_empty(),
+            "NO stray token cache row may remain after config-write rollback: {tokens:?}"
+        );
+        let restored_adc = fs::read_to_string(leg.join("adc.json")).unwrap();
+        assert!(
+            restored_adc.contains("old-cid2"),
+            "legacy adc.json must be restored identically: {restored_adc}"
+        );
+    }
+
+    // Case D: revoke service account when credentials.db is read-only (0o400) ->
+    // credential remains AND core/account must NOT be cleared.
+    {
+        let tmp = TempDir::new("rollback-revoke-sa");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let email = "ro-sa@demo-proj.iam.gserviceaccount.com";
+        let sa_cred = format!(
+            r#"{{"type":"service_account","client_email":"{email}","private_key":"k","token_uri":"https://oauth2.googleapis.com/token"}}"#
+        );
+        write_active_config(&cfg, Some(email), Some("demo-proj"));
+        seed_sqlite_credential(&cfg, email, &sa_cred);
+        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
+        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(rc, 1, "must fail when credentials.db is read-only: {err}");
+        let active_ini = fs::read_to_string(cfg.join("configurations/config_default")).unwrap();
+        assert!(
+            active_ini.contains(&format!("account = {email}")),
+            "core/account must NOT be cleared when SQLite delete fails: {active_ini}"
+        );
+        let rows = sqlite_query(
+            &cfg.join("credentials.db"),
+            "SELECT account_id FROM credentials",
+        );
+        assert_eq!(rows.len(), 1, "credential row must still exist");
+    }
+
+    // Case E: revoke authorized_user when Google /revoke returns 200 but credentials.db is read-only ->
+    // core/account NOT cleared AND stderr explicitly says token was already revoked at Google.
+    {
+        let tmp = TempDir::new("rollback-revoke-user");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let email = "ro-user@example.com";
+        write_active_config(&cfg, Some(email), Some("demo-proj"));
+        seed_sqlite_credential(
+            &cfg,
+            email,
+            &user_cred_json("cid", "csec", "1//revoke-ro"),
+        );
+        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
+        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(rc, 1, "must fail when credentials.db is read-only: {err}");
+        let active_ini = fs::read_to_string(cfg.join("configurations/config_default")).unwrap();
+        assert!(
+            active_ini.contains(&format!("account = {email}")),
+            "core/account must NOT be cleared when SQLite delete fails: {active_ini}"
+        );
+        let err_lower = err.to_ascii_lowercase();
+        assert!(
+            err_lower.contains("already revoked at google") && err_lower.contains("unchanged"),
+            "error must explain token was revoked at Google and config left unchanged: {err}"
+        );
+    }
+
+    // Case F: application-default revoke when Google /revoke returns 200 but ADC removal fails ->
+    // stderr explicitly states credentials were already revoked at Google.
+    {
+        let tmp = TempDir::new("rollback-adc-revoke");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let adc_path = cfg.join("application_default_credentials.json");
+        fs::write(
+            &adc_path,
+            user_cred_json("cid", "csec", "1//adc-revoke-ro"),
+        )
+        .unwrap();
+        fs::set_permissions(&adc_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            "gcloud auth application-default revoke --quiet",
+            &env,
+        ));
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(rc, 1, "must fail when ADC dir is read-only: {err}");
+        let err_lower = err.to_ascii_lowercase();
+        assert!(
+            err_lower.contains("already revoked at google"),
+            "error must explain ADC was already revoked at Google: {err}"
+        );
+    }
+}
