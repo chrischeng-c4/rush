@@ -3021,7 +3021,7 @@ impl<'a> Guard<'a> {
                 }
             },
         };
-        let recursive = rm_is_recursive(program, args);
+        let recursive = rm_is_recursive(program, args, self.runtime);
         let current_workspace = effective_cwd.as_deref().and_then(workspace_root);
         let mut git_roots: Vec<PathBuf> = Vec::new();
         if let Some(ref r) = current_workspace {
@@ -4676,6 +4676,7 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
 
 fn check_as(prog: &Program, unrun: bool) -> Verdict {
     let _judgement = work::Judgement::start();
+    let _scan_cache = ScanCacheGuard::start();
     // the caller of `check_source` takes a `Runtime` for an `Allow`
     let verdict = if unrun {
         values::without(|| judge(prog, true))
@@ -4758,16 +4759,21 @@ const DEFAULT_SCAN_LIMITS: ScanLimits = ScanLimits {
 
 /// Whether `rm` is invoked recursively (`-r`, `-R`, `--recursive`, or a short flag
 /// cluster containing `r`/`R`, anywhere before `--` so GNU `rm` permutation is covered).
-fn rm_is_recursive(program: &str, args: Words) -> bool {
+/// Before runtime, an unknown word (variable/expansion or dynamic text such as `*` from
+/// a double-quoted `trap`) before `--` is conservatively treated as potentially recursive.
+fn rm_is_recursive(program: &str, args: Words, runtime: bool) -> bool {
     if program != "rm" {
         return false;
     }
     for arg in args {
         let Some(a) = arg.as_deref() else {
-            continue;
+            return true;
         };
         if a == "--" {
             break;
+        }
+        if !runtime && has_dynamic_path_chars(a) {
+            return true;
         }
         if a == "--recursive"
             || (a.starts_with('-')
@@ -4779,6 +4785,27 @@ fn rm_is_recursive(program: &str, args: Words) -> bool {
         }
     }
     false
+}
+
+type ScanCacheKey = (PathBuf, usize, usize, usize);
+type ScanCacheMap = HashMap<ScanCacheKey, Result<(), String>>;
+
+thread_local! {
+    static SCAN_CACHE: RefCell<Option<ScanCacheMap>> = const { RefCell::new(None) };
+}
+
+struct ScanCacheGuard(Option<ScanCacheMap>);
+
+impl ScanCacheGuard {
+    fn start() -> Self {
+        Self(SCAN_CACHE.replace(Some(HashMap::new())))
+    }
+}
+
+impl Drop for ScanCacheGuard {
+    fn drop(&mut self) {
+        SCAN_CACHE.set(self.0.take());
+    }
 }
 
 fn collect_strict_ancestor_ids(out: &mut Vec<FileId>, path: &Path) {
@@ -4828,8 +4855,29 @@ fn is_gitdir_file(path: &Path) -> Result<bool, String> {
 
 /// Bounded BFS check that `target` is neither a Git root nor contains one (including
 /// worktree/submodule `.git` files). Symlinks are never followed. Unreadable directories
-/// and exceeded limits fail closed (`Err`).
+/// and exceeded limits fail closed (`Err`). Results are cached only within a single
+/// guard judgement (`ScanCacheGuard`) so pre-exec checks never reuse stale results.
 fn check_contains_git_root(target: &Path, limits: ScanLimits) -> Result<(), String> {
+    let key = (
+        target.to_path_buf(),
+        limits.max_dirs,
+        limits.max_entries,
+        limits.max_depth,
+    );
+    if let Some(cached) = SCAN_CACHE.with_borrow(|c| c.as_ref().and_then(|m| m.get(&key).cloned()))
+    {
+        return cached;
+    }
+    let result = check_contains_git_root_uncached(target, limits);
+    SCAN_CACHE.with_borrow_mut(|c| {
+        if let Some(m) = c.as_mut() {
+            m.insert(key, result.clone());
+        }
+    });
+    result
+}
+
+fn check_contains_git_root_uncached(target: &Path, limits: ScanLimits) -> Result<(), String> {
     match std::fs::symlink_metadata(target) {
         Ok(meta) if !meta.file_type().is_dir() => return Ok(()),
         Ok(_) => {}
@@ -4893,9 +4941,15 @@ fn check_contains_git_root(target: &Path, limits: ScanLimits) -> Result<(), Stri
                 };
                 if is_git_root {
                     let msg = if depth == 0 {
-                        format!("is a Git root `{}'", crate::raw::os_string(&dir))
+                        format!(
+                            "is a Git root `{}'; if it has to be removed, ask the user to delete it",
+                            crate::raw::os_string(&dir)
+                        )
                     } else {
-                        format!("contains Git root `{}'", crate::raw::os_string(&dir))
+                        format!(
+                            "contains Git root `{}'; if it has to be removed, ask the user to delete it",
+                            crate::raw::os_string(&dir)
+                        )
                     };
                     return Err(msg);
                 }
@@ -5064,20 +5118,22 @@ impl<'a> ProtectedSet<'a> {
                 || target_id.is_some_and(|id| self.home_ancestor_ids.contains(&id))
             {
                 return Some(format!(
-                    "`{program}' target `{raw_op}' contains the home directory"
+                    "`{program}' target `{raw_op}' contains the home directory; if it has to be removed, ask the user to delete it"
                 ));
             }
         }
         for (root, _) in &self.git_roots {
             if root.starts_with(target) && target != root {
                 return Some(format!(
-                    "`{program}' target `{raw_op}' contains Git root `{}'",
+                    "`{program}' target `{raw_op}' contains Git root `{}'; if it has to be removed, ask the user to delete it",
                     crate::raw::os_string(root)
                 ));
             }
         }
         if target_id.is_some_and(|id| self.git_root_ancestor_ids.contains(&id)) {
-            return Some(format!("`{program}' target `{raw_op}' contains a Git root"));
+            return Some(format!(
+                "`{program}' target `{raw_op}' contains a Git root; if it has to be removed, ask the user to delete it"
+            ));
         }
         if self.is_strictly_inside_workspace(resolved) {
             return None;
@@ -5190,6 +5246,7 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
     }
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
     let _judgement = work::Judgement::start();
+    let _scan_cache = ScanCacheGuard::start();
     let verdict = Guard::at_run().words(&words, false);
     if work::over() {
         return ArgvAction::Deny(work::TOO_LARGE.into());
