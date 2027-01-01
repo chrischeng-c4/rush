@@ -5573,6 +5573,57 @@ mod tests {
     }
 
     #[test]
+    fn unresolvable_home_still_allows_normal_targets_and_blocks_protected() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = remove_layout("bad-home");
+        let repo = tmp.join("repo");
+        let regular = tmp.join("not_a_dir");
+        let unreadable_home = tmp.join("unreadable_home");
+        std::fs::write(&regular, "x").unwrap();
+        std::fs::create_dir_all(&unreadable_home).unwrap();
+        std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let bad_homes = [
+            PathBuf::from("/dev/null"),
+            regular.join("sub"),
+            unreadable_home.clone(),
+        ];
+        for home in &bad_homes {
+            let v = remove_verdict_with_home(&repo, home, &["rm", "file"]);
+            assert!(
+                matches!(v, Verdict::Allow),
+                "HOME={}: rm file should be Allow, got {v:?}",
+                home.display()
+            );
+            let outside = tmp.join("outside/ok");
+            let v = remove_verdict_with_home(&repo, home, &["rm", &outside.to_string_lossy()]);
+            assert!(
+                matches!(v, Verdict::Allow),
+                "HOME={}: rm outside/ok should be Allow, got {v:?}",
+                home.display()
+            );
+            for denied in [
+                "~",
+                "~/foo",
+                &repo.to_string_lossy(),
+                "/etc/hosts",
+                &home.to_string_lossy(),
+                &home.join(".Trash/saved").to_string_lossy(),
+            ] {
+                let v = remove_verdict_with_home(&repo, home, &["rm", "-rf", denied]);
+                assert!(
+                    matches!(v, Verdict::Deny(_)),
+                    "HOME={}: rm -rf {denied} should be Deny, got {v:?}",
+                    home.display()
+                );
+            }
+        }
+
+        let _ = std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn remove_through_a_link_with_a_trailing_dot() {
         let tmp = remove_layout("dot");
         let repo = tmp.join("repo");
