@@ -2036,3 +2036,126 @@ print("INTEGRITY_OK")
     );
     assert_eq!(mode(&bad_cfg), 0o600, "config file permissions preserved");
 }
+
+#[test]
+fn activate_service_account_validates_before_writing_no_partial_state() {
+    let Some(oauth) = MockServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/token") => (
+            200,
+            r#"{"access_token":"ya29.should-not-save","expires_in":3600,"token_type":"Bearer"}"#
+                .into(),
+        ),
+        _ => (404, "{}".into()),
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("sa-no-partial");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&home).unwrap();
+    let email = "partial@demo-proj.iam.gserviceaccount.com";
+    let (sa_json, _) =
+        make_service_account_key(tmp.path(), email, "https://oauth2.googleapis.com/token");
+    let env = [("RUSH_GCLOUD_OAUTH_BASE", oauth.base.as_str())];
+
+    // 1. Invalid --project flag must fail BEFORE exchanging token or writing any credential/config
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!(
+            "gcloud auth activate-service-account --key-file={} --project=BAD_PROJECT!",
+            sa_json.display()
+        ),
+        &env,
+    ));
+    assert_ne!(rc, 0, "invalid --project must fail: {err}");
+    assert!(
+        oauth.take_requests().is_empty(),
+        "must not send OAuth exchange when --project is invalid"
+    );
+    assert!(
+        !cfg.join("credentials.db").exists(),
+        "must not create credentials.db on validation failure"
+    );
+    assert!(
+        !cfg.join("access_tokens.db").exists(),
+        "must not create access_tokens.db on validation failure"
+    );
+    assert!(
+        !cfg.join("legacy_credentials").join(email).exists(),
+        "must not create legacy_credentials on validation failure"
+    );
+    assert!(
+        !cfg.join("configurations/config_default").exists(),
+        "must not write config_default on validation failure"
+    );
+
+    // 2. Read-only configuration NONE must fail BEFORE exchanging token or writing any credential
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!(
+            "gcloud auth activate-service-account --key-file={} --configuration=NONE",
+            sa_json.display()
+        ),
+        &env,
+    ));
+    assert_ne!(rc, 0, "NONE configuration must fail: {err}");
+    assert!(
+        oauth.take_requests().is_empty(),
+        "must not send OAuth exchange for read-only NONE configuration"
+    );
+    assert!(
+        !cfg.join("credentials.db").exists(),
+        "must not create credentials.db for NONE configuration"
+    );
+    assert!(
+        !cfg.join("legacy_credentials").join(email).exists(),
+        "must not create legacy_credentials for NONE configuration"
+    );
+
+    // 3. Invalid project_id inside existing config_default still untouched on failure
+    write_active_config(&cfg, Some("old@example.com"), Some("old-proj"));
+    let orig_cfg = fs::read_to_string(cfg.join("configurations/config_default")).unwrap();
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!(
+            "gcloud auth activate-service-account --key-file={} --project=BAD_PROJECT!",
+            sa_json.display()
+        ),
+        &env,
+    ));
+    assert_ne!(rc, 0, "invalid --project must fail: {err}");
+    assert_eq!(
+        fs::read_to_string(cfg.join("configurations/config_default")).unwrap(),
+        orig_cfg,
+        "existing config_default must remain untouched"
+    );
+    assert!(
+        !cfg.join("credentials.db").exists(),
+        "credentials.db must not be written when --project validation fails"
+    );
+
+    // 4. Nonexistent named configuration must fail BEFORE writing credentials
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!(
+            "gcloud auth activate-service-account --key-file={} --configuration=missing-cfg",
+            sa_json.display()
+        ),
+        &env,
+    ));
+    assert_ne!(rc, 0, "missing named config must fail: {err}");
+    assert!(
+        !cfg.join("credentials.db").exists(),
+        "credentials.db must not be written for nonexistent named configuration"
+    );
+}
