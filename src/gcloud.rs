@@ -27,6 +27,7 @@
 //! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
+pub(crate) mod config_write;
 #[cfg(target_os = "macos")]
 pub(crate) mod errors;
 mod output;

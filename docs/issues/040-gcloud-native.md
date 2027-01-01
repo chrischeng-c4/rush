@@ -70,6 +70,25 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
 
 `gws` 也需要 client。兩者可以放在同一個 GCP 專案，但範圍不同，建議各用一個 client，並先確認驗證和使用者上限是否以專案計算。
 
+### 4.4 階段 1 工作 A：設定、組態、版本與不支援形式
+
+範圍涵蓋 `gcloud config`（`get`、`get-value`、`set`、`unset`、`list`）、`gcloud config configurations`（`list`、`create`、`activate`、`describe`、`rename`、`delete`）、沒有原版時的 `gcloud --version`／`version`，以及所有尚未原生支援形式的分流與錯誤回報。所有設定讀寫都在用戶端行程內以 `in-process` 執行，不增加其他指令的啟動成本。
+
+- **共用寫入介面（`src/gcloud/config_write.rs`）。** 供工作 A 與工作 C（登入後寫入 `core/account`）共用：
+  - `set_property(config_dir: &Path, configuration: Option<&str>, section: &str, property: &str, value: &str) -> Result<(), ConfigError>`
+  - `unset_property(config_dir: &Path, configuration: Option<&str>, section: &str, property: &str) -> Result<(), ConfigError>`
+  - 以及具名組態的 `list_configurations`、`create_configuration`、`activate_configuration`、`describe_configuration`、`rename_configuration`、`delete_configurations`。
+  - 未指定 `configuration` 且 `active_config` 不存在或為空時，比照 SDK 594.0.1 自動建立 `default` 組態（`configurations/config_default` 與不含尾端換行的 `active_config`）。對 `NONE` 寫入回報唯讀錯誤；對不存在的具名組態回報不存在錯誤。
+  - 更新設定檔時以 `config_sentinel` 上的 `flock` 保護並透過同目錄暫存檔原子替換，避免並發寫入破壞 INI，並更新 `config_sentinel` 的時間戳記，不遺留額外檔案；權限沿用原版（一般設定檔依 umask，保留既有檔案權限）。
+  - 值中含單一 `%` 時依 SDK `parsers._EscapePercentSign` 轉義為 `%%`，讀取時還原，與 Python `ConfigParser` 互通；拒絕含 CR、LF 或 NUL 的值。
+- **與原版 594.0.1 刻意不同之處：**
+  - `config set` 不發出網路請求檢查專案存取權限或 Compute region／zone 存在性（原版在離線或未登入時也只略過或印警告）。屬性名稱與布林／專案 ID 格式仍依 SDK 594.0.1 的 86 個 section 與屬性清單在本機驗證。
+  - `gcloud --version`（與 `-v`、`version`）：`PATH` 有原版時交給原版以顯示實際安裝的元件版本；沒有原版時輸出 `Google Cloud SDK 594.0.1` 與 `rush <版本>`（exit 0，並支援 `--format=json`）。
+- **不支援的形式（見第 6 節）：**
+  - `RUSH_EXTERNAL=1` 一律交給原版（沒有原版時仍為 127）；`RUSH_TOOL_STRICT=1` 維持回傳 125。
+  - 其餘在送出任何請求之前判斷：`PATH`（或帶 `/` 的 `argv0`）有可執行的原版 `gcloud` 時交給原版一次；沒有原版時在 stderr 輸出 `rush: gcloud: <具體指令或參數原因> is not supported natively and requires the original gcloud`、stdout 為空並以 exit 3 結束（與 `gws` 一致）。
+- **分派接點：** `src/gcloud.rs` 保留 `auth` 與 `login` 的獨立分派入口，讓工作 B（憑證與 `auth`）和工作 C（瀏覽器登入）可直接接入而不影響設定與既有讀取路徑。
+
 ## 5. 架構
 
 1. **指令樹。** 由工具從固定版本的 SDK 產生指令、參數與說明的資料，連同版本和雜湊記錄下來。執行時不需要 SDK。放進執行檔前先量測大小與啟動成本；其他指令的啟動成本不得增加。
