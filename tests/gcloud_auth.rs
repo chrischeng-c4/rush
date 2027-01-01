@@ -2456,7 +2456,10 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
             &env,
         ));
         fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(rc, 1, "must fail when configurations dir is read-only: {err}");
+        assert_eq!(
+            rc, 1,
+            "must fail when configurations dir is read-only: {err}"
+        );
         let rows = sqlite_query(
             &cfg.join("credentials.db"),
             "SELECT value FROM credentials WHERE account_id='cfgfail-sa@demo-proj.iam.gserviceaccount.com'",
@@ -2497,11 +2500,25 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
         );
         write_active_config(&cfg, Some(email), Some("demo-proj"));
         seed_sqlite_credential(&cfg, email, &sa_cred);
-        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(
+            cfg.join("credentials.db"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
 
         let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
-        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
-        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o600)).unwrap();
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            "gcloud auth revoke",
+            &env,
+        ));
+        fs::set_permissions(
+            cfg.join("credentials.db"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         assert_eq!(rc, 1, "must fail when credentials.db is read-only: {err}");
         let active_ini = fs::read_to_string(cfg.join("configurations/config_default")).unwrap();
         assert!(
@@ -2526,16 +2543,26 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
         fs::create_dir_all(&daemon).unwrap();
         let email = "ro-user@example.com";
         write_active_config(&cfg, Some(email), Some("demo-proj"));
-        seed_sqlite_credential(
-            &cfg,
-            email,
-            &user_cred_json("cid", "csec", "1//revoke-ro"),
-        );
-        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+        seed_sqlite_credential(&cfg, email, &user_cred_json("cid", "csec", "1//revoke-ro"));
+        fs::set_permissions(
+            cfg.join("credentials.db"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
 
         let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
-        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
-        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o600)).unwrap();
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            "gcloud auth revoke",
+            &env,
+        ));
+        fs::set_permissions(
+            cfg.join("credentials.db"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         assert_eq!(rc, 1, "must fail when credentials.db is read-only: {err}");
         let active_ini = fs::read_to_string(cfg.join("configurations/config_default")).unwrap();
         assert!(
@@ -2560,11 +2587,7 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
         fs::create_dir_all(&cfg).unwrap();
         fs::create_dir_all(&daemon).unwrap();
         let adc_path = cfg.join("application_default_credentials.json");
-        fs::write(
-            &adc_path,
-            user_cred_json("cid", "csec", "1//adc-revoke-ro"),
-        )
-        .unwrap();
+        fs::write(&adc_path, user_cred_json("cid", "csec", "1//adc-revoke-ro")).unwrap();
         fs::set_permissions(&adc_path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&cfg, fs::Permissions::from_mode(0o500)).unwrap();
 
