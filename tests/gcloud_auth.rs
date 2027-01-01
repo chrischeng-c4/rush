@@ -2189,7 +2189,7 @@ fn classify_rejects_unsupported_flags_and_forms_on_auth_commands() {
     for unsupported in [
         "gcloud auth list --billing-project=demo-proj",
         "gcloud auth list --filter=name=a",
-        "gcloud auth list --filter=(status:ACTIVE)",
+        "gcloud auth list --filter='(status:ACTIVE)'",
         "gcloud auth list --filter='status:ACTIVE OR account:a'",
         "gcloud auth list --limit=1",
         "gcloud auth list --sort-by=account",
@@ -2240,7 +2240,7 @@ fn classify_rejects_unsupported_flags_and_forms_on_auth_commands() {
         ("gcloud auth list", "in-process"),
         ("gcloud auth list --format=json", "in-process"),
         (
-            "gcloud auth list --filter=status:ACTIVE --format=value(account)",
+            "gcloud auth list --filter=status:ACTIVE --format='value(account)'",
             "in-process",
         ),
         (
@@ -2256,7 +2256,7 @@ fn classify_rejects_unsupported_flags_and_forms_on_auth_commands() {
         ),
         ("gcloud auth print-access-token", "daemon"),
         (
-            "gcloud auth print-access-token --format=value(token)",
+            "gcloud auth print-access-token --format='value(token)'",
             "in-process",
         ),
         (

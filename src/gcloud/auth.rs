@@ -52,25 +52,17 @@ pub(crate) enum AuthAction<'a> {
     ActivateServiceAccount {
         account: Option<&'a str>,
         key_file: &'a str,
-        password_file: Option<&'a str>,
-        prompt_for_password: bool,
     },
     PrintAccessToken {
         account: Option<&'a str>,
-        scopes: Option<Vec<String>>,
-        lifetime: Option<&'a str>,
         format: Option<&'a str>,
     },
     PrintIdentityToken {
         account: Option<&'a str>,
         audiences: Option<&'a str>,
-        token_format: Option<&'a str>,
-        include_license: bool,
-        include_email: bool,
     },
     AdcPrintAccessToken {
         scopes: Option<Vec<String>>,
-        lifetime: Option<&'a str>,
     },
     AdcRevoke,
     AdcSetQuotaProject {
@@ -83,12 +75,7 @@ pub(crate) enum AuthAction<'a> {
 pub(crate) fn classify(args: &[String]) -> Option<&'static str> {
     let (_, action) = parse(args)?;
     Some(match action {
-        AuthAction::PrintAccessToken {
-            scopes: None,
-            lifetime: None,
-            format: None,
-            ..
-        } => "daemon",
+        AuthAction::PrintAccessToken { format: None, .. } => "daemon",
         _ => "in-process",
     })
 }
@@ -107,25 +94,13 @@ pub(in crate::gcloud) fn parse(args: &[String]) -> Option<(GlobalFlags, AuthActi
         "--account",
         "--configuration",
         "--format",
-        "--billing-project",
         "--filter",
         "--filter-account",
         "--key-file",
-        "--password-file",
         "--scopes",
-        "--lifetime",
         "--audiences",
-        "--token-format",
-        "--impersonate-service-account",
     ];
-    const SWITCHES: &[&str] = &[
-        "--quiet",
-        "-q",
-        "--all",
-        "--prompt-for-password",
-        "--include-license",
-        "--include-email",
-    ];
+    const SWITCHES: &[&str] = &["--quiet", "-q", "--all"];
 
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
@@ -174,22 +149,19 @@ pub(in crate::gcloud) fn parse(args: &[String]) -> Option<(GlobalFlags, AuthActi
     flags.project = take_kv(&mut kv, "--project").map(str::to_owned);
     flags.account = take_kv(&mut kv, "--account").map(str::to_owned);
     flags.configuration = take_kv(&mut kv, "--configuration").map(str::to_owned);
-    flags.billing_project = take_kv(&mut kv, "--billing-project").map(str::to_owned);
     let fmt = take_kv(&mut kv, "--format");
     flags.format = fmt.map(str::to_owned);
     flags.quiet = take_sw(&mut switches, &["--quiet", "-q"]);
 
-    // Impersonation is not handled natively here; caller hands over (exit 3 without original gcloud).
-    if kv
-        .iter()
-        .any(|(k, _)| *k == "--impersonate-service-account")
-    {
-        return None;
-    }
     let action = match words.as_slice() {
         ["auth", "list"] => {
             let filter_account = take_kv(&mut kv, "--filter-account");
             let filter = take_kv(&mut kv, "--filter");
+            if let Some(expr) = filter {
+                if !is_supported_list_filter(expr) {
+                    return None;
+                }
+            }
             if !is_supported_list_format(fmt) {
                 return None;
             }
@@ -201,7 +173,7 @@ pub(in crate::gcloud) fn parse(args: &[String]) -> Option<(GlobalFlags, AuthActi
         }
         ["auth", "revoke", rest @ ..] => {
             let all = take_sw(&mut switches, &["--all"]);
-            if fmt.is_some() {
+            if fmt.is_some() || (all && !rest.is_empty()) {
                 return None;
             }
             AuthAction::Revoke {
@@ -211,54 +183,39 @@ pub(in crate::gcloud) fn parse(args: &[String]) -> Option<(GlobalFlags, AuthActi
         }
         ["auth", "activate-service-account", rest @ ..] if rest.len() <= 1 => {
             let key_file = take_kv(&mut kv, "--key-file")?;
-            let password_file = take_kv(&mut kv, "--password-file");
-            let prompt_for_password = take_sw(&mut switches, &["--prompt-for-password"]);
             if fmt.is_some() {
                 return None;
             }
             AuthAction::ActivateServiceAccount {
                 account: rest.first().copied(),
                 key_file,
-                password_file,
-                prompt_for_password,
             }
         }
         ["auth", "print-access-token", rest @ ..] if rest.len() <= 1 => {
-            let scopes = take_kv(&mut kv, "--scopes").map(split_csv);
-            let lifetime = take_kv(&mut kv, "--lifetime");
             if !matches!(fmt, None | Some("value(token)")) {
                 return None;
             }
             AuthAction::PrintAccessToken {
                 account: rest.first().copied(),
-                scopes,
-                lifetime,
                 format: fmt,
             }
         }
         ["auth", "print-identity-token", rest @ ..] if rest.len() <= 1 => {
             let audiences = take_kv(&mut kv, "--audiences");
-            let token_format = take_kv(&mut kv, "--token-format");
-            let include_license = take_sw(&mut switches, &["--include-license"]);
-            let include_email = take_sw(&mut switches, &["--include-email"]);
             if !matches!(fmt, None | Some("value(id_token)")) {
                 return None;
             }
             AuthAction::PrintIdentityToken {
                 account: rest.first().copied(),
                 audiences,
-                token_format,
-                include_license,
-                include_email,
             }
         }
         ["auth", "application-default", "print-access-token"] => {
             let scopes = take_kv(&mut kv, "--scopes").map(split_csv);
-            let lifetime = take_kv(&mut kv, "--lifetime");
             if !matches!(fmt, None | Some("value(token)")) {
                 return None;
             }
-            AuthAction::AdcPrintAccessToken { scopes, lifetime }
+            AuthAction::AdcPrintAccessToken { scopes }
         }
         ["auth", "application-default", "revoke"] => {
             if fmt.is_some() {
@@ -287,6 +244,31 @@ fn split_csv(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn is_supported_list_filter(filter: &str) -> bool {
+    let mut saw_term = false;
+    for term in filter.split_whitespace() {
+        saw_term = true;
+        let expr = term.strip_prefix('-').unwrap_or(term);
+        let Some((field, pat)) = expr.split_once(':').or_else(|| expr.split_once('=')) else {
+            return false;
+        };
+        if !matches!(field, "status" | "account") {
+            return false;
+        }
+        if pat.is_empty()
+            || pat.contains(['(', ')', '"', '\''])
+            || pat
+                .strip_prefix('*')
+                .or_else(|| pat.strip_suffix('*'))
+                .unwrap_or(pat)
+                .contains('*')
+        {
+            return false;
+        }
+    }
+    saw_term
 }
 
 fn is_supported_list_format(fmt: Option<&str>) -> bool {
@@ -336,58 +318,21 @@ pub(in crate::gcloud) fn run(
             Some(run_revoke(cfg, accounts, *all, oauth_base, &env))
         }
 
-        AuthAction::ActivateServiceAccount {
-            account,
-            key_file,
-            password_file,
-            prompt_for_password,
-        } => run_activate_service_account(
-            cfg,
-            flags,
-            *account,
-            key_file,
-            *password_file,
-            *prompt_for_password,
-            oauth_base,
-            &env,
-        ),
+        AuthAction::ActivateServiceAccount { account, key_file } => {
+            run_activate_service_account(cfg, flags, *account, key_file, oauth_base, &env)
+        }
 
-        AuthAction::PrintAccessToken {
-            account,
-            scopes,
-            lifetime,
-            ..
-        } => Some(run_print_access_token(
-            cfg,
-            flags,
-            *account,
-            scopes.as_deref(),
-            *lifetime,
-            oauth_base,
-            &env,
+        AuthAction::PrintAccessToken { account, .. } => Some(run_print_access_token(
+            cfg, flags, *account, oauth_base, &env,
         )),
 
-        AuthAction::PrintIdentityToken {
-            account,
-            audiences,
-            token_format,
-            include_license,
-            include_email,
-        } => Some(run_print_identity_token(
-            cfg,
-            flags,
-            *account,
-            *audiences,
-            *token_format,
-            *include_license,
-            *include_email,
-            oauth_base,
+        AuthAction::PrintIdentityToken { account, audiences } => Some(run_print_identity_token(
+            cfg, flags, *account, *audiences, oauth_base,
         )),
 
-        AuthAction::AdcPrintAccessToken { scopes, lifetime } => Some(run_adc_print_access_token(
+        AuthAction::AdcPrintAccessToken { scopes } => Some(run_adc_print_access_token(
             cfg,
             scopes.as_deref(),
-            *lifetime,
             oauth_base,
             &env,
         )),
@@ -742,14 +687,11 @@ fn run_revoke(
 // 3. `gcloud auth activate-service-account`
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn run_activate_service_account(
     cfg: &LoadedConfig,
     flags: &GlobalFlags,
     positional_account: Option<&str>,
     key_file: &str,
-    password_file: Option<&str>,
-    prompt_for_password: bool,
     oauth_base: Option<&str>,
     env: &Env<'_>,
 ) -> Option<CliOutput> {
@@ -794,13 +736,6 @@ fn run_activate_service_account(
         // Legacy `.p12` key files: fall back to original `gcloud` if installed.
         return None;
     };
-
-    if password_file.is_some() || prompt_for_password {
-        return Some(err_out(
-            "auth.activate-service-account",
-            "Invalid value for [--password-file]: A .json service account key does not require a password.",
-        ));
-    }
 
     let requested_account = positional_account.or(flags.account.as_deref());
     let key_email = match json.get_str("client_email").filter(|s| !s.is_empty()) {
@@ -957,18 +892,9 @@ pub(in crate::gcloud) fn run_print_access_token(
     cfg: &LoadedConfig,
     flags: &GlobalFlags,
     positional_account: Option<&str>,
-    scopes: Option<&[String]>,
-    lifetime: Option<&str>,
     oauth_base: Option<&str>,
     env: &Env<'_>,
 ) -> CliOutput {
-    if lifetime.is_some() {
-        return err_out(
-            "auth.print-access-token",
-            "Invalid value for [--lifetime]: Lifetime flag is for service account impersonation only. It must be used together with the --impersonate-service-account flag.",
-        );
-    }
-
     // Explicit `CLOUDSDK_AUTH_ACCESS_TOKEN` takes precedence (never cached,
     // never falls back to ADC).
     if let Some(tok) = env.nonempty("CLOUDSDK_AUTH_ACCESS_TOKEN") {
@@ -982,7 +908,7 @@ pub(in crate::gcloud) fn run_print_access_token(
         .or(flags.account.as_deref())
         .or_else(|| cfg.property("core", "account"));
 
-    match token::get_cli_access_token(&cfg.config_dir, account, scopes, oauth_base, None) {
+    match token::get_cli_access_token(&cfg.config_dir, account, None, oauth_base, None) {
         Ok(cached) => local(0, format!("{}\n", cached.token), String::new()),
         Err(e) => token_err_out("auth.print-access-token", &e),
     }
@@ -992,30 +918,13 @@ pub(in crate::gcloud) fn run_print_access_token(
 // 5. `gcloud auth print-identity-token`
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn run_print_identity_token(
     cfg: &LoadedConfig,
     flags: &GlobalFlags,
     positional_account: Option<&str>,
     audiences: Option<&str>,
-    token_format: Option<&str>,
-    include_license: bool,
-    include_email: bool,
     oauth_base: Option<&str>,
 ) -> CliOutput {
-    if token_format.is_some() || include_license {
-        return err_out(
-            "auth.print-identity-token",
-            "Invalid account type for `--token-format` or `--include-license`. Requires a valid GCE service account.",
-        );
-    }
-    if include_email {
-        return err_out(
-            "auth.print-identity-token",
-            "Invalid account type for `--include-email`. Requires an impersonate service account.",
-        );
-    }
-
     let account = positional_account
         .or(flags.account.as_deref())
         .or_else(|| cfg.property("core", "account"));
@@ -1033,17 +942,9 @@ fn run_print_identity_token(
 fn run_adc_print_access_token(
     cfg: &LoadedConfig,
     scopes: Option<&[String]>,
-    lifetime: Option<&str>,
     oauth_base: Option<&str>,
     env: &Env<'_>,
 ) -> CliOutput {
-    if lifetime.is_some() {
-        return err_out(
-            "auth.application-default.print-access-token",
-            "Invalid value for [--lifetime]: Lifetime flag is for service account impersonation only. It must be used together with either --impersonate-service-account flag or auth/impersonate_service_account property, or the application default credential json file must have `impersonated_service_account` type.",
-        );
-    }
-
     let gac = env.nonempty("GOOGLE_APPLICATION_CREDENTIALS");
     match token::get_adc_access_token(&cfg.config_dir, gac, scopes, oauth_base) {
         Ok(cached) => local(0, format!("{}\n", cached.token), String::new()),

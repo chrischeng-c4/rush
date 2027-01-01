@@ -613,7 +613,9 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
         ["config", "list", rest @ ..] if rest.len() <= 1 => {
             Read::ConfigList(rest.first().copied(), parse_config_list_format(fmt)?)
         }
-        ["auth", "print-access-token", rest @ ..] if rest.len() <= 1 && fmt.is_none() => {
+        ["auth", "print-access-token", rest @ ..]
+            if rest.len() <= 1 && fmt.is_none() && flags.billing_project.is_none() =>
+        {
             Read::Token(rest.first().copied())
         }
         ["storage", "ls", rest @ ..] if fmt.is_none() && rest.len() <= 1 => {
@@ -882,12 +884,7 @@ fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput
     if let Some((auth_flags, auth_action)) = auth::parse(args) {
         let is_plain_print_token = matches!(
             auth_action,
-            auth::AuthAction::PrintAccessToken {
-                scopes: None,
-                lifetime: None,
-                format: None,
-                ..
-            }
+            auth::AuthAction::PrintAccessToken { format: None, .. }
         );
         if !is_plain_print_token {
             let cfg = load_effective_config(prog, &auth_flags, env.vars, env.temp)?;
