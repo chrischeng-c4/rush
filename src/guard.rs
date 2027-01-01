@@ -2997,18 +2997,10 @@ impl<'a> Guard<'a> {
                     return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
                 }
             };
-            let set = match protected {
-                Some(ref s) => s,
-                None => {
-                    let root_refs: Vec<&Path> = git_roots.iter().map(PathBuf::as_path).collect();
-                    match ProtectedSet::new(&root_refs, home, rules) {
-                        Ok(s) => protected.insert(s),
-                        Err(reason) => {
-                            return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
-                        }
-                    }
-                }
-            };
+            let set = protected.get_or_insert_with(|| {
+                let root_refs: Vec<&Path> = git_roots.iter().map(PathBuf::as_path).collect();
+                ProtectedSet::new(&root_refs, home, rules)
+            });
             if let Some(reason) = set.check(program, op, &target) {
                 return Verdict::Deny(reason);
             }
@@ -4661,11 +4653,7 @@ struct ProtectedSet<'a> {
 }
 
 impl<'a> ProtectedSet<'a> {
-    fn new(
-        git_roots: &[&Path],
-        home: Option<&Path>,
-        rules: ProtectedRules<'a>,
-    ) -> Result<Self, String> {
+    fn new(git_roots: &[&Path], home: Option<&Path>, rules: ProtectedRules<'a>) -> Self {
         let mut root_ids = Vec::new();
         collect_path_ids(&mut root_ids, Path::new("/"));
 
@@ -4676,24 +4664,48 @@ impl<'a> ProtectedSet<'a> {
 
         let (home_entry, trash_entry) =
             if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
-                let home_canon = resolve_path(home_p, true)
-                    .map_err(|e| format!("cannot verify home directory ({e})"))?;
+                let home_entry = match resolve_path(home_p, true) {
+                    Ok(h) => Some((h.path, h.target_id)),
+                    Err(_) if home_p.is_absolute() => Some((lexical_normalize(home_p), None)),
+                    Err(_) => None,
+                };
                 let trash_p = home_p.join(".Trash");
-                let trash_canon = resolve_path(&trash_p, true)
-                    .map_err(|e| format!("cannot verify Trash directory ({e})"))?;
-                let trash_link = resolve_path(&trash_p, false)
-                    .map_err(|e| format!("cannot verify Trash directory ({e})"))?;
-                let mut trash_ids = Vec::new();
-                if let Some(id) = trash_canon.target_id {
-                    push_unique_id(&mut trash_ids, id);
-                }
-                if let Some(id) = trash_link.target_id {
-                    push_unique_id(&mut trash_ids, id);
-                }
-                (
-                    Some((home_canon.path, home_canon.target_id)),
-                    Some((trash_canon.path, trash_link.path, trash_ids)),
-                )
+                let trash_canon = resolve_path(&trash_p, true).ok();
+                let trash_link = resolve_path(&trash_p, false).ok();
+                let trash_entry = match (trash_canon, trash_link) {
+                    (Some(canon), Some(link)) => {
+                        let mut trash_ids = Vec::new();
+                        if let Some(id) = canon.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        if let Some(id) = link.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        Some((canon.path, link.path, trash_ids))
+                    }
+                    (Some(canon), None) => {
+                        let mut trash_ids = Vec::new();
+                        if let Some(id) = canon.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        let link_path = lexical_normalize(&trash_p);
+                        Some((canon.path, link_path, trash_ids))
+                    }
+                    (None, Some(link)) => {
+                        let mut trash_ids = Vec::new();
+                        if let Some(id) = link.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        let canon_path = link.path.clone();
+                        Some((canon_path, link.path, trash_ids))
+                    }
+                    (None, None) => home_entry
+                        .as_ref()
+                        .map(|(h, _)| h.join(".Trash"))
+                        .or_else(|| trash_p.is_absolute().then(|| lexical_normalize(&trash_p)))
+                        .map(|p| (p.clone(), p, Vec::new())),
+                };
+                (home_entry, trash_entry)
             } else {
                 (None, None)
             };
@@ -4707,7 +4719,7 @@ impl<'a> ProtectedSet<'a> {
             collect_path_ids(&mut exact_ids, Path::new(exact));
         }
 
-        Ok(Self {
+        Self {
             rules,
             root_ids,
             git_roots,
@@ -4715,7 +4727,7 @@ impl<'a> ProtectedSet<'a> {
             trash: trash_entry,
             prefix_ids,
             exact_ids,
-        })
+        }
     }
 
     fn check(&self, program: &str, raw_op: &str, resolved: &ResolvedPath) -> Option<String> {
