@@ -31,6 +31,7 @@
 pub(crate) mod errors;
 mod output;
 mod reads;
+pub(crate) mod store;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
