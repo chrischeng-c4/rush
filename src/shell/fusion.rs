@@ -62,7 +62,7 @@ impl Shell {
         check: agent::GrepStdin,
         mut filter: sys::Filter,
     ) -> sys::Filter {
-        let (zsh, snapshot, _) = self.opts.grep_fn.as_ref().unwrap().clone();
+        let agent::GrepFn { zsh, snapshot, .. } = self.opts.grep_fn.as_ref().unwrap().clone();
         let guard = self.opts.guard;
         // The normal spawn path also inherits environ when it is pristine.
         let exported = (!self.env_pristine).then(|| {
@@ -179,7 +179,7 @@ impl Shell {
             ) else {
                 break;
             };
-            if name == "grep" && self.opts.grep_fn.is_some() {
+            if let Some(gfn) = self.opts.grep_fn.as_ref().filter(|_| name == "grep") {
                 if snapshot.is_some()
                     || !tools::snapshot_source(&producer[0], &producer[1..], false)
                 {
@@ -187,7 +187,11 @@ impl Shell {
                 }
                 let args: Vec<_> = argv.into_iter().skip(1).collect();
                 let words: Vec<_> = args.iter().map(String::as_str).collect();
-                let Some(check) = agent::GrepStdin::new(&words) else {
+                if gfn.opt_guard && (gfn.alias || agent::grep_opt_guard_collision(&words).is_some())
+                {
+                    break;
+                }
+                let Some(check) = agent::GrepStdin::new(&words, gfn.opt_guard) else {
                     break;
                 };
                 snapshot = Some((filters.len(), args, check));

@@ -1424,7 +1424,12 @@ pub fn classify_program(prog: &Program) -> String {
 
 /// Structural estimate only. Reuse the argument parsers but do not expand
 /// globs, resolve PATH, inspect input files or run snapshot functions.
-pub fn fusion_coverage(prog: &Program, find_fn: bool, grep_fn: bool) -> (bool, usize) {
+pub fn fusion_coverage(
+    prog: &Program,
+    find_fn: bool,
+    grep_fn: bool,
+    grep_v358: bool,
+) -> (bool, usize) {
     let role = |cmd: &Command| -> Option<(bool, bool, bool)> {
         let Command::Simple(sc) = cmd else {
             return None;
@@ -1447,7 +1452,7 @@ pub fn fusion_coverage(prog: &Program, find_fn: bool, grep_fn: bool) -> (bool, u
         let wrapped = grep_fn && name == "grep";
         if wrapped {
             let words = args.iter().map(String::as_str).collect::<Vec<_>>();
-            crate::agent::GrepStdin::new(&words)?;
+            crate::agent::GrepStdin::new(&words, grep_v358)?;
         }
         Some((
             reads,
@@ -1494,7 +1499,7 @@ mod tests {
     fn cf(s: &str) -> Vec<CommandForm> {
         let p = parse_zsh(s).unwrap();
         let _ = classify_program(&p);
-        let _ = fusion_coverage(&p, false, false);
+        let _ = fusion_coverage(&p, false, false, false);
         let mut out = Vec::new();
         collect_commands(&p, &mut out);
         out

@@ -296,8 +296,13 @@ find data -type f -name '*.json' -print0 | xargs -0 jq -r '.name' | grep '^a' | 
 
 - [`KNOWN_GREP_VERSIONS`](src/agent.rs) 保存已驗證的 Claude `grep` 定義。比對時會排除 home 目錄和執行檔路徑。未知定義交給 zsh。
 - 兩個執行檔都不能執行時（例如 Claude Code 更新後舊路徑消失），function 改執行 `command grep`。rush 在指令裡第一個 `grep` 時檢查這兩個路徑（不快取），不成立就把整條指令交給 zsh。沒有 `grep` 的指令不檢查。
-- 檢查目前的 snapshot：`rush --agent-grep-hash ~/.claude/shell-snapshots/<最新的 snapshot>`，會印出雜湊與 `known` 或 `not known`。
-- 新版若顯示 `not known`，先將去除個人路徑的版本加進 `tests/fixtures/`，比對兩種 locale 下的輸出、狀態與回退，再擴充版本表。可用 `cargo test --locked --test agent_prefix grep_function_of_claude_code` 核對本機的 ugrep。
+- 檢查目前的 snapshot：`rush --agent-grep-hash ~/.claude/shell-snapshots/<最新的 snapshot>`，會印出雜湊與 `known`、`function not known: strict candidate`，或 `function not known: diagnostic only; not eligible for KNOWN_GREP_VERSIONS`。
+- 若顯示 `strict candidate`，表示通過嚴格核對但尚未登錄：
+  1. 將去除個人路徑的函式存成 `tests/fixtures/claude_grep_function_v<version>.txt`。
+  2. 新增實際載入該候選 fixture 的版本專屬比對測試（例如 `tests/snapshot_<version>.rs`，可參考 `tests/snapshot_2_1_358.rs`），確認 `C` 與 `en_US.UTF-8` 兩種 locale 下與原函式在 `/bin/zsh` 的 stdout、stderr、狀態與回退一致，並用 `RUSH_AGENT_TRACE` 斷言支援的形式確實走 `rush`（避免全退回 `zsh` 誤判通過），以及改動過的候選 fixture 會退回 `zsh` 並記錄 `function not known`。
+  3. 將版本、嚴格雜湊、fixture 路徑與 `opt_guard` 加入 `src/agent.rs` 的 `KNOWN_GREP_VERSIONS`，執行 `cargo test --locked --test snapshot_<version> -- --nocapture`（並確認候選 fixture 錯誤時測試真的會失敗）。
+  4. 另可執行 `cargo test --locked --test agent_prefix grep_function_of_claude_code` 作為 **ugrep 回歸測試**（該測試固定讀取舊版 2.1.346 的 `tests/fixtures/claude_grep_function.txt`，**不會**測到新加入的候選 fixture）。
+- 若顯示 `diagnostic only`，表示函式重複定義或結構未通過嚴格核對（例如路徑與執行檔不符、多出選項）；該雜湊僅供診斷，**不可**直接填入 `KNOWN_GREP_VERSIONS`，須先確認重複定義或更新 `grep_function_hash` 核對規則，再重新取得嚴格候選值。
 - 即使雜湊沒變，`claude` 執行檔裡的 ugrep 也可能隨版本改變行為；升級 Claude Code 後重跑同一個測試即可確認。
 - Claude 的 `find` 對已驗證的兩種函式和唯讀參數，直接啟動該函式會選的 `bfs`，保留深度優先順序、排除目錄與狀態轉換。兩個 helper 都不可執行時依 `PATH` 選用原生 find。其他定義仍交給 zsh。詳見 [021](docs/issues/021-agent-pipelines.md)。
 

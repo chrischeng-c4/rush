@@ -80,7 +80,7 @@ pub struct Opts {
     /// Agent prefix mode, and the snapshot has the `grep` function of Claude Code: the
     /// path of zsh and of the snapshot, and true if the alias of `grep` is in force too.
     /// See `agent::grep_run`.
-    pub grep_fn: Option<(String, String, bool)>,
+    pub grep_fn: Option<crate::agent::GrepFn>,
     pub find_fn: Option<Rc<crate::agent_find::Programs>>,
 }
 
@@ -3064,6 +3064,11 @@ impl Shell {
                 // Even an exec-mode child must map the wrapper status.
                 // A directly launched pipeline stage is reaped by run_pipe_groups.
                 let launch = if let Some(path) = wrapper.executable() {
+                    if wrapper.rejects_prune_delete(&argv[1..], self.get_var("IFS").as_deref()) {
+                        sys::err_raw(crate::agent_find::PRUNE_DELETE_MSG);
+                        self.restore(saved);
+                        return Ok(Launch::Done(2));
+                    }
                     let bfs = wrapper.bfs_argv(&argv[1..]);
                     self.spawn_as(&bfs, &temp, Mode::Wait, Some(path))
                 } else {
@@ -3085,7 +3090,13 @@ impl Shell {
         // standard input of the shell, if this command has another one
         let mut keep0 = -1;
         if tool && argv[0] == "grep" {
-            if let Some((zsh, snapshot, alias)) = self.opts.grep_fn.clone() {
+            if let Some(crate::agent::GrepFn {
+                zsh,
+                snapshot,
+                alias,
+                opt_guard,
+            }) = self.opts.grep_fn.clone()
+            {
                 use crate::agent::GrepRun;
                 // a file that rush cannot read as ugrep does: the function
                 // searches it alone, and its output is read here
@@ -3093,7 +3104,7 @@ impl Shell {
                     let call = crate::agent::grep_zsh_argv(&zsh, &snapshot, call);
                     self.capture(&call, &temp)
                 };
-                let step = crate::agent::grep_run(&argv[1..], alias, &mut child);
+                let step = crate::agent::grep_run(&argv[1..], alias, opt_guard, &mut child);
                 let input = match step {
                     GrepRun::No | GrepRun::Rush(None) => -1,
                     GrepRun::Rush(Some(fd)) => fd,

@@ -6,11 +6,18 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 const TEMPLATE: &str = include_str!("../tests/fixtures/claude_find_function.txt");
+const TEMPLATE_2_1_358: &str = include_str!("../tests/fixtures/claude_find_function_v2.1.358.txt");
 const JOBS: &str = r" ! \builtin jobs -Z \_ 2>/dev/null;";
+pub(crate) const PRUNE_DELETE_MSG: &str = "find: -prune does nothing with -delete, because -delete visits each folder's contents first. Nothing was deleted. Use -exec rm {} + in place of -delete.";
+
+pub(crate) struct MatchedFind {
+    pub paths: [String; 2],
+    pub reject_prune_delete: bool,
+}
 
 /// Match the entire function, including the binding between each -x check and
-/// the program it actually calls. Only the two known jobs variants are allowed.
-pub(crate) fn programs(text: &str, home: &str) -> Option<[String; 2]> {
+/// the program it actually calls. Only known templates and the two jobs variants are allowed.
+pub(crate) fn programs(text: &str, home: &str) -> Option<MatchedFind> {
     let (parent, _) = home.rsplit_once('/')?;
     if parent.is_empty() || !literal_path(home) {
         return None;
@@ -35,27 +42,55 @@ pub(crate) fn programs(text: &str, home: &str) -> Option<[String; 2]> {
     let executable = |word: &str| {
         let path = crate::agent::unquote_value(word)?;
         (path.starts_with('/')
-            && !path.contains(['\0', '\n', '\r', '@'])
+            && !path.contains(['\0', '\n', '\r'])
             && (word.starts_with('\'') || literal_path(word)))
         .then_some(path)
     };
     let paths = [executable(first)?, executable(second)?];
-    let expected = TEMPLATE
-        .trim_end()
-        .replace("@HOME@", home)
-        .replace("@PARENT@", parent)
-        .replace("@CLAUDE1@", first)
-        .replace("@CLAUDE2@", second);
-    if body != expected && body != expected.replace(JOBS, "") {
-        return None;
+    for (template, reject_prune_delete) in [(TEMPLATE, false), (TEMPLATE_2_1_358, true)] {
+        let expected = expand_template(template.trim_end(), home, parent, first, second);
+        if body == expected || body == expected.replace(JOBS, "") {
+            return Some(MatchedFind {
+                paths,
+                reject_prune_delete,
+            });
+        }
     }
-    Some(paths)
+    None
+}
+
+/// Single-pass template marker replacement so substituted values containing literal
+/// `@HOME@`, `@PARENT@`, `@CLAUDE1@`, or `@CLAUDE2@` are never re-scanned or double-replaced.
+fn expand_template(template: &str, home: &str, parent: &str, first: &str, second: &str) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(i) = rest.find('@') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let matched = [
+            ("@HOME@", home),
+            ("@PARENT@", parent),
+            ("@CLAUDE1@", first),
+            ("@CLAUDE2@", second),
+        ]
+        .into_iter()
+        .find_map(|(k, v)| after.strip_prefix(k).map(|r| (v, r)));
+        if let Some((v, r)) = matched {
+            out.push_str(v);
+            rest = r;
+        } else {
+            out.push('@');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn literal_path(s: &str) -> bool {
     s.starts_with('/')
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.-@".contains(&b))
 }
 
 /// Only literal roots and read-only predicates. Validate before any stage
@@ -106,6 +141,7 @@ pub(crate) fn status(code: i32) -> i32 {
 pub(crate) struct Programs {
     pub paths: [String; 2],
     pub home: String,
+    pub reject_prune_delete: bool,
 }
 
 impl Programs {
@@ -115,12 +151,40 @@ impl Programs {
         })
     }
 
+    pub fn rejects_prune_delete(&self, args: &[String], ifs: Option<&str>) -> bool {
+        if !self.reject_prune_delete || args.is_empty() {
+            return false;
+        }
+        let sep = match ifs {
+            None => " ",
+            Some("") => "",
+            Some(s) => &s[..s.chars().next().map_or(0, char::len_utf8)],
+        };
+        let joined = format!(" {} ", args.join(sep));
+        joined.contains(" -prune ") && joined.contains(" -delete ")
+    }
+
     pub fn bfs_argv(&self, args: &[String]) -> Vec<String> {
         let mut argv = Vec::with_capacity(args.len() + 24);
         argv.extend(["bfs", "-S", "dfs", "-regextype", "findutils-default"].map(String::from));
-        let named = args
-            .iter()
-            .any(|s| s.contains("Containers") || s.contains("containers") || s == "-print0");
+        let named = args.iter().any(|s| {
+            s.contains("Containers")
+                || s.contains("containers")
+                || matches!(
+                    s.as_str(),
+                    "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-delete"
+                        | "-rm"
+                        | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
+                        | "-fls"
+                        | "-print0"
+                )
+        });
         if !named {
             let home = &self.home;
             let library = format!("{home}/Library");

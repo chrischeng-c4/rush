@@ -253,7 +253,18 @@ fn check_claude_snapshot_script_known_and_not_known() {
     assert_eq!(o3.status.code(), Some(1), "stdout={s3}");
     assert!(s3.contains("not known"), "{s3}");
     assert!(s3.contains("README.md"), "missing README hint: {s3}");
-    assert!(s3.contains("GREP_FUNCTION_HASH"), "missing hash hint: {s3}");
+    assert!(
+        s3.contains("KNOWN_GREP_VERSIONS"),
+        "missing KNOWN_GREP_VERSIONS hint: {s3}"
+    );
+    assert!(
+        s3.contains("diagnostic only") && s3.contains("CANNOT be added directly"),
+        "missing diagnostic-only warning: {s3}"
+    );
+    assert!(
+        !s3.contains("GREP_FUNCTION_HASH"),
+        "obsolete GREP_FUNCTION_HASH hint remains: {s3}"
+    );
 }
 
 #[test]

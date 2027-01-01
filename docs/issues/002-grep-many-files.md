@@ -56,4 +56,4 @@ Claude Code 的 `grep` 是 snapshot 裡的 function（ugrep）。現在 rush 只
 - 多檔案的內容比對與單一檔案不同：要處理檔名前綴（`-H`、`-h` 的預設值）與 `-c`、`-l` 的計數。
 - 比對對象是 ugrep，不是系統 grep；系統 grep 的結果不能作為依據。ugrep 與系統 grep 的細節不同（例如 `-r` 是否跟隨 symlink），所以接手範圍要小，寧可多交給 zsh。
 - 固定順序與 zsh 的順序不同。比對時只比較檔案之間的內容，不比較檔案之間的順序。
-- 若 Claude Code 改版，`GREP_FUNCTION_HASH` 會失效，所有 grep 都回到 zsh（見 008）。
+- 若 Claude Code 改版，`function grep` 的嚴格雜湊會不在 `KNOWN_GREP_VERSIONS`（或未通過嚴格核對），所有 grep 都回到 zsh（見 008）。
