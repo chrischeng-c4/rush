@@ -2847,6 +2847,7 @@ impl<'a> Guard<'a> {
         if operands.is_empty() {
             return Verdict::Allow;
         }
+        let mut trap_unknown: Option<&str> = None;
         if !self.runtime {
             // what about an operand is known only when the command runs
             asks_for_the_directory();
@@ -2867,6 +2868,7 @@ impl<'a> Guard<'a> {
                 Some(_) => None,
             };
             if self.trap {
+                trap_unknown = operands.iter().find_map(|op| unknown(op));
                 operands.retain(|op| unknown(op).is_none());
                 if operands.is_empty() && defined::inside() {
                     return Verdict::Allow;
@@ -2935,6 +2937,14 @@ impl<'a> Guard<'a> {
             };
             if let Some(reason) = set.check(program, op, &target) {
                 return Verdict::Deny(reason);
+            }
+        }
+        if let Some(what) = trap_unknown {
+            if root.is_none() {
+                let verb = if what == "targets" { "are" } else { "is" };
+                return Verdict::Runtime(format!(
+                    "the {what} of `{program}' {verb} known only when it runs"
+                ));
             }
         }
         Verdict::Allow
