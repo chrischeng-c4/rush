@@ -728,3 +728,99 @@ fn remote_deletion_is_denied_and_nothing_is_sent() {
     }
     assert!(server.accept().is_err(), "a request reached the server");
 }
+
+/// Wrappers that change the working directory (`env -C` / `--chdir`, chained `env`,
+/// `env -S`, `find -execdir`) must resolve relative delete targets against the actual
+/// execution directory, and deny when that directory cannot be determined.
+#[test]
+fn wrapper_chdir_resolves_relative_targets_and_denies_unknown_dir() {
+    let env = Env::new("guard-env-chdir");
+    let trash = env.fx.dir.join("home/.Trash");
+    let safe = env.fx.dir.join("safe_dir");
+    std::fs::create_dir_all(&trash).unwrap();
+    std::fs::create_dir_all(&safe).unwrap();
+    std::fs::write(trash.join("saved.txt"), "safe").unwrap();
+    std::os::unix::fs::symlink(&trash, env.nested.join("link_trash")).unwrap();
+
+    let must_deny = [
+        "env -C ../../home/.Trash rm -f saved.txt",
+        "env -C../../home/.Trash rm -f saved.txt",
+        "env --chdir ../../home/.Trash rm -f saved.txt",
+        "env --chdir=../../home/.Trash rm -f saved.txt",
+        "env -iC ../../home/.Trash rm -f saved.txt",
+        "env -u FOO -C ../../home/.Trash rm -f saved.txt",
+        "env -C .. env -C ../home/.Trash rm -f saved.txt",
+        "env -C link_trash rm -f saved.txt",
+        "env -C ../.. rm -rf home",
+        "env -C ../.. rm -rf repo",
+        "env -C ../../home/.Trash sh -c 'rm -f saved.txt'",
+        "env -C ../../home/.Trash -S 'rm -f saved.txt'",
+        "env -S '-C ../../home/.Trash rm -f saved.txt'",
+        "env -C /etc rm -f hosts",
+        "env -C / rm -rf etc",
+        "env -C / rm -rf tmp",
+        "env -C /no-such-rush-dir-xyz rm -f ok",
+        "env -C '' rm -f ok",
+        "env -C \"$D\" rm -f saved.txt; typeset -i q=1",
+        "sh -c 'env -C \"$D\" rm -f saved.txt'",
+        "trap 'env -C \"$D\" rm -f saved.txt' EXIT; typeset -i q=1",
+        "D=../../home/.Trash; env -C \"$D\" rm -f saved.txt",
+        "D=/no-such-rush-dir-xyz; env -C \"$D\" rm -f ok",
+        "env -C \"$D\" rm -f /etc/hosts",
+        "find . -execdir sh -c 'rm -f ok' \\;",
+    ];
+    for cmd in must_deny {
+        let (o, log, _) = env.run_at_env(&env.nested, cmd, &[("D", "../../safe_dir")]);
+        assert_eq!(
+            o.code, 126,
+            "expected `{cmd}` to be denied with 126, got {} stderr={:?}",
+            o.code, o.stderr
+        );
+        assert!(
+            o.stderr.contains("guard: not run:"),
+            "expected guard message for `{cmd}`, got {:?}",
+            o.stderr
+        );
+        assert_eq!(log, "", "stub ran for `{cmd}`: {log:?}");
+    }
+
+    // Starting outside the Git repo, `env -C` into the repo still protects that Git root.
+    for cmd in [
+        "env -C ../repo/nested rm -rf ../../repo",
+        "env -C ../repo rm -rf ../repo",
+    ] {
+        let (o, log, _) = env.run_at_env(&safe, cmd, &[]);
+        assert_eq!(
+            o.code, 126,
+            "outside `{cmd}` should be denied, got {} stderr={:?}",
+            o.code, o.stderr
+        );
+        assert_eq!(log, "", "stub ran for `{cmd}`: {log:?}");
+    }
+
+    // Safe wrapper directories (and `-u -C` where `-C` is not a chdir flag) stay allowed.
+    for cmd in [
+        "env -C ../../safe_dir rm -f ok",
+        "env --chdir=../../safe_dir rm -f ok",
+        "env -C .. env -C ../safe_dir rm -f ok",
+        "D=../../safe_dir; env -C \"$D\" rm -f ok",
+        "env -u -C rm -f ok",
+    ] {
+        let (o, log, _) = env.run_at_env(&env.nested, cmd, &[]);
+        assert_eq!(
+            o.code, 0,
+            "expected safe `{cmd}` to succeed, got {} stderr={:?}",
+            o.code, o.stderr
+        );
+        assert!(
+            log.contains("RAN env"),
+            "expected env stub to run for `{cmd}`, log={log:?}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(trash.join("saved.txt")).unwrap(),
+        "safe"
+    );
+    env.files_are_kept();
+}
