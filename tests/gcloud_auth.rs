@@ -1,0 +1,1651 @@
+//! Integration tests for Issue #393 Work B (`gcloud` credentials, tokens,
+//! `auth` commands, and native token resolution for all existing reads
+//! including daemon and #345).
+//!
+//! Rules enforced by every test here:
+//! - Loopback mock OAuth & API servers only; no test reaches Google.
+//! - Temporary `HOME` / `CLOUDSDK_CONFIG`; never reads or writes `~/.config/gcloud`.
+//! - Fake accounts, fake tokens, and freshly generated throwaway RSA keys.
+//! - Every child process starts through `common::command`.
+//! - No original `gcloud` binary on client or daemon `PATH`.
+#![cfg(target_os = "macos")]
+
+mod common;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::RUSH;
+
+// ---------------------------------------------------------------------------
+// Test Harness Helpers
+// ---------------------------------------------------------------------------
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = PathBuf::from(format!("/tmp/rgc-auth-{}-{tag}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CapturedReq {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+struct MockServer {
+    base: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    requests: Arc<Mutex<Vec<CapturedReq>>>,
+}
+
+impl MockServer {
+    fn start<F>(handler: F) -> Option<Self>
+    where
+        F: Fn(&CapturedReq) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(_) => {
+                common::skipped("loopback TCP bind unavailable in sandbox");
+                return None;
+            }
+        };
+        let addr = listener.local_addr().ok()?;
+        if std::net::TcpStream::connect(addr).is_err() {
+            common::skipped("loopback TCP connect unavailable in sandbox");
+            return None;
+        }
+        listener.set_nonblocking(true).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs_bg = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let Some(req) = read_http_request(&mut stream) else {
+                            continue;
+                        };
+                        let (status, body) = handler(&req);
+                        reqs_bg.lock().unwrap().push(req);
+                        let reason = match status {
+                            200 => "OK",
+                            400 => "Bad Request",
+                            401 => "Unauthorized",
+                            403 => "Forbidden",
+                            404 => "Not Found",
+                            500 => "Internal Server Error",
+                            _ => "Status",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Some(Self {
+            base: format!("http://{addr}"),
+            stop,
+            handle: Some(handle),
+            requests,
+        })
+    }
+
+    fn take_requests(&self) -> Vec<CapturedReq> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<CapturedReq> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if raw.len() >= end + content_len {
+                break;
+            }
+        }
+    }
+    let end = header_end?;
+    let head = String::from_utf8_lossy(&raw[..end - 4]);
+    let mut lines = head.lines();
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let body_end = (end + content_len).min(raw.len());
+    let body = String::from_utf8_lossy(&raw[end..body_end]).into_owned();
+    Some(CapturedReq {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+struct DaemonGuard {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl DaemonGuard {
+    fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
+        let mut cmd = common::command(RUSH);
+        cmd.args(["--daemon", "--dir"])
+            .arg(dir)
+            .args(["--gate-limit", "4"])
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn rush --daemon");
+        let sock = dir.join("rpc.sock");
+        let fifo = dir.join("rpc.fifo");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if (sock.exists() && UnixStream::connect(&sock).is_ok()) || fifo.exists() {
+                let guard = Self {
+                    child,
+                    dir: dir.to_path_buf(),
+                };
+                if guard.rpc("{\"op\":\"status\"}").contains("\"ok\":true") {
+                    return guard;
+                }
+                std::mem::forget(guard);
+                unreachable!();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("rush --daemon did not start in time");
+    }
+
+    fn rpc(&self, req_line: &str) -> String {
+        if let Ok(mut stream) = UnixStream::connect(self.dir.join("rpc.sock")) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(req_line.as_bytes()).unwrap();
+            stream.write_all(b"\n").unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            return line;
+        }
+        String::new()
+    }
+
+    fn stop(mut self) {
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn rush_gcloud(
+    home: &Path,
+    cfg_dir: &Path,
+    daemon_dir: &Path,
+    cmd_str: &str,
+    extra_env: &[(&str, &str)],
+) -> Output {
+    let mut cmd = common::command(RUSH);
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("CLOUDSDK_CONFIG", cfg_dir)
+        .env("RUSH_DAEMON_DIR", daemon_dir)
+        .env("PATH", "")
+        .env("LC_ALL", "C")
+        .current_dir(home)
+        .args(["-c", cmd_str]);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run rush")
+}
+
+fn out_tuple(o: &Output) -> (i32, String, String) {
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn run_python(script: &str, args: &[&str]) -> Output {
+    let mut cmd = common::command("/usr/bin/python3");
+    cmd.args(["-c", script]).args(args);
+    cmd.output().expect("run python3")
+}
+
+fn openssl(args: &[&str]) -> Vec<u8> {
+    let out = common::command("/usr/bin/openssl")
+        .args(args)
+        .output()
+        .expect("run openssl");
+    assert!(out.status.success(), "openssl failed: {out:?}");
+    out.stdout
+}
+
+fn make_service_account_key(dir: &Path, email: &str, token_uri: &str) -> (PathBuf, PathBuf) {
+    let pem = dir.join(format!("{email}.pem"));
+    openssl(&[
+        "genpkey",
+        "-algorithm",
+        "RSA",
+        "-pkeyopt",
+        "rsa_keygen_bits:2048",
+        "-out",
+        pem.to_str().unwrap(),
+    ]);
+    let key = fs::read_to_string(&pem).unwrap().replace('\n', "\\n");
+    let json_path = dir.join(format!("{email}.json"));
+    let body = format!(
+        r#"{{
+  "type": "service_account",
+  "project_id": "demo-proj",
+  "private_key_id": "fake-key-id-001",
+  "private_key": "{key}",
+  "client_email": "{email}",
+  "client_id": "100000000000000000001",
+  "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+  "token_uri": "{token_uri}"
+}}"#
+    );
+    fs::write(&json_path, body).unwrap();
+    (json_path, pem)
+}
+
+/// Seed a credential into `credentials.db` using Python `sqlite3` (exact SDK 594.0.1 schema).
+fn seed_sqlite_credential(cfg_dir: &Path, account: &str, cred_json: &str) {
+    fs::create_dir_all(cfg_dir).unwrap();
+    let db = cfg_dir.join("credentials.db");
+    let out = run_python(
+        r#"
+import os, sqlite3, sys
+db_path, account, value = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.exists(db_path):
+    fd = os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.close(fd)
+conn = sqlite3.connect(db_path, isolation_level=None)
+conn.execute('CREATE TABLE IF NOT EXISTS "credentials" (account_id TEXT PRIMARY KEY, value BLOB)')
+conn.execute('REPLACE INTO "credentials" (account_id, value) VALUES (?, ?)', (account, value))
+conn.close()
+os.chmod(db_path, 0o600)
+"#,
+        &[db.to_str().unwrap(), account, cred_json],
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Seed an access token row into `access_tokens.db` using Python `sqlite3` (exact SDK 594.0.1 schema).
+fn seed_sqlite_access_token(
+    cfg_dir: &Path,
+    account: &str,
+    access_token: &str,
+    expiry_utc: &str,
+    id_token: Option<&str>,
+) {
+    fs::create_dir_all(cfg_dir).unwrap();
+    let db = cfg_dir.join("access_tokens.db");
+    let out = run_python(
+        r#"
+import os, sqlite3, sys
+db_path, account, tok, exp, idt = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+if not os.path.exists(db_path):
+    fd = os.open(db_path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.close(fd)
+conn = sqlite3.connect(db_path, isolation_level=None)
+conn.execute('''CREATE TABLE IF NOT EXISTS "access_tokens" (
+    account_id TEXT PRIMARY KEY,
+    access_token TEXT,
+    token_expiry TIMESTAMP,
+    rapt_token TEXT,
+    id_token TEXT,
+    regional_access_boundary TEXT,
+    regional_access_boundary_expiry TIMESTAMP
+)''')
+conn.execute(
+    'REPLACE INTO "access_tokens" (account_id, access_token, token_expiry, rapt_token, id_token, regional_access_boundary, regional_access_boundary_expiry) VALUES (?,?,?,?,?,?,?)',
+    (account, tok, exp, None, idt if idt else None, None, None),
+)
+conn.close()
+os.chmod(db_path, 0o600)
+"#,
+        &[
+            db.to_str().unwrap(),
+            account,
+            access_token,
+            expiry_utc,
+            id_token.unwrap_or(""),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn write_active_config(cfg_dir: &Path, account: Option<&str>, project: Option<&str>) {
+    let cfgs = cfg_dir.join("configurations");
+    fs::create_dir_all(&cfgs).unwrap();
+    fs::write(cfg_dir.join("active_config"), "default").unwrap();
+    let mut ini = String::from("[core]\n");
+    if let Some(a) = account {
+        ini.push_str(&format!("account = {a}\n"));
+    }
+    if let Some(p) = project {
+        ini.push_str(&format!("project = {p}\n"));
+    }
+    fs::write(cfgs.join("config_default"), ini).unwrap();
+}
+
+fn user_cred_json(client_id: &str, client_secret: &str, refresh_token: &str) -> String {
+    format!(
+        r#"{{
+  "client_id": "{client_id}",
+  "client_secret": "{client_secret}",
+  "refresh_token": "{refresh_token}",
+  "revoke_uri": "https://oauth2.googleapis.com/revoke",
+  "scopes": [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/cloud-platform"
+  ],
+  "token_uri": "https://oauth2.googleapis.com/token",
+  "type": "authorized_user",
+  "universe_domain": "googleapis.com"
+}}"#
+    )
+}
+
+fn assert_no_secrets_in_text(label: &str, text: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(
+            !text.contains(secret),
+            "secret {secret:?} leaked into {label}: {text}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. SQLite store compatibility, legacy_credentials, permissions & locking
+// ---------------------------------------------------------------------------
+
+#[test]
+fn activate_service_account_writes_sdk_compatible_sqlite_legacy_and_permissions() {
+    let Some(oauth) = MockServer::start(|req| {
+        match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/token") => (
+            200,
+            r#"{"access_token":"ya29.fake-sa-access-001","expires_in":3600,"token_type":"Bearer","id_token":"eyJhbGciOiJSUzI1NiJ9.eyJlbWFpbCI6InNhQGV4YW1wbGUuY29tIn0.sig"}"#.into(),
+        ),
+        _ => (404, "{}".into()),
+    }
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("sa-store");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&home).unwrap();
+    let email = "worker-bot@demo-proj.iam.gserviceaccount.com";
+    let (sa_json, sa_pem) =
+        make_service_account_key(tmp.path(), email, &format!("{}/token", oauth.base));
+
+    let cmd_str = format!(
+        "gcloud auth activate-service-account --key-file={} --project=demo-proj",
+        sa_json.display()
+    );
+    let (rc, stdout, stderr) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &cmd_str,
+        &[("RUSH_GCLOUD_OAUTH_BASE", &oauth.base)],
+    ));
+    assert_eq!(rc, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "Activated service account credentials for: [{email}]"
+        )),
+        "stderr={stderr}"
+    );
+
+    // Verify JWT RS256 signature was actually signed with the RSA private key.
+    let reqs = oauth.take_requests();
+    assert_eq!(reqs.len(), 1, "expected 1 token exchange: {reqs:?}");
+    let jwt = reqs[0]
+        .body
+        .split("assertion=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .replace("%2E", ".")
+        .replace("%3D", "=");
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3, "invalid jwt: {jwt}");
+    let pub_pem = tmp.path().join("pub.pem");
+    fs::write(
+        &pub_pem,
+        openssl(&["pkey", "-in", sa_pem.to_str().unwrap(), "-pubout"]),
+    )
+    .unwrap();
+    let sig_b64 = tmp.path().join("sig.b64");
+    let mut padded = parts[2].replace('-', "+").replace('_', "/");
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=');
+    }
+    fs::write(&sig_b64, padded).unwrap();
+    let sig_bin = openssl(&["base64", "-d", "-A", "-in", sig_b64.to_str().unwrap()]);
+    let sig_file = tmp.path().join("sig.bin");
+    let signed_file = tmp.path().join("signed.txt");
+    fs::write(&sig_file, sig_bin).unwrap();
+    fs::write(&signed_file, format!("{}.{}", parts[0], parts[1])).unwrap();
+    openssl(&[
+        "dgst",
+        "-sha256",
+        "-verify",
+        pub_pem.to_str().unwrap(),
+        "-signature",
+        sig_file.to_str().unwrap(),
+        signed_file.to_str().unwrap(),
+    ]);
+
+    // Verify credentials.db and access_tokens.db via Python sqlite3 (PARSE_DECLTYPES)
+    let py = run_python(
+        r#"
+import datetime, json, sqlite3, sys
+cfg, email = sys.argv[1], sys.argv[2]
+c1 = sqlite3.connect(cfg + "/credentials.db")
+assert c1.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+row = c1.execute('SELECT value FROM "credentials" WHERE account_id = ?', (email,)).fetchone()
+assert row is not None, "missing credential row"
+cred = json.loads(row[0])
+assert cred["type"] == "service_account"
+assert cred["client_email"] == email
+assert cred["project_id"] == "demo-proj"
+c1.close()
+
+c2 = sqlite3.connect(cfg + "/access_tokens.db", detect_types=sqlite3.PARSE_DECLTYPES)
+assert c2.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+cols = [r[1] for r in c2.execute('PRAGMA table_info("access_tokens")').fetchall()]
+for expected in ["account_id", "access_token", "token_expiry", "rapt_token", "id_token", "regional_access_boundary", "regional_access_boundary_expiry"]:
+    assert expected in cols, f"missing column {expected}: {cols}"
+trow = c2.execute('SELECT access_token, token_expiry FROM "access_tokens" WHERE account_id = ?', (email,)).fetchone()
+assert trow is not None, "missing access_token row"
+assert trow[0] == "ya29.fake-sa-access-001", trow
+assert isinstance(trow[1], datetime.datetime), f"expiry not datetime: {type(trow[1])} {trow[1]!r}"
+c2.close()
+print("SQLITE_OK")
+"#,
+        &[cfg.to_str().unwrap(), email],
+    );
+    assert!(
+        py.status.success() && String::from_utf8_lossy(&py.stdout).contains("SQLITE_OK"),
+        "{py:?}"
+    );
+
+    // Verify file permissions (0600 files, 0700 legacy dir) & legacy_credentials contents
+    assert_eq!(mode(&cfg.join("credentials.db")), 0o600);
+    assert_eq!(mode(&cfg.join("access_tokens.db")), 0o600);
+    let legacy_dir = cfg.join("legacy_credentials").join(email);
+    let legacy_adc = legacy_dir.join("adc.json");
+    let legacy_boto = legacy_dir.join(".boto");
+    assert_eq!(mode(&legacy_dir), 0o700);
+    assert_eq!(mode(&legacy_adc), 0o600);
+    assert_eq!(mode(&legacy_boto), 0o600);
+    assert!(fs::read_to_string(&legacy_adc).unwrap().contains(email));
+    assert!(fs::read_to_string(&legacy_boto)
+        .unwrap()
+        .contains("gs_service_key_file"));
+
+    // Verify active account & project were persisted
+    let (rc_a, out_a, _) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud config get-value account",
+        &[],
+    ));
+    assert_eq!((rc_a, out_a.trim()), (0, email));
+    let (rc_p, out_p, _) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud config get-value project",
+        &[],
+    ));
+    assert_eq!((rc_p, out_p.trim()), (0, "demo-proj"));
+
+    // Subsequent print-access-token uses cached token without hitting OAuth server
+    let (rc_t, out_t, err_t) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &[("RUSH_GCLOUD_OAUTH_BASE", &oauth.base)],
+    ));
+    assert_eq!(rc_t, 0, "stderr={err_t}");
+    assert_eq!(out_t, "ya29.fake-sa-access-001\n");
+    assert!(
+        oauth.take_requests().is_empty(),
+        "should hit access_tokens.db cache"
+    );
+}
+
+#[test]
+fn concurrent_sqlite_writes_with_python_and_coalesced_token_refresh() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_bg = Arc::clone(&counter);
+    let Some(oauth) = MockServer::start(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/token") => {
+                let n = counter_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                thread::sleep(Duration::from_millis(60));
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"ya29.coalesced-tok-{n}","expires_in":3600,"token_type":"Bearer"}}"#
+                    ),
+                )
+            }
+            _ => (404, "{}".into()),
+        }
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("concurrent");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&home).unwrap();
+    let acct = "alice@example.com";
+    write_active_config(&cfg, Some(acct), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        acct,
+        &user_cred_json(
+            "cid-recorded",
+            "csec-recorded",
+            "1//fake-refresh-concurrent",
+        ),
+    );
+    // Seed an already-expired token so all processes need a refresh.
+    seed_sqlite_access_token(&cfg, acct, "ya29.expired-old", "2020-01-01 00:00:00", None);
+
+    // Concurrent Python sqlite3 writer simulating official gcloud writing another account
+    let cfg_py = cfg.clone();
+    let py_writer = thread::spawn(move || {
+        let out = run_python(
+            r#"
+import sqlite3, sys, time
+cfg = sys.argv[1]
+for i in range(15):
+    c = sqlite3.connect(cfg + "/access_tokens.db", timeout=5.0, isolation_level=None)
+    c.execute('REPLACE INTO "access_tokens" (account_id, access_token, token_expiry, rapt_token, id_token, regional_access_boundary, regional_access_boundary_expiry) VALUES (?,?,?,?,?,?,?)',
+              (f"other-{i%3}@example.com", f"ya29.py-{i}", "2099-01-01 00:00:00", None, None, None, None))
+    c.close()
+    time.sleep(0.01)
+"#,
+            &[cfg_py.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "python writer failed: {out:?}");
+    });
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let h = home.clone();
+        let c = cfg.clone();
+        let d = daemon.clone();
+        let base = oauth.base.clone();
+        handles.push(thread::spawn(move || {
+            out_tuple(&rush_gcloud(
+                &h,
+                &c,
+                &d,
+                "gcloud auth print-access-token",
+                &[("RUSH_GCLOUD_OAUTH_BASE", &base)],
+            ))
+        }));
+    }
+
+    py_writer.join().unwrap();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for (rc, stdout, stderr) in &results {
+        assert_eq!(*rc, 0, "stderr={stderr}");
+        assert_eq!(
+            stdout, "ya29.coalesced-tok-1\n",
+            "all callers share single refresh"
+        );
+    }
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "expected exactly 1 OAuth refresh across 6 concurrent processes"
+    );
+    assert_eq!(mode(&cfg.join("access_tokens.db")), 0o600);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Strict CLI vs ADC vs explicit token isolation (040 §4.2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_account_adc_and_env_token_are_strictly_isolated() {
+    let Some(mock) = MockServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/token") => {
+            if req.body.contains("refresh_token=1%2F%2Fcli-a-refresh")
+                || req.body.contains("refresh_token=1//cli-a-refresh")
+            {
+                (
+                    200,
+                    r#"{"access_token":"ya29.token-from-cli-A","expires_in":3600,"token_type":"Bearer"}"#.into(),
+                )
+            } else if req.body.contains("refresh_token=1%2F%2Fadc-b-refresh")
+                || req.body.contains("refresh_token=1//adc-b-refresh")
+            {
+                (
+                    200,
+                    r#"{"access_token":"ya29.token-from-adc-B","expires_in":3600,"token_type":"Bearer"}"#.into(),
+                )
+            } else {
+                (400, r#"{"error":"invalid_grant"}"#.into())
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/projects") => {
+            let auth = req
+                .headers
+                .get("authorization")
+                .cloned()
+                .unwrap_or_default();
+            (
+                200,
+                format!(
+                    r#"{{"projects":[{{"projectId":"seen-{}","name":"n"}}]}}"#,
+                    auth.replace("Bearer ", "")
+                ),
+            )
+        }
+        _ => (404, "{}".into()),
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("isolation");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&cfg).unwrap();
+
+    // CLI account A
+    write_active_config(&cfg, Some("cli-a@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "cli-a@example.com",
+        &user_cred_json("cli-client-id", "cli-client-secret", "1//cli-a-refresh"),
+    );
+
+    // ADC B
+    let adc_file = cfg.join("application_default_credentials.json");
+    fs::write(
+        &adc_file,
+        r#"{"type":"authorized_user","client_id":"adc-cid","client_secret":"adc-sec","refresh_token":"1//adc-b-refresh"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&adc_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Case 1: CLI A + ADC B + explicit token C
+    let env_with_c = [
+        ("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str()),
+        ("RUSH_GCLOUD_API_BASE", mock.base.as_str()),
+        ("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.explicit-C"),
+    ];
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &env_with_c,
+    ));
+    assert_eq!((rc, out.as_str()), (0, "ya29.explicit-C\n"), "err={err}");
+
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud projects list --format=json",
+        &env_with_c,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(out.contains("seen-ya29.explicit-C"), "out={out}");
+
+    // ADC command MUST still use ADC B even when explicit token C & CLI A exist
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default print-access-token",
+        &env_with_c,
+    ));
+    assert_eq!(
+        (rc, out.as_str()),
+        (0, "ya29.token-from-adc-B\n"),
+        "err={err}"
+    );
+
+    // Case 2: CLI A + ADC B (no C)
+    let env_no_c = [
+        ("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str()),
+        ("RUSH_GCLOUD_API_BASE", mock.base.as_str()),
+    ];
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud projects list --format=json",
+        &env_no_c,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(out.contains("seen-ya29.token-from-cli-A"), "out={out}");
+
+    // Verify stored client_id/client_secret were used for CLI A refresh
+    let reqs = mock.take_requests();
+    assert!(
+        reqs.iter()
+            .any(|r| r.body.contains("client_id=cli-client-id")
+                && r.body.contains("client_secret=cli-client-secret")),
+        "expected stored client in refresh body: {reqs:?}"
+    );
+
+    // Case 3: Remove CLI A (only ADC B + GOOGLE_APPLICATION_CREDENTIALS exist) -> CLI must NOT use ADC B
+    let gac = tmp.path().join("gac-adc.json");
+    fs::write(
+        &gac,
+        r#"{"type":"authorized_user","client_id":"adc-cid","client_secret":"adc-sec","refresh_token":"1//adc-b-refresh"}"#,
+    )
+    .unwrap();
+    write_active_config(&cfg, None, Some("demo-proj"));
+    let _ = fs::remove_file(cfg.join("credentials.db"));
+    let _ = fs::remove_file(cfg.join("access_tokens.db"));
+
+    let env_gac = [
+        ("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str()),
+        ("RUSH_GCLOUD_API_BASE", mock.base.as_str()),
+        ("GOOGLE_APPLICATION_CREDENTIALS", gac.to_str().unwrap()),
+    ];
+    let (rc, _out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &env_gac,
+    ));
+    assert_eq!(rc, 1, "CLI must fail when no active account, err={err}");
+    assert!(
+        !err.contains("not supported"),
+        "missing account is not unsupported: {err}"
+    );
+    let (rc, _out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud projects list --format=json",
+        &env_gac,
+    ));
+    assert_eq!(rc, 1, "CLI read must NOT use ADC, err={err}");
+
+    // ADC still works via GOOGLE_APPLICATION_CREDENTIALS
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default print-access-token",
+        &env_gac,
+    ));
+    assert_eq!(
+        (rc, out.as_str()),
+        (0, "ya29.token-from-adc-B\n"),
+        "err={err}"
+    );
+
+    // Case 4: Remove ADC, restore CLI A -> ADC must NOT use CLI A
+    fs::remove_file(&adc_file).unwrap();
+    write_active_config(&cfg, Some("cli-a@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "cli-a@example.com",
+        &user_cred_json("cli-client-id", "cli-client-secret", "1//cli-a-refresh"),
+    );
+    let (rc, _out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default print-access-token",
+        &env_no_c,
+    ));
+    assert_eq!(rc, 1, "ADC must NOT fall back to CLI account, err={err}");
+    assert!(
+        err.contains("Application Default Credentials") || err.contains("default credentials"),
+        "err={err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. auth list, revoke, print-identity-token, application-default commands
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auth_list_identity_token_revoke_and_adc_commands() {
+    let revoked_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_bg = Arc::clone(&revoked_tokens);
+    let allow_quota = Arc::new(AtomicBool::new(true));
+    let allow_quota_bg = Arc::clone(&allow_quota);
+
+    let Some(mock) = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/token") => {
+            if req.body.contains("jwt-bearer") {
+                (
+                    200,
+                    r#"{"access_token":"ya29.sa-tok","id_token":"eyJ.sa-id-token.sig","expires_in":3600,"token_type":"Bearer"}"#.into(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"access_token":"ya29.user-tok","id_token":"eyJ.user-id-token.sig","expires_in":3600,"token_type":"Bearer"}"#.into(),
+                )
+            }
+        }
+        ("POST", p) if p.starts_with("/revoke") => {
+            let tok = p
+                .split("token=")
+                .nth(1)
+                .or_else(|| req.body.split("token=").nth(1))
+                .unwrap_or("")
+                .to_string();
+            revoked_bg.lock().unwrap().push(tok);
+            (200, "{}".into())
+        }
+        ("POST", "/v1/projects/quota-ok:testIamPermissions") => {
+            if allow_quota_bg.load(Ordering::SeqCst) {
+                (
+                    200,
+                    r#"{"permissions":["serviceusage.services.use"]}"#.into(),
+                )
+            } else {
+                (200, r#"{}"#.into())
+            }
+        }
+        _ => (404, "{}".into()),
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("auth-cmds");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&home).unwrap();
+    let env = [
+        ("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str()),
+        ("RUSH_GCLOUD_API_BASE", mock.base.as_str()),
+    ];
+
+    // Empty `auth list`
+    let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth list", &env));
+    assert_eq!(rc, 0, "err={err}");
+    assert_eq!(out, "");
+    assert!(err.contains("No credentialed accounts."), "err={err}");
+
+    // Seed user + service account
+    let user_acct = "alice@example.com";
+    let sa_acct = "svc@demo-proj.iam.gserviceaccount.com";
+    write_active_config(&cfg, Some(user_acct), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        user_acct,
+        &user_cred_json("cid", "csec", "1//alice-refresh"),
+    );
+    let (sa_json, _) =
+        make_service_account_key(tmp.path(), sa_acct, &format!("{}/token", mock.base));
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!(
+            "gcloud auth activate-service-account --key-file={}",
+            sa_json.display()
+        ),
+        &env,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+
+    // `auth list` default table, --format=json, --filter=status:ACTIVE --format="value(account)", --filter-account
+    let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth list", &env));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(
+        out.contains(user_acct) && out.contains(sa_acct) && out.contains("*"),
+        "out={out}"
+    );
+    assert!(err.contains("To set the active account"), "err={err}");
+
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        r#"gcloud auth list --filter=status:ACTIVE --format="value(account)""#,
+        &env,
+    ));
+    assert_eq!((rc, out.trim()), (0, sa_acct), "err={err}");
+
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth list --format=json",
+        &env,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(
+        out.contains(r#""status": "ACTIVE""#) && out.contains(user_acct),
+        "out={out}"
+    );
+
+    // `auth print-identity-token` for service account with --audiences and for user account
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-identity-token --audiences=https://svc.example.run.app",
+        &env,
+    ));
+    assert_eq!(
+        (rc, out.as_str()),
+        (0, "eyJ.sa-id-token.sig\n"),
+        "err={err}"
+    );
+
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!("gcloud auth print-identity-token {user_acct}"),
+        &env,
+    ));
+    assert_eq!(
+        (rc, out.as_str()),
+        (0, "eyJ.user-id-token.sig\n"),
+        "err={err}"
+    );
+
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!("gcloud auth print-identity-token {user_acct} --audiences=https://bad.example"),
+        &env,
+    ));
+    assert_eq!(rc, 1, "user account cannot use --audiences");
+    assert!(err.contains("--audiences"), "err={err}");
+
+    // Set up ADC and test set-quota-project (allowed + denied) and revoke
+    let adc_path = cfg.join("application_default_credentials.json");
+    fs::write(
+        &adc_path,
+        r#"{"client_id":"adc-cid","client_secret":"adc-sec","refresh_token":"1//adc-refresh","type":"authorized_user"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&adc_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default set-quota-project quota-ok",
+        &env,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert_eq!(mode(&adc_path), 0o600);
+    let adc_after = fs::read_to_string(&adc_path).unwrap();
+    assert!(
+        adc_after.contains(r#""quota_project_id": "quota-ok""#),
+        "adc={adc_after}"
+    );
+
+    allow_quota.store(false, Ordering::SeqCst);
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default set-quota-project quota-ok",
+        &env,
+    ));
+    assert_eq!(rc, 1, "missing permission must fail");
+    assert!(err.contains("serviceusage.services.use"), "err={err}");
+    // Previous quota_project_id preserved on failure
+    assert!(fs::read_to_string(&adc_path)
+        .unwrap()
+        .contains(r#""quota_project_id": "quota-ok""#));
+
+    // `auth revoke` user account: revokes remotely, removes local files, warns about ADC
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!("gcloud auth revoke {user_acct}"),
+        &env,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(out.contains(user_acct), "out={out}");
+    assert!(
+        err.contains("application-default revoke"),
+        "should warn about ADC: {err}"
+    );
+    assert!(
+        !revoked_tokens.lock().unwrap().is_empty(),
+        "expected /revoke call"
+    );
+
+    // `auth revoke` service account: local only with SA warning
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!("gcloud auth revoke {sa_acct}"),
+        &env,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(out.contains(sa_acct), "out={out}");
+    assert!(err.contains("appears to be a service account"), "err={err}");
+    assert!(!cfg.join("legacy_credentials").join(sa_acct).exists());
+
+    // `auth application-default revoke` without --quiet in non-TTY refuses without deleting
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default revoke",
+        &env,
+    ));
+    assert_eq!(
+        rc, 1,
+        "unattended revoke without --quiet must fail, err={err}"
+    );
+    assert!(adc_path.exists(), "ADC file must remain untouched");
+
+    // With --quiet: revokes and deletes ADC file
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default revoke --quiet",
+        &env,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(err.contains("Credentials revoked."), "err={err}");
+    assert!(!adc_path.exists(), "ADC file must be deleted");
+
+    // Second revoke is a clean no-op
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth application-default revoke --quiet",
+        &env,
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(err.contains("nothing to revoke"), "err={err}");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Error classification & zero secret leakage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auth_errors_are_distinct_and_never_leak_secrets() {
+    let Some(mock) = MockServer::start(|req| match req.path.as_str() {
+        "/token" => {
+            if req.body.contains("revoked-refresh") {
+                (
+                    400,
+                    r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked. 1//revoked-refresh GOCSPX-secret-val"}"#.into(),
+                )
+            } else {
+                (
+                    500,
+                    r#"{"error":"server_error","error_description":"backend failed for GOCSPX-secret-val"}"#.into(),
+                )
+            }
+        }
+        _ => (404, "{}".into()),
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("errors");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon = tmp.path().join("no-daemon");
+    fs::create_dir_all(&home).unwrap();
+
+    let secrets = [
+        "1//revoked-refresh",
+        "GOCSPX-secret-val",
+        "1//server-err-refresh",
+    ];
+
+    // 1. Revoked / invalid_grant
+    write_active_config(&cfg, Some("revoked@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "revoked@example.com",
+        &user_cred_json("cid", "GOCSPX-secret-val", "1//revoked-refresh"),
+    );
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &[("RUSH_GCLOUD_OAUTH_BASE", &mock.base)],
+    ));
+    assert_eq!(rc, 1, "expected exit 1, not 3: err={err}");
+    assert_eq!(out, "");
+    assert!(
+        err.contains("invalid_grant")
+            || err.contains("revoked")
+            || err.contains("gcloud auth login"),
+        "expected revoked/relogin message: {err}"
+    );
+    assert!(
+        !err.contains("not supported"),
+        "must not claim unsupported: {err}"
+    );
+    assert_no_secrets_in_text("revoked stderr", &err, &secrets);
+
+    // 2. Server refresh error (500)
+    write_active_config(&cfg, Some("err500@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "err500@example.com",
+        &user_cred_json("cid", "GOCSPX-secret-val", "1//server-err-refresh"),
+    );
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &[("RUSH_GCLOUD_OAUTH_BASE", &mock.base)],
+    ));
+    assert_eq!(rc, 1);
+    assert!(!err.contains("not supported"));
+    assert_no_secrets_in_text("500 stderr", &err, &secrets);
+
+    // 3. Network error (connection refused)
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        "gcloud auth print-access-token",
+        &[("RUSH_GCLOUD_OAUTH_BASE", "http://127.0.0.1:1")],
+    ));
+    assert_eq!(rc, 1);
+    assert!(
+        err.to_ascii_lowercase().contains("network")
+            || err.to_ascii_lowercase().contains("connect"),
+        "expected network error: {err}"
+    );
+    assert!(!err.contains("not supported"));
+    assert_no_secrets_in_text("network stderr", &err, &secrets);
+
+    // 4. Disallowed token_uri host in SA key
+    let (bad_sa, _) = make_service_account_key(
+        tmp.path(),
+        "evil@demo-proj.iam.gserviceaccount.com",
+        "https://attacker.example.invalid/token",
+    );
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon,
+        &format!(
+            "gcloud auth activate-service-account --key-file={}",
+            bad_sa.display()
+        ),
+        &[],
+    ));
+    assert_eq!(rc, 1);
+    assert!(
+        !err.contains("BEGIN PRIVATE KEY"),
+        "private key leaked: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. All existing reads without original gcloud (with daemon & without daemon) + #345
+// ---------------------------------------------------------------------------
+
+#[test]
+fn all_reads_work_without_gcloud_with_and_without_daemon_and_issue_345() {
+    let token_seq = Arc::new(AtomicUsize::new(0));
+    let token_seq_bg = Arc::clone(&token_seq);
+
+    let Some(mock) = MockServer::start(move |req| {
+        let path_only = req.path.split('?').next().unwrap_or("");
+        if req.method == "POST" && path_only == "/token" {
+            let n = token_seq_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            let acct_tag = if req.body.contains("alice-r") {
+                "alice"
+            } else {
+                "bob"
+            };
+            return (
+                200,
+                format!(
+                    r#"{{"access_token":"ya29.{acct_tag}-mint-{n}","expires_in":3600,"token_type":"Bearer"}}"#
+                ),
+            );
+        }
+        if req.method == "POST" && path_only == "/revoke" {
+            return (200, "{}".into());
+        }
+        // Require Bearer header on every API call
+        let auth = req
+            .headers
+            .get("authorization")
+            .map(String::as_str)
+            .unwrap_or("");
+        if !auth.starts_with("Bearer ya29.") {
+            return (
+                401,
+                r#"{"error":{"code":401,"message":"missing bearer"}}"#.into(),
+            );
+        }
+        match (req.method.as_str(), path_only) {
+            ("GET", "/v1/projects") => (
+                200,
+                r#"{"projects":[{"projectId":"demo-proj","name":"Demo","lifecycleState":"ACTIVE"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj") => (
+                200,
+                r#"{"projectId":"demo-proj","name":"Demo","lifecycleState":"ACTIVE"}"#.into(),
+            ),
+            ("GET", "/apis/serving.knative.dev/v1/namespaces/demo-proj/services") => (
+                200,
+                r#"{"items":[{"metadata":{"name":"web-svc","namespace":"demo-proj"}}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/locations/-/clusters") => (
+                200,
+                r#"{"clusters":[{"name":"gke-1","zone":"us-central1-a"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/locations/us-central1-a/clusters/gke-1/nodePools") => (
+                200,
+                r#"{"nodePools":[{"name":"pool-1"}]}"#.into(),
+            ),
+            ("GET", "/compute/v1/projects/demo-proj/aggregated/instances") => (
+                200,
+                r#"{"items":{"zones/us-central1-a":{"instances":[{"selfLink":"vm/1","name":"vm-1"}]}}}"#.into(),
+            ),
+            ("GET", "/storage/v1/b") => (
+                200,
+                r#"{"items":[{"name":"bucket-1"}]}"#.into(),
+            ),
+            ("POST", "/v2/entries:list") => (
+                200,
+                r#"{"entries":[{"textPayload":"hello-log"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/serviceAccounts") => (
+                200,
+                r#"{"accounts":[{"email":"sa@demo-proj.iam.gserviceaccount.com"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/locations/global/builds") => (
+                200,
+                r#"{"builds":[{"id":"build-1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/locations/us-central1/repositories") => (
+                200,
+                r#"{"repositories":[{"name":"repo-1"}]}"#.into(),
+            ),
+            ("GET", "/sql/v1beta4/projects/demo-proj/instances") => (
+                200,
+                r#"{"items":[{"name":"sql-1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/topics") => (
+                200,
+                r#"{"topics":[{"name":"projects/demo-proj/topics/t1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/subscriptions") => (
+                200,
+                r#"{"subscriptions":[{"name":"projects/demo-proj/subscriptions/s1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/locations/-/functions") => (
+                200,
+                r#"{"functions":[{"name":"fn-1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/secrets") => (
+                200,
+                r#"{"secrets":[{"name":"sec-1"}]}"#.into(),
+            ),
+            ("GET", "/dns/v1/projects/demo-proj/managedZones") => (
+                200,
+                r#"{"managedZones":[{"name":"zone-1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/locations/us-central1/jobs") => (
+                200,
+                r#"{"jobs":[{"name":"job-1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/locations/us-central1/models") => (
+                200,
+                r#"{"models":[{"name":"model-1"}]}"#.into(),
+            ),
+            ("GET", "/v1/projects/demo-proj/services") => (
+                200,
+                r#"{"services":[{"config":{"name":"compute.googleapis.com"}}]}"#.into(),
+            ),
+            _ => (404, format!(r#"{{"error":{{"message":"unhandled {}"}}}}"#, req.path)),
+        }
+    }) else {
+        return;
+    };
+
+    let tmp = TempDir::new("reads-no-gcloud");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    fs::create_dir_all(&home).unwrap();
+    write_active_config(&cfg, Some("alice@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "alice@example.com",
+        &user_cred_json("cid", "csec", "1//alice-r"),
+    );
+    seed_sqlite_credential(
+        &cfg,
+        "bob@example.com",
+        &user_cred_json("cid", "csec", "1//bob-r"),
+    );
+
+    let read_cases: &[(&str, &str)] = &[
+        ("gcloud projects list --format=json", "demo-proj"),
+        (
+            "gcloud projects describe demo-proj --format=json",
+            "demo-proj",
+        ),
+        ("gcloud run services list --format=json", "web-svc"),
+        ("gcloud container clusters list --format=json", "gke-1"),
+        (
+            "gcloud container node-pools list --cluster gke-1 --zone us-central1-a --format=json",
+            "pool-1",
+        ),
+        ("gcloud compute instances list --format=json", "vm-1"),
+        ("gcloud storage buckets list --format=json", "bucket-1"),
+        ("gcloud storage ls", "gs://bucket-1/"),
+        (
+            "gcloud logging read 'severity>=INFO' --format=json",
+            "hello-log",
+        ),
+        (
+            "gcloud iam service-accounts list --format=json",
+            "sa@demo-proj",
+        ),
+        ("gcloud builds list --format=json", "build-1"),
+        (
+            "gcloud artifacts repositories list --location=us-central1 --format=json",
+            "repo-1",
+        ),
+        ("gcloud sql instances list --format=json", "sql-1"),
+        ("gcloud pubsub topics list --format=json", "t1"),
+        ("gcloud pubsub subscriptions list --format=json", "s1"),
+        ("gcloud functions list --format=json", "fn-1"),
+        ("gcloud secrets list --format=json", "sec-1"),
+        ("gcloud dns managed-zones list --format=json", "zone-1"),
+        (
+            "gcloud scheduler jobs list --location=us-central1 --format=json",
+            "job-1",
+        ),
+        (
+            "gcloud ai models list --region=us-central1 --format=json",
+            "model-1",
+        ),
+        (
+            "gcloud services list --enabled --format=json",
+            "compute.googleapis.com",
+        ),
+        ("gsutil ls", "gs://bucket-1/"),
+    ];
+
+    // Part A: WITH daemon (system-only PATH = /usr/bin:/bin:/usr/sbin:/sbin, #345!)
+    let daemon_dir = tmp.path().join("daemon");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    let daemon = DaemonGuard::start(
+        &daemon_dir,
+        &[
+            ("RUSH_GCLOUD_API_BASE", &mock.base),
+            ("RUSH_GCLOUD_OAUTH_BASE", &mock.base),
+        ],
+    );
+    let _ = daemon.rpc("{\"op\":\"set_debug\",\"session_id\":\"gc393\",\"enabled\":true}");
+
+    let env_daemon = [
+        ("RUSH_GCLOUD_API_BASE", mock.base.as_str()),
+        ("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str()),
+        ("HANGAR_SESSION_ID", "gc393"),
+    ];
+    for &(cmd, needle) in read_cases {
+        let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon_dir, cmd, &env_daemon));
+        assert_eq!(rc, 0, "[daemon] {cmd} failed:\nstdout={out}\nstderr={err}");
+        assert!(
+            out.contains(needle),
+            "[daemon] {cmd} missing {needle:?}:\nstdout={out}"
+        );
+    }
+
+    // Account switch immediately uses bob's credential
+    write_active_config(&cfg, Some("bob@example.com"), Some("demo-proj"));
+    mock.take_requests();
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon_dir,
+        "gcloud projects list --format=json",
+        &env_daemon,
+    ));
+    assert_eq!(rc, 0, "bob switch failed: {err}");
+    let reqs = mock.take_requests();
+    assert!(
+        reqs.iter().any(|r| r
+            .headers
+            .get("authorization")
+            .is_some_and(|v| v.contains("ya29.bob-mint-"))),
+        "expected bob's token after switch: {reqs:?}"
+    );
+
+    // Revoking bob invalidates both daemon RAM cache and access_tokens.db
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon_dir,
+        "gcloud auth revoke bob@example.com",
+        &env_daemon,
+    ));
+    assert_eq!(rc, 0, "revoke bob failed: {err}");
+    let (rc, _, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &daemon_dir,
+        "gcloud projects list --format=json",
+        &env_daemon,
+    ));
+    assert_eq!(rc, 1, "read after revoke must fail, err={err}");
+
+    let status_json = daemon.rpc("{\"op\":\"status\"}");
+    daemon.stop();
+    assert_no_secrets_in_text(
+        "daemon status",
+        &status_json,
+        &["ya29.", "1//alice-r", "1//bob-r", "csec"],
+    );
+
+    // Part B: WITHOUT daemon (unreachable daemon dir, PATH="" everywhere!)
+    write_active_config(&cfg, Some("alice@example.com"), Some("demo-proj"));
+    let no_daemon = tmp.path().join("no-daemon");
+    let env_direct = [
+        ("RUSH_GCLOUD_API_BASE", mock.base.as_str()),
+        ("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str()),
+    ];
+    for &(cmd, needle) in read_cases {
+        let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg, &no_daemon, cmd, &env_direct));
+        assert_eq!(
+            rc, 0,
+            "[no-daemon] {cmd} failed:\nstdout={out}\nstderr={err}"
+        );
+        assert!(
+            out.contains(needle),
+            "[no-daemon] {cmd} missing {needle:?}:\nstdout={out}"
+        );
+    }
+}
+
+#[test]
+fn issue_345_no_login_telemetry_and_offline_auth_list() {
+    let tmp = TempDir::new("issue-345");
+    let home = tmp.path().join("home");
+    let cfg = home.join(".config/gcloud");
+    let daemon_dir = tmp.path().join("daemon");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&daemon_dir).unwrap();
+
+    // Seed an account in credentials.db without network and check `auth list`
+    write_active_config(&cfg, Some("offline@example.com"), Some("demo-proj"));
+    seed_sqlite_credential(
+        &cfg,
+        "offline@example.com",
+        &user_cred_json("cid", "csec", "1//offline-refresh"),
+    );
+    let (rc, out, err) = out_tuple(&rush_gcloud(
+        &home,
+        &cfg,
+        &tmp.path().join("no-daemon"),
+        "gcloud auth list --format=json",
+        &[],
+    ));
+    assert_eq!(rc, 0, "err={err}");
+    assert!(out.contains("offline@example.com"), "out={out}");
+
+    // Daemon with short PATH (/usr/bin:/bin:/usr/sbin:/sbin) and empty credentials.db:
+    // RPC for gcloud_read when no credentials exist reports fallback reason "login"
+    let empty_cfg = tmp.path().join("empty-cfg");
+    write_active_config(&empty_cfg, Some("nobody@example.com"), Some("demo-proj"));
+    let daemon = DaemonGuard::start(&daemon_dir, &[]);
+    let resp = daemon.rpc(&format!(
+        r#"{{"op":"gcloud_read","kind":"projects_list","config_dir":"{}","config_name":"default","account":"nobody@example.com","config_sig":"none;"}}"#,
+        empty_cfg.display()
+    ));
+    assert!(
+        resp.contains("\"fallback\":true") && resp.contains("\"reason\":\"login\""),
+        "expected login fallback reason for #345 telemetry, got: {resp}"
+    );
+    daemon.stop();
+}
