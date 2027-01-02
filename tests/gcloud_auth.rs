@@ -3828,6 +3828,16 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                 )
             }
             ("POST", "/revoke") => (200, "{}".into()),
+            ("GET", p)
+                if p.starts_with("/v1/projects/") && p.ends_with("/locations/-/clusters") =>
+            {
+                (
+                    200,
+                    format!(
+                        r#"{{"clusters":[{{"name":"seen-path-{p}","zone":"us-central1-a"}}]}}"#
+                    ),
+                )
+            }
             ("GET", p) if p.starts_with("/v1/projects") => {
                 let auth = req
                     .headers
@@ -4078,7 +4088,6 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                     "gcloud auth application-default print-access-token",
                     "ya29.R5_NEW_TOK",
                 ),
-                ("gcloud config list", "u@example.com"),
                 ("gcloud config get-value account", "u@example.com"),
                 ("gcloud config configurations list", cfg_name),
             ] {
@@ -4092,6 +4101,76 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                     "read-only `{cmd}` output must contain `{expected}`: out={out:?} err={err:?}"
                 );
             }
+
+            // `config list` parity with SDK 594.0.1 when `project =` is explicitly empty:
+            // default INI / `account` / `--quiet` print content including empty `project =` then exit 1;
+            // single `project` query (INI/JSON) exits 1 with empty stdout;
+            // full JSON/YAML exit 0 and preserve empty string.
+            for cmd in [
+                "gcloud config list",
+                "gcloud config list account",
+                "gcloud config list --quiet",
+            ] {
+                let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg_empty, &daemon, cmd, &env));
+                assert_eq!(
+                    rc, 1,
+                    "empty project= in {cfg_name} for `{cmd}` must exit 1: out={out:?} err={err:?}"
+                );
+                if cmd != "gcloud config list account" {
+                    assert!(
+                        out.contains("project ="),
+                        "`{cmd}` must print empty project line before exiting 1: out={out:?}"
+                    );
+                } else {
+                    assert!(out.contains("u@example.com"), "`{cmd}`: out={out:?}");
+                }
+                assert!(
+                    err.to_ascii_lowercase().contains("empty"),
+                    "`{cmd}` stderr must explain empty project: err={err:?}"
+                );
+            }
+            for cmd in [
+                "gcloud config list project",
+                "gcloud config list project --format=json",
+            ] {
+                let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg_empty, &daemon, cmd, &env));
+                assert_eq!(
+                    rc, 1,
+                    "empty project= in {cfg_name} for `{cmd}` must exit 1: out={out:?} err={err:?}"
+                );
+                assert!(
+                    out.trim().is_empty(),
+                    "`{cmd}` must not print (unset) or null: out={out:?}"
+                );
+                assert!(
+                    err.to_ascii_lowercase().contains("empty"),
+                    "`{cmd}` stderr must explain empty project: err={err:?}"
+                );
+            }
+            let (rj, oj, ej) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg_empty,
+                &daemon,
+                "gcloud config list --format=json",
+                &env,
+            ));
+            assert_eq!(rj, 0, "config list --format=json must exit 0: {ej}");
+            assert!(
+                oj.contains(r#""project": """#) && oj.contains("u@example.com"),
+                "config list --format=json must preserve empty project string: {oj}"
+            );
+            let (ry, oy, ey) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg_empty,
+                &daemon,
+                "gcloud config list --format=yaml",
+                &env,
+            ));
+            assert_eq!(ry, 0, "config list --format=yaml must exit 0: {ey}");
+            assert!(
+                oy.contains("project: ''") && oy.contains("u@example.com"),
+                "config list --format=yaml must preserve empty project string: {oy}"
+            );
             if cfg_name == "trial" {
                 seed_sqlite_access_token(
                     &cfg_empty,
@@ -4130,6 +4209,21 @@ fn round5_step0_remediation_revoke_and_concurrency() {
 
             // Contrast: UNSET project (key omitted) must succeed normally.
             fs::write(&ini_path, "[core]\naccount = u@example.com\n").unwrap();
+            let (rc_cfg, out_cfg, err_cfg) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg_empty,
+                &daemon,
+                "gcloud config list",
+                &env,
+            ));
+            assert_eq!(
+                rc_cfg, 0,
+                "unset project config list must succeed: {err_cfg}"
+            );
+            assert!(
+                !out_cfg.contains("project ="),
+                "unset project config list must not emit empty project line: {out_cfg}"
+            );
             let (rc_list, _, err_list) = out_tuple(&rush_gcloud(
                 &home,
                 &cfg_empty,
@@ -4764,7 +4858,9 @@ fn round5_step0_remediation_revoke_and_concurrency() {
         assert!(ol2.contains("seen-ya29.R5_NEW_TOK"), "{ol2}");
         drop(lock_file);
 
-        // Explicit --project overrides empty `project =` in config INI for API reads.
+        // Explicit --project validation on a project-requiring read (`container clusters list`),
+        // BOTH with daemon and without daemon: valid IDs (normal, domain-scoped, numeric) hit
+        // the exact requested project; invalid ID sends ZERO requests and exits 1.
         let cfg_ini_path = cfg.join("configurations/config_default");
         let saved_ini = fs::read_to_string(&cfg_ini_path).unwrap();
         fs::write(
@@ -4772,19 +4868,41 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             format!("[core]\naccount = {email}\nproject =\n"),
         )
         .unwrap();
-        let (re, oe, ee) = out_tuple(&rush_gcloud(
-            &home,
-            &cfg,
-            &daemon_dir,
-            "gcloud projects list --format=json --project=demo-proj",
-            &env,
-        ));
+        for (mode_label, d_dir) in [("with-daemon", &daemon_dir), ("no-daemon", &no_daemon)] {
+            for valid_proj in ["chosen-proj", "example.com:proj", "123456789101"] {
+                mock.take_requests();
+                let cmd =
+                    format!("gcloud container clusters list --format=json --project={valid_proj}");
+                let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg, d_dir, &cmd, &env));
+                assert_eq!(
+                    rc, 0,
+                    "{mode_label} valid project `{valid_proj}` must exit 0: {err}"
+                );
+                let expected_path = format!("/v1/projects/{valid_proj}/locations/-/clusters");
+                let reqs = mock.take_requests();
+                assert!(
+                    reqs.iter().any(|r| r.path == expected_path),
+                    "{mode_label} must request {expected_path}, got: {:?}",
+                    reqs.iter().map(|r| &r.path).collect::<Vec<_>>()
+                );
+                assert!(out.contains(&expected_path), "{mode_label} out={out}");
+            }
+            for bad_proj in ["BAD_PROJECT", "example.com:BAD!", "a/b"] {
+                mock.take_requests();
+                let cmd =
+                    format!("gcloud container clusters list --format=json --project={bad_proj}");
+                let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, d_dir, &cmd, &env));
+                assert_eq!(
+                    rc, 1,
+                    "{mode_label} invalid project `{bad_proj}` must exit 1: {err}"
+                );
+                assert!(
+                    mock.take_requests().is_empty(),
+                    "{mode_label} invalid project `{bad_proj}` must send 0 requests"
+                );
+            }
+        }
         fs::write(&cfg_ini_path, saved_ini).unwrap();
-        assert_eq!(
-            re, 0,
-            "explicit --project read with empty INI project= failed: {ee}"
-        );
-        assert!(oe.contains("seen-ya29.R5_NEW_TOK"), "{oe}");
 
         daemon.stop();
     }
