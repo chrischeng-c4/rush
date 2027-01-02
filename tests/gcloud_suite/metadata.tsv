@@ -1,0 +1,13 @@
+# Generated from Google Cloud SDK 594.0.1 (Apache-2.0); do not edit by hand.
+# key	value
+sdk_version	594.0.1
+sdk_tarball_sha256	2e51f02d41d0d5f405e64f4db55f75dbc71de0c92ee4172c67a3d418427775a1
+completions_sha256	93bc7772ff8eb600a1c00eeb495c0a2f311bafdcbba54ddd27bbeb0ea26e88c4
+license	Apache-2.0
+global_flags	16
+ga_public	5972
+ga_hidden	80
+beta_public	4969
+beta_hidden	51
+alpha_public	5974
+alpha_hidden	68

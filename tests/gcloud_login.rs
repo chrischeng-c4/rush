@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,6 +29,7 @@ const FAKE_AUTH_CODE: &str = "4/0Afake-auth-code-secret-789";
 const FAKE_EMAIL: &str = "tester@example.invalid";
 const FAKE_OTHER_EMAIL: &str = "other@example.invalid";
 const CLOUD_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct TempHome(PathBuf);
 
@@ -89,7 +90,7 @@ impl TempHome {
             .env("HOME", &self.0)
             .env("CLOUDSDK_CONFIG", self.config_dir())
             .env("USER", "probe")
-            .env("PATH", self.0.join("bin"))
+            .env("PATH", format!("{}:/usr/bin:/bin", self.0.join("bin").display()))
             .env("LC_ALL", "C")
             .env("RUSH_DAEMON_DIR", self.0.join("daemon"))
             .env("RUSH_GCLOUD_OAUTH_BASE", oauth_base)
@@ -261,54 +262,182 @@ fn ok_token_handler(email: &'static str, scope: &'static str) -> impl Fn(&Record
     }
 }
 
+fn run_with_timeout(mut cmd: Command, label: &str) -> Output {
+    let started = Instant::now();
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if started.elapsed() >= CHILD_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let out = stdout_thread.join().unwrap_or_default();
+            let err = stderr_thread.join().unwrap_or_default();
+            panic!(
+                "{label}: timed out after {:?}\nstdout:\n{}\nstderr:\n{}",
+                CHILD_TIMEOUT,
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: stdout_thread.join().unwrap_or_default(),
+        stderr: stderr_thread.join().unwrap_or_default(),
+    }
+}
+
+fn extract_auth_url(line: &str) -> Option<String> {
+    for word in line.split_whitespace() {
+        let candidate = word
+            .strip_prefix("--remote-bootstrap=")
+            .unwrap_or(word)
+            .trim_matches('"');
+        if candidate.starts_with("https://") || candidate.starts_with("http://") {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
 struct RunningLogin {
     child: Child,
-    stderr: BufReader<ChildStderr>,
+    stdout_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    stderr_rx: std::sync::mpsc::Receiver<String>,
     seen: String,
     url: String,
+    started: Instant,
 }
 
 impl RunningLogin {
     fn start(mut cmd: Command) -> Self {
-        let mut child = cmd.spawn().unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let started = Instant::now();
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            let _ = stdout_tx.send(buf);
+        });
+        let stderr_pipe = child.stderr.take().unwrap();
+        let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr_pipe);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if stderr_tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let mut seen = String::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
         let url = loop {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for auth URL; stderr so far:\n{seen}"
-            );
-            let mut line = String::new();
-            let n = stderr.read_line(&mut line).unwrap();
-            assert!(
-                n > 0,
-                "process exited before printing auth URL; stderr:\n{seen}"
-            );
-            seen.push_str(&line);
-            if let Some(found) = line
-                .split_whitespace()
-                .find(|w| w.starts_with("https://") || w.starts_with("http://"))
-            {
-                break found.trim_matches('"').to_string();
+            let Some(left) = CHILD_TIMEOUT.checked_sub(started.elapsed()) else {
+                let _ = child.kill();
+                let _ = child.wait();
+                let out = stdout_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                panic!(
+                    "timed out waiting for auth URL after {:?}\nstdout:\n{}\nstderr:\n{seen}",
+                    CHILD_TIMEOUT,
+                    String::from_utf8_lossy(&out)
+                );
+            };
+            match stderr_rx.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(line) => {
+                    seen.push_str(&line);
+                    if let Some(found) = extract_auth_url(&line) {
+                        break found;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.wait();
+                    let out = stdout_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_default();
+                    panic!(
+                        "process exited before printing auth URL\nstdout:\n{}\nstderr:\n{seen}",
+                        String::from_utf8_lossy(&out)
+                    );
+                }
             }
         };
         Self {
             child,
-            stderr,
+            stdout_rx,
+            stderr_rx,
             seen,
             url,
+            started,
+        }
+    }
+
+    fn drain_stderr(&mut self) {
+        while let Ok(line) = self.stderr_rx.try_recv() {
+            self.seen.push_str(&line);
         }
     }
 
     fn finish(mut self) -> Output {
-        let mut rest = String::new();
-        let _ = self.stderr.read_to_string(&mut rest);
-        self.seen.push_str(&rest);
-        let out = self.child.wait_with_output().unwrap();
+        let status = loop {
+            self.drain_stderr();
+            if let Some(st) = self.child.try_wait().unwrap() {
+                break st;
+            }
+            if self.started.elapsed() >= CHILD_TIMEOUT {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.drain_stderr();
+                let out = self
+                    .stdout_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                panic!(
+                    "login child timed out after {:?}\nstdout:\n{}\nstderr:\n{}",
+                    CHILD_TIMEOUT,
+                    String::from_utf8_lossy(&out),
+                    self.seen
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        while let Ok(line) = self.stderr_rx.recv_timeout(Duration::from_millis(500)) {
+            self.seen.push_str(&line);
+        }
+        let stdout = self
+            .stdout_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default();
         Output {
-            status: out.status,
-            stdout: out.stdout,
+            status,
+            stdout,
             stderr: self.seen.into_bytes(),
         }
     }
@@ -373,10 +502,7 @@ fn missing_oauth_client_explains_setup_without_touching_network_or_files() {
         "gcloud auth login",
         "gcloud auth application-default login",
     ] {
-        let out = home
-            .command(cmd, &format!("http://127.0.0.1:1"))
-            .output()
-            .unwrap();
+        let out = run_with_timeout(home.command(cmd, "http://127.0.0.1:1"), cmd);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{cmd}: stderr={err}");
         assert!(
@@ -404,7 +530,7 @@ fn unsupported_login_forms_exit_3_without_original_and_handoff_with_original() {
     ];
 
     for cmd in cases {
-        let out = home.command(cmd, DEAD).output().unwrap();
+        let out = run_with_timeout(home.command(cmd, DEAD), cmd);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{cmd}: stderr={err}");
         assert!(
@@ -415,10 +541,10 @@ fn unsupported_login_forms_exit_3_without_original_and_handoff_with_original() {
 
     let marker = home.0.join("original-ran");
     home.install_fake_gcloud(&marker);
-    let out = home
-        .command("gcloud auth login --cred-file=/tmp/fake.json", DEAD)
-        .output()
-        .unwrap();
+    let out = run_with_timeout(
+        home.command("gcloud auth login --cred-file=/tmp/fake.json", DEAD),
+        "gcloud auth login --cred-file handoff",
+    );
     assert_eq!(out.status.code(), Some(42));
     assert!(marker.exists());
 }
@@ -464,7 +590,7 @@ fn invalid_and_conflicting_flags_and_client_files_fail_cleanly() {
     ];
 
     for cmd in cases {
-        let out = home.command(&cmd, DEAD).output().unwrap();
+        let out = run_with_timeout(home.command(&cmd, DEAD), &cmd);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             matches!(out.status.code(), Some(1 | 2)),
@@ -620,7 +746,7 @@ fn login_failures_preserve_existing_credentials_and_classify_errors() {
         DEAD,
     );
     cmd.env("RUSH_GCLOUD_LOGIN_TIMEOUT_MS", "250");
-    let out = cmd.output().unwrap();
+    let out = run_with_timeout(cmd, "login timeout");
     let err = String::from_utf8_lossy(&out.stderr);
     assert_ne!(out.status.code(), Some(0));
     assert_ne!(out.status.code(), Some(3));

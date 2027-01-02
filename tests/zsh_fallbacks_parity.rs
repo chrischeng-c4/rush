@@ -338,17 +338,22 @@ fn issue_003c_versioned_claude_grep_fixtures_and_unknown_fallback() {
 
     // Stand-in executable for ugrep so `-x` succeeds and zsh runs system grep on single file
     let standin = home.join("fake-claude");
-    std::fs::write(&standin, "#!/bin/sh\nshift 11\nexec /usr/bin/grep \"$@\"\n").unwrap();
+    std::fs::write(
+        &standin,
+        "#!/bin/sh\nshift 11\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -J1|--directories=read|-Y) shift ;;\n    *) break ;;\n  esac\ndone\nexec /usr/bin/grep \"$@\"\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let claude_s = standin.to_str().unwrap();
 
     let snap_dir = home.join("shell-snapshots");
     std::fs::create_dir_all(&snap_dir).unwrap();
 
-    // 1. Both versioned fixtures (v2.1.346 and v2.1.350) MUST be recognized and run in rush
+    // 1. All versioned fixtures (v2.1.346, v2.1.350, v2.1.358) MUST be recognized and run in rush
     for (label, fixture_name) in [
         ("v2.1.346", "claude_grep_function_v2.1.346.txt"),
         ("v2.1.350", "claude_grep_function_v2.1.350.txt"),
+        ("v2.1.358", "claude_grep_function_v2.1.358.txt"),
     ] {
         let snap = snap_dir.join(format!("snapshot-zsh-{label}.sh"));
         let body = instantiate_grep_fixture(fixture_name, &home, "/nonexistent/claude", claude_s);
@@ -386,8 +391,13 @@ fn issue_003c_versioned_claude_grep_fixtures_and_unknown_fallback() {
         );
         for locale in LOCALES {
             let _ = std::fs::remove_file(&trace_file);
+            let tmp_dir = home.join("tmp");
+            let daemon_dir = home.join("disabled-daemon");
+            std::fs::create_dir_all(&tmp_dir).unwrap();
             let env_vars = [
                 ("HOME", home.to_str().unwrap()),
+                ("TMPDIR", tmp_dir.to_str().unwrap()),
+                ("RUSH_DAEMON_DIR", daemon_dir.to_str().unwrap()),
                 ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap()),
                 ("LC_ALL", *locale),
                 ("LANG", *locale),
@@ -447,8 +457,13 @@ fn issue_003c_versioned_claude_grep_fixtures_and_unknown_fallback() {
         cwd_file.display()
     );
     let _ = std::fs::remove_file(&trace_file);
+    let tmp_dir = home.join("tmp");
+    let daemon_dir = home.join("disabled-daemon");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
     let env_vars = [
         ("HOME", home.to_str().unwrap()),
+        ("TMPDIR", tmp_dir.to_str().unwrap()),
+        ("RUSH_DAEMON_DIR", daemon_dir.to_str().unwrap()),
         ("RUSH_AGENT_TRACE", trace_file.to_str().unwrap()),
     ];
     let r = run_in(&work, RUSH, &["--agent-prefix", &inv], None, &env_vars);

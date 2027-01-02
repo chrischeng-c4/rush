@@ -1,0 +1,12 @@
+project: Google Cloud SDK (gcloud CLI) 594.0.1
+version: 594.0.1
+source: official macOS archive google-cloud-sdk 594.0.1 (sha256 2e51f02d41d0d5f405e64f4db55f75dbc71de0c92ee4172c67a3d418427775a1)
+sha256: 2e51f02d41d0d5f405e64f4db55f75dbc71de0c92ee4172c67a3d418427775a1
+copyright: Copyright 2014-2026 Google LLC. All Rights Reserved.
+license: Apache-2.0
+notice-file: none (the SDK 594.0.1 archive has no top-level NOTICE file and no NOTICE file under lib/googlecloudsdk/; its top-level LICENSE refers to Apache-2.0, so the full Apache-2.0 text from lib/third_party/google/auth/LICENSE inside the same archive is included verbatim as LICENSE-APACHE)
+modifications: Adapted for rush: these files are part of rush's own binary and differ from the upstream Python source files. Each file header names the upstream files it follows ("Ported in part"). Line-by-line differences are not listed; compare with the pinned archive above. Subsequent ported gcloud source files (credentials, auth, login) only need to be appended under files: below.
+files:
+src/gcloud.rs
+src/gcloud/config_write.rs
+src/gcloud/login.rs

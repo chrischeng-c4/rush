@@ -66,7 +66,6 @@ const ADC_DEFAULT_SCOPES: &[&str] = &[
 ];
 
 const LANDING_OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Authentication Successful</title></head><body><h1>You are now authenticated.</h1><p>You may close this window and return to your terminal.</p></body></html>";
-const LANDING_ERR: &str = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Authentication Failed</title></head><body><h1>Authentication did not complete.</h1><p>Please return to your terminal for details.</p></body></html>";
 
 /// Storage and config write abstraction isolating Work C from Work B's
 /// `store::Store` and Work A's `config_write::set_property` until integration.
@@ -169,14 +168,14 @@ impl LoginBackend for RealBackend {
 
     fn set_property(
         &self,
-        _config_dir: &Path,
-        _configuration: Option<&str>,
-        _section: &str,
-        _property: &str,
-        _value: &str,
+        config_dir: &Path,
+        configuration: Option<&str>,
+        section: &str,
+        property: &str,
+        value: &str,
     ) -> Result<(), String> {
-        // TODO(integrate-A): delegate to `super::config_write::set_property(...)`.
-        Err("config writer backend (src/gcloud/config_write.rs) is not yet integrated on this branch".into())
+        super::config_write::set_property(config_dir, configuration, section, property, value)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1332,10 +1331,7 @@ pub(crate) fn try_run(arg0: &str, args: &[String], env: &Env<'_>) -> Option<CliO
     let backend = RealBackend;
     match run_flow(env, &config_dir, &parsed, &backend) {
         Ok(out) => Some(out),
-        Err(err) => {
-            let _ = LANDING_ERR;
-            Some(local(1, String::new(), format!("ERROR: {}\n", err.message())))
-        }
+        Err(err) => Some(local(1, String::new(), format!("ERROR: {}\n", err.message()))),
     }
 }
 

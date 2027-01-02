@@ -6,7 +6,6 @@
 //! `crates/google-workspace-cli/src/auth_commands.rs`).
 
 use crate::google::{http, Env};
-use ring::constant_time::verify_slices_are_equal;
 use ring::digest::{digest, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt;
@@ -161,7 +160,11 @@ pub(crate) fn pkce_pair() -> Option<(String, String)> {
 
 /// Constant-time comparison of OAuth `state` parameters.
 pub(crate) fn state_matches(actual: &str, expected: &str) -> bool {
-    verify_slices_are_equal(actual.as_bytes(), expected.as_bytes()).is_ok()
+    let (a, b) = (actual.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Parse query parameters from a URL or `/path?query` string.

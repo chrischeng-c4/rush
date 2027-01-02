@@ -15,18 +15,30 @@
 
 ## 2. 規模
 
-從官方 macOS 套件的 `lib/surface` 統計，只讀檔，沒有執行 SDK。以檔案內容判斷，是近似值，階段 0 的覆蓋表會取代它。
+以下數字由階段 0 的覆蓋表工具（`examples/gcloud_coverage.rs`）直接讀取固定版本 Google Cloud SDK 594.0.1 的 `data/cli/gcloud_completions.py` 與 `lib/surface/` 產生，沒有執行 SDK。詳細的欄位、資料大小、現況核對與階段 2–4 建議順序見 [040a](040a-gcloud-coverage.md)。
 
-| 項目 | 數量 |
-|---|---:|
-| 正式版（GA）指令 | 6,284 |
-| 其中以 Python 實作 | 3,771 |
-| 其中是宣告式 YAML | 2,513 |
-| 含 beta、alpha 的全部指令 | 7,920 |
+| 項目 | 正式版（GA） | Beta | Alpha |
+|---|---:|---:|---:|
+| 公開指令數 | 5,972 | 4,969 | 5,974 |
+| 其中以 Python 實作 | 3,566 | 3,228 | 3,575 |
+| 其中是宣告式 YAML（純 YAML） | 1,926 | 1,350 | 1,900 |
+| 其中是宣告式 YAML（含 Python hook） | 480 | 391 | 499 |
+| 唯讀 / 非唯讀 / 未標示（依 SDK `hints.read_only` 與基底類別） | 2,531 / 3,336 / 105 | 2,039 / 2,866 / 64 | 2,572 / 3,278 / 124 |
+| 公開群組下的隱藏指令（如 `config get-value`） | 80 | 51 | 68 |
+| 公開指令專屬參數項目數 | 34,646 | 28,454 | 34,144 |
 
-常用群組多半以 Python 實作：`compute` 935 個中 769 個、`container` 313 個中 295 個、`run` 72 個中 60 個，`storage`、`sql`、`logging`、`secrets`、`auth`、`config` 全部都是。所以只做通用引擎不夠，常用指令要另外實作。
+跨 GA、beta、alpha 的不重複公開指令路徑為 7,265 個（`track × 指令` 共 16,915 筆），另有 16 個全域參數。SDK 的 `topic`（18 份說明主題）與 `preview`（810 個預覽指令）不計入上表。
 
-用量（2026-12-13，14 天 411 次，見 [017](017-gcloud.md)）：`auth print-access-token` 29%、`config get-value` 27%，其次是 GKE 與 Storage 的查詢。
+**與 v0.1 近似值的差異。** 先前只掃描 `lib/surface` 檔名得到 GA 6,284（Python 3,771、YAML 2,513）、全部 7,920，與覆蓋表相差的原因有四項：
+
+1. **隱藏與已移除指令**：`lib/surface` 內有約 800 個 `@base.Hidden` 或 `@base.Deprecate(is_removed=True)` 指令（例如 `meta`、`saas-runtime`、`compute instances move`），只看檔名會計入 GA，實際公開指令樹不含它們。
+2. **父群組的發行階段限制**：部分子指令自己的 `.yaml` 寫了 `GA`，但上層群組 `__init__.py` 只開放 `ALPHA` 或 `BETA`；以 SDK 建置期展開的 `gcloud_completions.py` 核對後不再誤算進 GA。
+3. **模組掛載別名**：`gcloud_main.py` 透過 `AddModule` 將 `container fleet` 另掛為 `container hub`（GA 多 131 個）、`bigtable instances tables` 另掛為 `bigtable tables`（11 個）、`migration vms` 另掛為 `compute migration`（9 個），所以 `container` GA 實際是 421 個（393 Python + 28 宣告式），而非先前只看目錄得到的 313 個。
+4. **宣告式指令細分**：2,406 個 GA 宣告式指令中，有 480 個引用 Python hook，純 YAML 引擎能直接執行的是 1,926 個（約占 GA 公開指令 32.3%，而非先前籠統估計的四成）。
+
+常用群組（GA 公開指令）仍多半以 Python 實作：`compute` 907 個中 732 個、`container` 421 個中 393 個、`run` 63 個中 51 個（其餘 12 個宣告式指令也全部帶有 Python hook），`storage`（86）、`sql`（87）、`logging`（53）、`secrets`（23）、`auth`（14）、`config`（10）全部都是 Python。所以只做宣告式引擎不夠，常用群組必須另外實作。
+
+用量（2026-12-13，14 天 411 次，見 [017](017-gcloud.md)）：`auth print-access-token` 29%、`config get-value` 27%，其次是 GKE（`container node-pools` 7%、`container clusters` 6%）與 Storage（`storage buckets` 6%）的查詢。
 
 ## 3. 現況
 
@@ -101,6 +113,30 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
 - **與原版 `gcloud`／ADC 函式庫的相容性：** 原版 SDK 594.0.1 使用的 `google.oauth2.credentials.Credentials.from_authorized_user_info` 檢查 `credentials.db` 與 `application_default_credentials.json` 必須存在 `"client_secret"` 鍵（值可為空字串 `""`）。Rush 在未配置 `client_secret` 時，憑證 JSON 會寫入 `"client_secret": ""`，送往 `token` 端點時則只在 `client_secret` 非空時才附加該欄位。
 - 維護者建立 Rustation 專案、同意畫面與桌面型 client 的逐步說明見 [docs/gcloud-oauth-setup.md](../gcloud-oauth-setup.md)。
 
+### 4.4 階段 1 工作 A：設定、組態、版本與不支援形式
+
+範圍涵蓋 `gcloud config`（`get`、`get-value`、`set`、`unset`、`list`）、`gcloud config configurations`（`list`、`create`、`activate`、`describe`、`rename`、`delete`）、沒有原版時的 `gcloud --version`／`version`，以及所有尚未原生支援形式的分流與錯誤回報。所有設定讀寫都在用戶端行程內以 `in-process` 執行，不增加其他指令的啟動成本。
+
+- **共用寫入介面（`src/gcloud/config_write.rs`）。** 供工作 A 與工作 C（登入後寫入 `core/account`）共用：
+  - `set_property(config_dir: &Path, configuration: Option<&str>, section: &str, property: &str, value: &str) -> Result<(), ConfigError>`
+  - `unset_property(config_dir: &Path, configuration: Option<&str>, section: &str, property: &str) -> Result<(), ConfigError>`
+  - 以及具名組態的 `list_configurations`、`create_configuration`、`activate_configuration`、`describe_configuration`、`rename_configuration`、`delete_configurations`。
+  - 未指定 `configuration` 且 `active_config` 不存在或為空時，比照 SDK 594.0.1 自動建立 `default` 組態（`configurations/config_default` 與不含尾端換行的 `active_config`）。對 `NONE` 寫入回報唯讀錯誤；對不存在的具名組態回報不存在錯誤。
+  - 更新設定檔時以 `config_sentinel` 上的 `flock` 保護並透過同目錄暫存檔原子替換（寫入完成並 `sync_all` 後才 `rename`，失敗時刪除暫存檔），避免並發寫入或中斷破壞原檔，並更新 `config_sentinel` 的時間戳記；權限沿用原版（一般設定檔依 umask，保留既有檔案權限，不放寬既有權限）。
+  - 值中含單一 `%` 時依 SDK `parsers._EscapePercentSign` 轉義為 `%%`，讀取時還原，與 Python `ConfigParser` 互通；拒絕含 CR、LF 或 NUL 的值。
+- **寫入前的本機驗證（對照 SDK 594.0.1 `core/properties/validators.py`、`types.py`、`sections/*.py`）：**
+  - 所有驗證都在取得 `config_sentinel` 鎖、建立 `default` 組態與寫入任何位元組**之前**執行；驗證失敗時原設定檔一個位元組都不變，首次失敗也不建立 `active_config`、`configurations/` 或 `config_sentinel`，並以 exit 1 輸出與原版相同的 `ERROR: (gcloud.config.set) Invalid value for property [...]` 訊息。
+  - 涵蓋 SDK 594.0.1 全部 12 類 validator 與 20 個 `choices` 屬性：`ProjectValidator`（`core/project`，依原版 `_VALID_PROJECT_REGEX` 實際行為，包含接受純數字專案編號如 `123456789101`、舊式開頭為數字的 ID 如 `123-legacy` 及網域前綴如 `google.com:my-proj`，並拒絕不符合正規表示式的值）、`BooleanValidator`（100 個布林屬性，接受 `true/1/on/yes/y/false/0/off/no/n/''/none`）、`EndpointOverrideValidator`（200 個 `api_endpoint_overrides/*`）、`StorageGrpcEndpointOverrideValidator`（`api_endpoint_overrides/storage_grpc`）、`AccessPolicyValidator`、`AccessContextManagerOrganizationValidator`、`IntegerValidator`（`>= 0`，對齊 Python `int()` 接受前後空白）、`PositiveIntegerValidator`（`> 0`，同上）、`BuildTimeoutValidator`（整數秒或 ISO 8601 duration 且 `> 0`）、`HumanReadableByteAmountValidator`（11 個 `storage/*` 大小／門檻屬性）、`ExistingAbsoluteFilepathValidator`（3 個憑證／憑證檔路徑屬性）、`UserAgentHeaderValueValidator`（2 個 `metrics/*` 屬性），以及所有 20 個列舉 `choices` 屬性（如 `proxy/type`、`run/platform`、`core/format`、`storage/check_hashes` 等）。
+  - **刻意與 SDK 594.0.1 不同之處：**
+    - **原版會連線檢查的部分（不發出網路請求、絕不為了驗證而啟動原版 `gcloud`）：** `surface/config/set.py` 呼叫的 `WarnIfSettingProjectWithNoAccess`（查專案存取權與環境標籤）、`WarnIfSettingNonExistentRegionZone`（查 Compute region/zone）、`WarnIfSettingUniverseDomainWithNoDescriptorData`（抓 universe descriptor）皆僅產生警告且離線時略過，Rush 直接略過這些網路警告，不影響寫入。本機可完成的驗證（如上述全部 validator 與 `choices`）一律依原版實際行為執行。
+    - `gcloud --version`（與 `-v`、`version`）：`PATH` 有原版時交給原版以顯示實際安裝的元件版本；沒有原版時輸出 `Google Cloud SDK 594.0.1` 與 `rush <版本>`（exit 0，並支援 `--format=json`）。
+- **不支援的形式（見第 6 節）：**
+  - `RUSH_EXTERNAL=1` 一律交給原版（沒有原版時仍為 127）；`RUSH_TOOL_STRICT=1` 維持回傳 125。
+  - 其餘在送出任何請求之前判斷：`PATH`（或帶 `/` 的 `argv0`）有可執行的原版 `gcloud` 時交給原版一次；沒有原版時在 stderr 輸出 `rush: gcloud: <具體指令或參數原因> is not supported natively and requires the original gcloud`、stdout 為空並以 exit 3 結束（與 `gws` 一致）。
+  - 終端機輸出（見第 9 節）：`PATH` 沒有原版時，已支援的讀取在 stdout 為終端機時仍於原生路徑執行；遇到需要原版終端機格式或尚未支援的選項時以狀態 3 說明原因。`PATH` 有原版時維持交給原版。
+  - 環境變數覆寫警告對機密屬性（`client_secret`、`password`、`api_key`、`gs_xml_secret_access_key`）與 token 樣式一律遮蔽，避免出現在 stderr。
+- **分派接點：** `src/gcloud.rs` 保留 `auth` 與 `login` 的獨立分派入口，以及 daemon 不可用時的用戶端讀取接點，讓工作 B（憑證與 `auth`）和工作 C（瀏覽器登入）可直接接入而不影響設定與既有讀取路徑。
+
 ### 4.6 階段 1 工作 C：瀏覽器登入與共用 OAuth 流程
 
 範圍涵蓋 `gcloud auth login`、`gcloud auth application-default login` 的原生瀏覽器與無瀏覽器登入流程，以及與 `gws` 共用的 OAuth 基礎模組。
@@ -118,7 +154,7 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
 - **安全性與錯誤分類：**
   - 取消、逾時、瀏覽器回傳 `error=`、`state` 不符、帳號不符、未同意 `cloud-platform`、換發失敗或網路錯誤時，不改動任何既有憑證或設定。
   - 明確區分「未設定 OAuth client」、「登入被拒／憑證無效／取消／逾時」與「網路錯誤」，絕不回報為「不支援」。
-  - 授權碼、`code_verifier`、access token、refresh token、ID token 與 `client_secret` 絕不出現在記錄、trace、統計或錯誤訊息；token 請求只送往允許的 Google 主機（debug 測試經 `RUSH_GCLOUD_OAUTH_BASE` 指向本機回環位址）。
+  - 授權碼、`code_verifier`、access token、refresh token、ID token 與 `client_secret` 絕不出現在記錄、trace、統計或錯誤訊息；token 請求只送往允許的主機（debug 測試經 `RUSH_GCLOUD_OAUTH_BASE` 指向本機回環位址）。
 
 ## 5. 架構
 

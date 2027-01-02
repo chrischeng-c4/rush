@@ -7,12 +7,12 @@ use super::encoding::form;
 use super::store::Store;
 use super::{account, auth, prompt};
 use crate::curl_ffi::{ApiOptions, CurlClient};
-use crate::google::oauth::{answer, listen, query, random_token as random, unescape, wait};
+use crate::google::oauth::{listen, query, random_token as random, wait};
 use crate::google::{field, local, pretty, CliOutput, Env};
 use crate::ipc::Json;
 use std::io::Write;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const AUTH_URI: &str = "https://accounts.google.com/o/oauth2/auth";
 const TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -498,7 +498,9 @@ fn flow(env: &Env<'_>, dir: &Path, options: &Options) -> Result<CliOutput, Faile
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::google::oauth::{answer, unescape};
     use std::net::{Ipv4Addr, TcpStream};
+    use std::time::Instant;
 
     #[test]
     fn flags_and_encodings() {

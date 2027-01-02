@@ -361,20 +361,32 @@ fn a_test_directory_can_stand_in_for_the_standard_one() {
         .status()
         .unwrap()
         .success());
-    let run = |dir: Option<&std::path::Path>| {
+    let run = |dir: Option<&std::path::Path>, no_system: bool| {
         let mut c = common::command(common::RUSH);
         c.args(["-c", "git rev-parse --show-toplevel"])
             .current_dir(&repo)
             .env("HOME", &tmp)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        if no_system {
+            c.env("GIT_CONFIG_NOSYSTEM", "1");
+        } else {
+            c.env_remove("GIT_CONFIG_NOSYSTEM");
+        }
         if let Some(d) = dir {
             c.env("RUSH_TEST_STANDARD_DIR", d);
         }
         String::from_utf8(c.output().unwrap().stdout).unwrap()
     };
-    let (without, with, other) = (run(None), run(Some(&bin)), run(Some(&repo)));
+    let (without, with, other, with_system) = (
+        run(None, true),
+        run(Some(&bin), true),
+        run(Some(&repo), true),
+        run(Some(&bin), false),
+    );
     let _ = std::fs::remove_dir_all(&tmp);
     assert_eq!(without, "stand-in\n");
     assert_eq!(other, "stand-in\n");
     assert!(with.ends_with("/repo\n"), "{with}");
+    // With system config enabled, an unrecognized stand-in executable must be rejected.
+    assert_eq!(with_system, "stand-in\n");
 }
