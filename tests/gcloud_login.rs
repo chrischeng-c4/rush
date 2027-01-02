@@ -105,6 +105,21 @@ impl TempHome {
         c
     }
 
+    fn install_fake_browser(&self, log: &Path) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexit 0\n",
+            log.display()
+        );
+        self.write_file("bin/fake-open", script, 0o700)
+    }
+
+    fn command_with_browser(&self, script: &str, oauth_base: &str, browser_cmd: &Path) -> Command {
+        let mut c = self.command(script, oauth_base);
+        c.env_remove("RUSH_GCLOUD_NO_OPEN_BROWSER")
+            .env("RUSH_GCLOUD_OPEN_CMD", browser_cmd);
+        c
+    }
+
     fn files_snapshot(&self) -> BTreeMap<String, (Vec<u8>, u32)> {
         fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, (Vec<u8>, u32)>) {
             let Ok(entries) = fs::read_dir(dir) else {
@@ -286,13 +301,8 @@ fn ok_token_handler(
     }
 }
 
-fn run_with_timeout(mut cmd: Command, label: &str) -> Output {
+fn wait_output_with_timeout(mut child: Child, label: &str) -> Output {
     let started = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
     let mut stdout_pipe = child.stdout.take().unwrap();
     let mut stderr_pipe = child.stderr.take().unwrap();
     let stdout_thread = thread::spawn(move || {
@@ -330,6 +340,15 @@ fn run_with_timeout(mut cmd: Command, label: &str) -> Output {
     }
 }
 
+fn run_with_timeout(mut cmd: Command, label: &str) -> Output {
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
+    wait_output_with_timeout(child, label)
+}
+
 fn extract_auth_url(line: &str) -> Option<String> {
     for word in line.split_whitespace() {
         let candidate = word
@@ -354,12 +373,16 @@ struct RunningLogin {
 
 impl RunningLogin {
     fn start(mut cmd: Command) -> Self {
-        let started = Instant::now();
-        let mut child = cmd
+        let child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        Self::from_child(child)
+    }
+
+    fn from_child(mut child: Child) -> Self {
+        let started = Instant::now();
         let mut stdout_pipe = child.stdout.take().unwrap();
         let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -523,11 +546,15 @@ fn assert_no_secrets(label: &str, out: &Output, verifier: Option<&str>) {
 #[test]
 fn missing_oauth_client_explains_setup_without_touching_network_or_files() {
     let home = TempHome::new("missing-client");
-    let (_, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+    let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
     let before = home.files_snapshot();
 
-    for cmd in ["gcloud auth login", "gcloud auth application-default login"] {
-        let out = run_with_timeout(home.command(cmd, "http://127.0.0.1:1"), cmd);
+    // CLI login missing client
+    {
+        let cmd = "gcloud auth login";
+        let out = run_with_timeout(home.command_with_browser(cmd, &base, &browser), cmd);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{cmd}: stderr={err}");
         assert!(
@@ -539,7 +566,31 @@ fn missing_oauth_client_explains_setup_without_touching_network_or_files() {
             "{cmd}: missing client must not be reported as unsupported:\n{err}"
         );
     }
+
+    // ADC login missing client must suggest ADC-usable alternatives (not CLI-only token).
+    {
+        let cmd = "gcloud auth application-default login";
+        let out = run_with_timeout(home.command_with_browser(cmd, &base, &browser), cmd);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{cmd}: stderr={err}");
+        assert!(
+            err.contains("client")
+                && err.contains("--client-id-file")
+                && err.contains("GOOGLE_APPLICATION_CREDENTIALS"),
+            "{cmd}: expected ADC-specific alternatives, got:\n{err}"
+        );
+        assert!(
+            !err.contains("CLOUDSDK_AUTH_ACCESS_TOKEN"),
+            "{cmd}: ADC missing-client message must not suggest CLI-only CLOUDSDK_AUTH_ACCESS_TOKEN:\n{err}"
+        );
+        assert!(
+            !err.contains("is not supported natively"),
+            "{cmd}: missing client must not be reported as unsupported:\n{err}"
+        );
+    }
+
     assert!(log.lock().unwrap().is_empty());
+    assert!(!browser_log.exists(), "must not invoke browser launcher");
     assert_eq!(home.files_snapshot(), before);
 }
 
@@ -905,14 +956,18 @@ fn sigint_cancels_login_without_modifying_files() {
 fn no_launch_browser_accepts_pasted_callback_url() {
     let home = TempHome::new("no-launch");
     let client_path = home.write_client_json("client.json", false);
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
     let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
 
-    let mut cmd = home.command(
+    // CLI `--no-launch-browser` retains loopback + paste support per §4.6.
+    let mut cmd = home.command_with_browser(
         &format!(
-            "gcloud auth application-default login --no-launch-browser --client-id-file={}",
+            "gcloud auth login --no-launch-browser --client-id-file={}",
             client_path.display()
         ),
         &base,
+        &browser,
     );
     cmd.stdin(Stdio::piped());
     let mut login = RunningLogin::start(cmd);
@@ -925,24 +980,29 @@ fn no_launch_browser_accepts_pasted_callback_url() {
     let out = login.finish();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
-    assert!(home
-        .config_dir()
-        .join("application_default_credentials.json")
-        .exists());
+    assert!(
+        !browser_log.exists(),
+        "--no-launch-browser must not invoke browser launcher"
+    );
+    assert!(home.config_dir().join("credentials.db").exists());
 }
+
 #[test]
 fn no_browser_and_remote_bootstrap_two_step_flow() {
     let home = TempHome::new("no-browser");
     let client_path = home.write_client_json("client.json", false);
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
     let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
 
     // Step 1: start --no-browser on headless machine.
-    let mut headless_cmd = home.command(
+    let mut headless_cmd = home.command_with_browser(
         &format!(
             "gcloud auth application-default login --no-browser --client-id-file={}",
             client_path.display()
         ),
         &base,
+        &browser,
     );
     headless_cmd.stdin(Stdio::piped());
     let mut headless = RunningLogin::start(headless_cmd);
@@ -957,11 +1017,19 @@ fn no_browser_and_remote_bootstrap_two_step_flow() {
         Some("S256")
     );
 
-    // Step 2: run --remote-bootstrap on machine with browser (auto-confirm with --quiet).
+    // Step 2: run --remote-bootstrap on machine with browser, confirming interactively with `y`.
     let helper_cmd = format!(
-        "gcloud auth application-default login --quiet --remote-bootstrap=\"{partial_url}\""
+        "gcloud auth application-default login --remote-bootstrap=\"{partial_url}\""
     );
-    let helper = RunningLogin::start(home.command(&helper_cmd, &base));
+    let mut hcmd = home.command_with_browser(&helper_cmd, &base, &browser);
+    hcmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut h_child = hcmd.spawn().expect("spawn helper");
+    let mut h_stdin = h_child.stdin.take().unwrap();
+    writeln!(h_stdin, "y").unwrap();
+    drop(h_stdin);
+    let helper = RunningLogin::from_child(h_child);
     assert_eq!(
         query_param(&helper.url, "state").as_deref(),
         Some(state.as_str())
@@ -969,19 +1037,20 @@ fn no_browser_and_remote_bootstrap_two_step_flow() {
     let redirect = query_param(&helper.url, "redirect_uri").expect("helper missing redirect_uri");
     send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
     let helper_out = helper.finish();
-    assert_eq!(
-        helper_out.status.code(),
-        Some(0),
-        "helper stderr:\n{}",
-        String::from_utf8_lossy(&helper_out.stderr)
+    let helper_err = String::from_utf8_lossy(&helper_out.stderr);
+    assert_eq!(helper_out.status.code(), Some(0), "helper stderr:\n{helper_err}");
+    assert!(
+        helper_out.stdout.is_empty(),
+        "helper must print callback URL on stderr (matching SDK log.status), not stdout:\n{}",
+        String::from_utf8_lossy(&helper_out.stdout)
     );
-    let callback_line = String::from_utf8_lossy(&helper_out.stdout)
+    let callback_line = helper_err
         .lines()
-        .find(|l| l.starts_with("http://localhost:"))
-        .expect("helper did not print callback URL")
+        .find(|l| l.starts_with("https://localhost:"))
+        .unwrap_or_else(|| panic!("helper did not print https:// callback URL to stderr:\n{helper_err}"))
         .to_string();
 
-    // Step 3: paste callback URL back into headless --no-browser process.
+    // Step 3: paste SDK-style https:// callback URL back into headless --no-browser process.
     let mut stdin = headless.child.stdin.take().unwrap();
     writeln!(stdin, "{callback_line}").unwrap();
     drop(stdin);
@@ -1642,6 +1711,34 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
                 .unwrap()
                 .contains("prev@example.invalid")
         );
+        // Rerun after removing the Step 1 failure cause must succeed and be usable.
+        sqlite_exec(&cfg.join("access_tokens.db"), "DROP TRIGGER block_del;");
+        let retry = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let rs = query_param(&retry.url, "state").unwrap();
+        let rr = query_param(&retry.url, "redirect_uri").unwrap();
+        send_callback(&rr, &format!("state={rs}&code={FAKE_AUTH_CODE}"));
+        let retry_out = retry.finish();
+        assert_eq!(
+            retry_out.status.code(),
+            Some(0),
+            "step1 retry stderr:\n{}",
+            String::from_utf8_lossy(&retry_out.stderr)
+        );
+        let tok_out = run_with_timeout(
+            home.command("gcloud auth print-access-token", &base),
+            "step1 retry print-access-token",
+        );
+        assert_eq!(tok_out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&tok_out.stdout).trim(),
+            FAKE_ACCESS_TOKEN
+        );
     }
 
     // Step 2 fail: trigger blocks REPLACE/INSERT on credentials.
@@ -1690,6 +1787,34 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             fs::read_to_string(cfg.join("configurations/config_default"))
                 .unwrap()
                 .contains("prev@example.invalid")
+        );
+        // Rerun after removing the Step 2 failure cause must succeed and be usable.
+        sqlite_exec(&cfg.join("credentials.db"), "DROP TRIGGER block_ins;");
+        let retry = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let rs = query_param(&retry.url, "state").unwrap();
+        let rr = query_param(&retry.url, "redirect_uri").unwrap();
+        send_callback(&rr, &format!("state={rs}&code={FAKE_AUTH_CODE}"));
+        let retry_out = retry.finish();
+        assert_eq!(
+            retry_out.status.code(),
+            Some(0),
+            "step2 retry stderr:\n{}",
+            String::from_utf8_lossy(&retry_out.stderr)
+        );
+        let tok_out = run_with_timeout(
+            home.command("gcloud auth print-access-token", &base),
+            "step2 retry print-access-token",
+        );
+        assert_eq!(tok_out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&tok_out.stdout).trim(),
+            FAKE_ACCESS_TOKEN
         );
     }
 
@@ -1750,23 +1875,53 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
                 .unwrap()
                 .contains("prev@example.invalid")
         );
-        let token_calls_before = oauth_log.lock().unwrap().len();
+        let auth_code_calls_before = oauth_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                parse_form(&r.body).get("grant_type").map(String::as_str)
+                    == Some("authorization_code")
+            })
+            .count();
         let fix = run_with_timeout(
             home.command(&format!("gcloud config set account {FAKE_EMAIL}"), &base),
             "step3 remediation",
         );
         assert_eq!(fix.status.code(), Some(0));
-        assert_eq!(oauth_log.lock().unwrap().len(), token_calls_before);
+        let tok = run_with_timeout(
+            home.command("gcloud auth print-access-token", &base),
+            "step3 print-access-token",
+        );
+        assert_eq!(tok.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&tok.stdout).trim(),
+            FAKE_ACCESS_TOKEN
+        );
+        let auth_code_calls_after = oauth_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                parse_form(&r.body).get("grant_type").map(String::as_str)
+                    == Some("authorization_code")
+            })
+            .count();
+        assert_eq!(
+            auth_code_calls_after, auth_code_calls_before,
+            "step3 remediation + token read must not trigger a new OAuth login"
+        );
     }
 
-    // Step 4 fail: --update-adc fails after credentials.db saved -> old ADC & config unchanged.
+    // Step 4 fail: --update-adc fails after credentials.db saved -> old ADC preserved byte-for-byte & config unchanged.
     {
         let home = TempHome::new("step4-fail");
         let client_path = home.write_client_json("client.json", false);
         let cfg = home.config_dir();
+        let old_adc_bytes = br#"{"type":"authorized_user","marker":"keep-adc"}"#;
         let old_adc = home.write_file(
             ".config/gcloud/application_default_credentials.json",
-            r#"{"type":"authorized_user","marker":"keep-adc"}"#,
+            old_adc_bytes,
             0o600,
         );
         home.write_file(".config/gcloud/active_config", "default", 0o600);
@@ -1775,22 +1930,7 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             "[core]\naccount = prev@example.invalid\n",
             0o600,
         );
-        let adc_for_cb = old_adc.clone();
-        let (base, _) = fake_oauth(move |req| {
-            if req.target == "/token" {
-                fs::remove_file(&adc_for_cb).unwrap();
-                fs::create_dir_all(&adc_for_cb).unwrap();
-                let id = fake_id_token(FAKE_EMAIL);
-                (
-                    200,
-                    format!(
-                        r#"{{"access_token":"{FAKE_ACCESS_TOKEN}","refresh_token":"{FAKE_REFRESH_TOKEN}","id_token":"{id}","expires_in":3600,"token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
-                    ),
-                )
-            } else {
-                (404, "{}".into())
-            }
-        });
+        let (base, oauth_log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
         let login = RunningLogin::start(home.command(
             &format!(
                 "gcloud auth login --update-adc --client-id-file={}",
@@ -1798,10 +1938,23 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             ),
             &base,
         ));
+        // Block `write_adc`'s temp file creation without touching the existing ADC file.
+        let pid = login.child.id();
+        let mut temp_obstacles = Vec::new();
+        for seq in 0..5 {
+            let obs = cfg.join(format!(
+                ".application_default_credentials.json.rush-tmp-{pid}-{seq}"
+            ));
+            fs::create_dir_all(&obs).unwrap();
+            temp_obstacles.push(obs);
+        }
         let state = query_param(&login.url, "state").unwrap();
         let redirect = query_param(&login.url, "redirect_uri").unwrap();
         send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
         let out = login.finish();
+        for obs in &temp_obstacles {
+            let _ = fs::remove_dir_all(obs);
+        }
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
         assert_no_secrets("step4-fail", &out, None);
@@ -1809,6 +1962,11 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             err.contains(&format!("gcloud config set account {FAKE_EMAIL}"))
                 && err.contains("--force"),
             "expected remediation with --force, got:\n{err}"
+        );
+        assert_eq!(
+            fs::read(&old_adc).unwrap(),
+            old_adc_bytes,
+            "old ADC must remain byte-for-byte intact on disk"
         );
         assert!(
             sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
@@ -1818,6 +1976,42 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             fs::read_to_string(cfg.join("configurations/config_default"))
                 .unwrap()
                 .contains("prev@example.invalid")
+        );
+        let auth_code_calls_before = oauth_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                parse_form(&r.body).get("grant_type").map(String::as_str)
+                    == Some("authorization_code")
+            })
+            .count();
+        let fix = run_with_timeout(
+            home.command(&format!("gcloud config set account {FAKE_EMAIL}"), &base),
+            "step4 remediation",
+        );
+        assert_eq!(fix.status.code(), Some(0));
+        let tok = run_with_timeout(
+            home.command("gcloud auth print-access-token", &base),
+            "step4 print-access-token",
+        );
+        assert_eq!(tok.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&tok.stdout).trim(),
+            FAKE_ACCESS_TOKEN
+        );
+        let auth_code_calls_after = oauth_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                parse_form(&r.body).get("grant_type").map(String::as_str)
+                    == Some("authorization_code")
+            })
+            .count();
+        assert_eq!(
+            auth_code_calls_after, auth_code_calls_before,
+            "step4 remediation + token read must not trigger a new OAuth login"
         );
     }
 
@@ -1885,7 +2079,15 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         assert!(work_ini.contains("old-proj"), "{work_ini}");
 
         // Running the printed remediation commands must work with 0 extra OAuth calls.
-        let calls_before = oauth_log.lock().unwrap().len();
+        let auth_code_calls_before = oauth_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                parse_form(&r.body).get("grant_type").map(String::as_str)
+                    == Some("authorization_code")
+            })
+            .count();
         let r1 = run_with_timeout(
             home.command(
                 &format!("gcloud config set account {FAKE_EMAIL} --configuration work"),
@@ -1902,10 +2104,58 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         );
         assert_eq!(r1.status.code(), Some(0));
         assert_eq!(r2.status.code(), Some(0));
-        assert_eq!(oauth_log.lock().unwrap().len(), calls_before);
+        let work_acct = run_with_timeout(
+            home.command("gcloud config get-value account --configuration work", &base),
+            "step5 get account work",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&work_acct.stdout).trim(),
+            FAKE_EMAIL
+        );
+        let work_proj = run_with_timeout(
+            home.command("gcloud config get-value project --configuration work", &base),
+            "step5 get project work",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&work_proj.stdout).trim(),
+            "new-proj"
+        );
+        let def_acct = run_with_timeout(
+            home.command("gcloud config get-value account", &base),
+            "step5 default unchanged",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&def_acct.stdout).trim(),
+            "def@example.invalid"
+        );
+        let work_tok = run_with_timeout(
+            home.command(
+                "gcloud auth print-access-token --configuration work",
+                &base,
+            ),
+            "step5 print-access-token work",
+        );
+        assert_eq!(work_tok.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&work_tok.stdout).trim(),
+            FAKE_ACCESS_TOKEN
+        );
+        let auth_code_calls_after = oauth_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                parse_form(&r.body).get("grant_type").map(String::as_str)
+                    == Some("authorization_code")
+            })
+            .count();
+        assert_eq!(
+            auth_code_calls_after, auth_code_calls_before,
+            "step5 remediation + token read must not trigger a new OAuth login"
+        );
     }
 
-    // Step 6 fail: trigger blocks INSERT on access_tokens while DELETE succeeds -> exit 0 + WARNING.
+    // Step 6 fail: trigger blocks INSERT on access_tokens while DELETE succeeds -> exit 0 + WARNING, next read re-fetches.
     {
         let home = TempHome::new("step6-fail");
         let client_path = home.write_client_json("client.json", false);
@@ -1921,7 +2171,26 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             &cfg.join("access_tokens.db"),
             "CREATE TRIGGER block_ins_tok BEFORE INSERT ON access_tokens BEGIN SELECT RAISE(ABORT, 'blocked-tok-ins'); END;",
         );
-        let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let (base, oauth_log) = fake_oauth(|req| {
+            if req.target == "/token" {
+                let form = parse_form(&req.body);
+                if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                    return (
+                        200,
+                        r#"{"access_token":"ya29.step6-refetched","expires_in":3600,"token_type":"Bearer"}"#
+                            .into(),
+                    );
+                }
+                let id = fake_id_token(FAKE_EMAIL);
+                return (
+                    200,
+                    format!(
+                        r#"{{"access_token":"{FAKE_ACCESS_TOKEN}","refresh_token":"{FAKE_REFRESH_TOKEN}","id_token":"{id}","expires_in":3600,"token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
+                    ),
+                );
+            }
+            (404, "{}".into())
+        });
         let login = RunningLogin::start(home.command(
             &format!(
                 "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
@@ -1953,6 +2222,26 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             fs::read_to_string(cfg.join("configurations/config_default"))
                 .unwrap()
                 .contains(FAKE_EMAIL)
+        );
+        // Next read must re-fetch from `/token` using the new credential.
+        sqlite_exec(&cfg.join("access_tokens.db"), "DROP TRIGGER block_ins_tok;");
+        let next_tok = run_with_timeout(
+            home.command("gcloud auth print-access-token", &base),
+            "step6 next read re-fetches",
+        );
+        assert_eq!(next_tok.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&next_tok.stdout).trim(),
+            "ya29.step6-refetched"
+        );
+        assert!(
+            oauth_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| parse_form(&r.body).get("grant_type").map(String::as_str)
+                    == Some("refresh_token")),
+            "step6 next read must hit /token refresh"
         );
     }
 }
@@ -2095,4 +2384,733 @@ fn login_without_expires_in_clears_old_token_cache_with_and_without_daemon() {
     assert!(calls
         .iter()
         .all(|(_, auth)| auth == "Bearer ya29.refreshed-fresh"));
+}
+
+#[test]
+fn browser_launcher_stub_positive_control_records_url_without_secrets() {
+    let home = TempHome::new("browser-ctrl");
+    let client_path = home.write_client_json("client.json", true);
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
+    let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+
+    let login = RunningLogin::start(home.command_with_browser(
+        &format!(
+            "gcloud auth login --client-id-file={}",
+            client_path.display()
+        ),
+        &base,
+        &browser,
+    ));
+    let state = query_param(&login.url, "state").unwrap();
+    let redirect = query_param(&login.url, "redirect_uri").unwrap();
+    let reply = send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let out = login.finish();
+    assert_eq!(out.status.code(), Some(0));
+
+    let launched = fs::read_to_string(&browser_log).expect("browser launcher must be invoked");
+    assert!(
+        launched.contains(&format!("state={state}")) && launched.contains("code_challenge_method=S256"),
+        "unexpected launcher args:\n{launched}"
+    );
+    for secret in [
+        FAKE_CLIENT_SECRET,
+        FAKE_ACCESS_TOKEN,
+        FAKE_REFRESH_TOKEN,
+        FAKE_AUTH_CODE,
+    ] {
+        assert!(!launched.contains(secret), "launcher arg leaked {secret}");
+    }
+    assert!(!launched.contains("code_verifier"), "launcher arg leaked code_verifier");
+}
+
+#[test]
+fn group1_transfer_limits_scrubbing_and_remote_bootstrap_checks() {
+    // (a) Self-provided client token_uri outside allowed token endpoints must be rejected.
+    {
+        let home = TempHome::new("g1-host");
+        let bad = home.write_file(
+            "bad-token-uri.json",
+            format!(
+                r#"{{"installed":{{"client_id":"{FAKE_CLIENT_ID}","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://example.googleapis.com/token"}}}}"#
+            ),
+            0o600,
+        );
+        let browser_log = home.0.join("browser.log");
+        let browser = home.install_fake_browser(&browser_log);
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let out = run_with_timeout(
+            home.command_with_browser(
+                &format!("gcloud auth login --client-id-file={}", bad.display()),
+                &base,
+                &browser,
+            ),
+            "g1 disallowed token host",
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(log.lock().unwrap().is_empty());
+        assert!(!browser_log.exists());
+    }
+
+    // (a) HTTP 302 redirect on /token must NOT be followed.
+    {
+        let home = TempHome::new("g1-redir");
+        let client_path = home.write_client_json("client.json", true);
+        let (target_base, target_log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_base = format!("http://{}", listener.local_addr().unwrap());
+        let loc = format!("{target_base}/token");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --client-id-file={}",
+                client_path.display()
+            ),
+            &redir_base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+        assert!(
+            target_log.lock().unwrap().is_empty(),
+            "redirect target must receive 0 requests"
+        );
+        assert_no_secrets("g1-redir", &out, None);
+    }
+
+    // (b) Secret patterns echoed in token error_description must be scrubbed.
+    {
+        let home = TempHome::new("g1-scrub");
+        let client_path = home.write_client_json("client.json", true);
+        let (base, _) = fake_oauth(|req| {
+            if req.target == "/token" {
+                (
+                    400,
+                    r#"{"error":"invalid_grant","error_description":"bad 1//0gechoed-refresh and GOCSPX-echoed-secret"}"#
+                        .into(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+        assert!(!err.contains("1//0gechoed-refresh"), "leaked refresh token pattern:\n{err}");
+        assert!(!err.contains("GOCSPX-echoed-secret"), "leaked client secret pattern:\n{err}");
+    }
+
+    // (c) --remote-bootstrap rejects plain PKCE, unknown query fields, and defaults to cancel under --quiet.
+    {
+        let home = TempHome::new("g1-rb");
+        let browser_log = home.0.join("browser.log");
+        let browser = home.install_fake_browser(&browser_log);
+        let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+
+        let plain_url = "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=cid&scope=openid&state=st1&code_challenge=cc&code_challenge_method=plain";
+        let out_plain = run_with_timeout(
+            home.command_with_browser(
+                &format!("gcloud auth login --remote-bootstrap=\"{plain_url}\""),
+                &base,
+                &browser,
+            ),
+            "g1 remote-bootstrap plain PKCE",
+        );
+        assert_eq!(out_plain.status.code(), Some(1));
+        assert!(!browser_log.exists());
+
+        let extra_url = "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=cid&scope=openid&state=st1&code_challenge=cc&code_challenge_method=S256&unexpected_param=evil";
+        let out_extra = run_with_timeout(
+            home.command_with_browser(
+                &format!("gcloud auth login --remote-bootstrap=\"{extra_url}\""),
+                &base,
+                &browser,
+            ),
+            "g1 remote-bootstrap unknown param",
+        );
+        assert_eq!(out_extra.status.code(), Some(1));
+        assert!(!browser_log.exists());
+
+        let valid_url = "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=cid&scope=openid&state=st1&code_challenge=cc&code_challenge_method=S256&access_type=offline&token_usage=remote";
+        let out_quiet = run_with_timeout(
+            home.command_with_browser(
+                &format!("gcloud auth login --quiet --remote-bootstrap=\"{valid_url}\""),
+                &base,
+                &browser,
+            ),
+            "g1 remote-bootstrap quiet cancels",
+        );
+        assert_eq!(
+            out_quiet.status.code(),
+            Some(1),
+            "--quiet must default to NOT proceeding:\n{}",
+            String::from_utf8_lossy(&out_quiet.stderr)
+        );
+        assert!(!browser_log.exists());
+    }
+}
+
+#[test]
+fn group2_unknown_account_checks_shared_legacy_parent_before_browser() {
+    let home = TempHome::new("g2-legacy-file");
+    let client_path = home.write_client_json("client.json", false);
+    home.write_file(".config/gcloud/legacy_credentials", "not-a-dir", 0o600);
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
+    let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+    let before = home.files_snapshot();
+
+    let out = run_with_timeout(
+        home.command_with_browser(
+            &format!(
+                "gcloud auth login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+            &browser,
+        ),
+        "g2 unknown account legacy_credentials is file",
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(log.lock().unwrap().is_empty(), "must make 0 OAuth requests");
+    assert!(!browser_log.exists(), "must open 0 browsers");
+    assert_eq!(home.files_snapshot(), before);
+}
+
+#[test]
+fn group3_missing_flag_values_and_custom_transport_before_login() {
+    let home = TempHome::new("g3-flags-transport");
+    let client_path = home.write_client_json("client.json", false);
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
+    let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+
+    // Missing value followed by another flag must fail parsing before auth.
+    let miss = run_with_timeout(
+        home.command_with_browser(
+            &format!(
+                "gcloud auth login --account --unknown-flag --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+            &browser,
+        ),
+        "g3 missing flag value",
+    );
+    assert_eq!(
+        miss.status.code(),
+        Some(2),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&miss.stderr)
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert!(!browser_log.exists());
+
+    // Custom proxy/CA via Cloud SDK env vars and INI must exit 3 without original, hand over once with original.
+    let env_cases = [
+        ("CLOUDSDK_PROXY_ADDRESS", "127.0.0.1:8888"),
+        ("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "/tmp/ca.pem"),
+        ("CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION", "true"),
+    ];
+    for (k, v) in env_cases {
+        let mut c = home.command_with_browser(
+            &format!(
+                "gcloud auth login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+            &browser,
+        );
+        c.env(k, v);
+        let out = run_with_timeout(c, &format!("g3 {k}"));
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{k}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // INI [proxy] address
+    home.write_file(".config/gcloud/active_config", "default", 0o600);
+    home.write_file(
+        ".config/gcloud/configurations/config_default",
+        "[proxy]\naddress = 127.0.0.1\n",
+        0o600,
+    );
+    let ini_out = run_with_timeout(
+        home.command_with_browser(
+            &format!(
+                "gcloud auth login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+            &browser,
+        ),
+        "g3 ini proxy",
+    );
+    assert_eq!(
+        ini_out.status.code(),
+        Some(3),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&ini_out.stderr)
+    );
+
+    let marker = home.0.join("orig.log");
+    home.install_fake_gcloud(&marker);
+    let ho_out = run_with_timeout(
+        home.command_with_browser(
+            &format!(
+                "gcloud auth login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+            &browser,
+        ),
+        "g3 ini proxy handoff",
+    );
+    assert_eq!(ho_out.status.code(), Some(42));
+    assert!(log.lock().unwrap().is_empty());
+    assert!(!browser_log.exists());
+}
+
+#[test]
+fn group4_adc_client_id_file_with_no_launch_browser_rejected_before_auth() {
+    let home = TempHome::new("g4-adc-nlb");
+    let client_path = home.write_client_json("client.json", false);
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
+    let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+
+    let out = run_with_timeout(
+        home.command_with_browser(
+            &format!(
+                "gcloud auth application-default login --client-id-file={} --no-launch-browser",
+                client_path.display()
+            ),
+            &base,
+            &browser,
+        ),
+        "g4 adc client-id-file + no-launch-browser",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr:\n{err}");
+    assert!(err.contains("--no-browser"), "must suggest --no-browser:\n{err}");
+    assert!(log.lock().unwrap().is_empty());
+    assert!(!browser_log.exists());
+}
+
+#[test]
+fn group5_cli_reuse_validates_cred_and_runs_update_adc_before_activate() {
+    // 1. Valid credential + --update-adc + --no-activate updates ADC without changing core/account.
+    {
+        let home = TempHome::new("g5-reuse-adc");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//cached-ref", Some("old-tok"));
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = prev@example.invalid\n",
+            0o600,
+        );
+        let old_adc = home.write_file(
+            ".config/gcloud/application_default_credentials.json",
+            r#"{"type":"authorized_user","refresh_token":"1//old-adc","client_id":"old","client_secret":""}"#,
+            0o600,
+        );
+        let browser_log = home.0.join("browser.log");
+        let browser = home.install_fake_browser(&browser_log);
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+
+        let out = run_with_timeout(
+            home.command_with_browser(
+                &format!(
+                    "gcloud auth login {FAKE_EMAIL} --update-adc --no-activate --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+                &browser,
+            ),
+            "g5 reuse --update-adc --no-activate",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert!(!browser_log.exists());
+        assert!(
+            fs::read_to_string(&old_adc).unwrap().contains("1//cached-ref"),
+            "reuse with --update-adc must update ADC"
+        );
+        assert!(
+            fs::read_to_string(cfg.join("configurations/config_default"))
+                .unwrap()
+                .contains("prev@example.invalid"),
+            "--no-activate must leave core/account unchanged"
+        );
+    }
+
+    // 2. Incomplete credential row must NOT be reused as a valid login.
+    {
+        let home = TempHome::new("g5-invalid-row");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        fs::create_dir_all(&cfg).unwrap();
+        sqlite_exec(
+            &cfg.join("credentials.db"),
+            &format!(
+                r#"CREATE TABLE IF NOT EXISTS credentials (account_id TEXT PRIMARY KEY, value BLOB); INSERT INTO credentials VALUES ('{FAKE_EMAIL}', '{{"type":"authorized_user"}}');"#
+            ),
+        );
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = prev@example.invalid\n",
+            0o600,
+        );
+        let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login {FAKE_EMAIL} --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        // If it starts the OAuth flow instead of reusing the broken row, cancel it cleanly.
+        assert!(
+            login.url.contains("code_challenge_method=S256"),
+            "broken row must trigger fresh login instead of reuse"
+        );
+        let mut child = login.child;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[test]
+fn group6_adc_reuse_no_email_and_env_var_warning() {
+    // 1. Existing valid ADC for same account without --scopes is reused without opening browser.
+    {
+        let home = TempHome::new("g6-reuse");
+        let client_path = home.write_client_json("client.json", false);
+        let adc_content = format!(
+            r#"{{"account":"{FAKE_EMAIL}","client_id":"{FAKE_CLIENT_ID}","client_secret":"","refresh_token":"1//adc-reuse","type":"authorized_user"}}"#
+        );
+        let adc_path = home.write_file(
+            ".config/gcloud/application_default_credentials.json",
+            &adc_content,
+            0o600,
+        );
+        let browser_log = home.0.join("browser.log");
+        let browser = home.install_fake_browser(&browser_log);
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let out = run_with_timeout(
+            home.command_with_browser(
+                &format!(
+                    "gcloud auth application-default login {FAKE_EMAIL} --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+                &browser,
+            ),
+            "g6 adc reuse",
+        );
+        assert_eq!(out.status.code(), Some(0));
+        assert!(log.lock().unwrap().is_empty());
+        assert!(!browser_log.exists());
+        assert_eq!(fs::read_to_string(&adc_path).unwrap(), adc_content);
+    }
+
+    // 2. Omitting [ACCOUNT] with cloud-platform only and no email/userinfo still writes ADC.
+    {
+        let home = TempHome::new("g6-no-email");
+        let client_path = home.write_client_json("client.json", false);
+        let (base, _) = fake_oauth(|req| {
+            if req.target == "/token" {
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"{FAKE_ACCESS_TOKEN}","refresh_token":"{FAKE_REFRESH_TOKEN}","expires_in":3600,"token_type":"Bearer","scope":"{CLOUD_SCOPE}"}}"#
+                    ),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth application-default login --scopes={CLOUD_SCOPE} --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "ADC without email must succeed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let adc = fs::read_to_string(
+            home.config_dir()
+                .join("application_default_credentials.json"),
+        )
+        .unwrap();
+        assert!(adc.contains(FAKE_REFRESH_TOKEN));
+    }
+
+    // 3. GOOGLE_APPLICATION_CREDENTIALS warns and cancels when user answers `n`.
+    {
+        let home = TempHome::new("g6-gac-warn");
+        let client_path = home.write_client_json("client.json", false);
+        let gac = home.write_file("sa.json", r#"{"type":"service_account"}"#, 0o600);
+        let browser_log = home.0.join("browser.log");
+        let browser = home.install_fake_browser(&browser_log);
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let mut cmd = home.command_with_browser(
+            &format!(
+                "gcloud auth application-default login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+            &browser,
+        );
+        cmd.env("GOOGLE_APPLICATION_CREDENTIALS", &gac)
+            .stdin(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "n").unwrap();
+        drop(stdin);
+        let out = wait_output_with_timeout(child, "g6 GOOGLE_APPLICATION_CREDENTIALS declined");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+        assert!(err.contains("GOOGLE_APPLICATION_CREDENTIALS"), "stderr:\n{err}");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(!browser_log.exists());
+    }
+}
+
+#[test]
+fn group7_quota_project_and_billing_project_flags_unsupported() {
+    let home = TempHome::new("g7-quota-unsup");
+    let client_path = home.write_client_json("client.json", false);
+    let browser_log = home.0.join("browser.log");
+    let browser = home.install_fake_browser(&browser_log);
+    let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+    let cases = [
+        format!(
+            "gcloud auth login --update-adc --add-quota-project-to-adc --client-id-file={}",
+            client_path.display()
+        ),
+        format!(
+            "gcloud auth application-default login --disable-quota-project --client-id-file={}",
+            client_path.display()
+        ),
+        format!(
+            "gcloud auth login --billing-project=my-proj --client-id-file={}",
+            client_path.display()
+        ),
+        format!(
+            "gcloud auth application-default login --billing-project=my-proj --client-id-file={}",
+            client_path.display()
+        ),
+    ];
+    for cmd in &cases {
+        let out = run_with_timeout(home.command_with_browser(cmd, &base, &browser), cmd);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{cmd}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let marker = home.0.join("orig.log");
+    home.install_fake_gcloud(&marker);
+    for cmd in &cases {
+        let out = run_with_timeout(home.command_with_browser(cmd, &base, &browser), cmd);
+        assert_eq!(out.status.code(), Some(42), "{cmd}");
+    }
+    assert!(log.lock().unwrap().is_empty());
+    assert!(!browser_log.exists());
+}
+
+#[test]
+fn group10_landing_page_is_neutral_and_unstyled() {
+    let home = TempHome::new("g10-landing");
+    let client_path = home.write_client_json("client.json", false);
+    let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+
+    let login = RunningLogin::start(home.command(
+        &format!(
+            "gcloud auth login --client-id-file={}",
+            client_path.display()
+        ),
+        &base,
+    ));
+    let state = query_param(&login.url, "state").unwrap();
+    let redirect = query_param(&login.url, "redirect_uri").unwrap();
+    let reply = send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+    let _ = login.finish();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        !reply.contains("You are now authenticated")
+            && !reply.contains("Authentication Successful"),
+        "landing page must not claim authentication succeeded before token exchange:\n{reply}"
+    );
+    assert!(
+        !reply.contains("<style"),
+        "landing page must remain unstyled:\n{reply}"
+    );
+    assert!(
+        reply.to_ascii_lowercase().contains("terminal"),
+        "landing page should instruct user to return to terminal:\n{reply}"
+    );
+}
+
+#[test]
+fn ac4_matrix_four_independent_combinations() {
+    for (with_daemon, include_expires_in) in [
+        (false, true),
+        (false, false),
+        (true, true),
+        (true, false),
+    ] {
+        let label = format!(
+            "ac4-d{}-e{}",
+            usize::from(with_daemon),
+            usize::from(include_expires_in)
+        );
+        let home = TempHome::new(&label);
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-stale-token"));
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            format!("[core]\naccount = {FAKE_EMAIL}\nproject = demo-proj\n"),
+            0o600,
+        );
+        let label_for_cb = label.clone();
+        let (oauth_base, _) = fake_oauth(move |req| {
+            if req.target == "/token" {
+                let form = parse_form(&req.body);
+                if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
+                    let id = fake_id_token(FAKE_EMAIL);
+                    let exp = if include_expires_in {
+                        r#","expires_in":3600"#
+                    } else {
+                        ""
+                    };
+                    return (
+                        200,
+                        format!(
+                            r#"{{"access_token":"ya29.new-login","refresh_token":"1//new-ref","id_token":"{id}"{exp},"token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
+                        ),
+                    );
+                }
+                if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                    assert_eq!(
+                        form.get("refresh_token").map(String::as_str),
+                        Some("1//new-ref"),
+                        "{label_for_cb}: refresh must use only the new credential"
+                    );
+                    return (
+                        200,
+                        r#"{"access_token":"ya29.new-refreshed","expires_in":3600,"token_type":"Bearer"}"#
+                            .into(),
+                    );
+                }
+            }
+            (404, "{}".into())
+        });
+        let daemon_dir = if with_daemon {
+            home.0.join("daemon")
+        } else {
+            home.0.join("no-daemon")
+        };
+        let _daemon = if with_daemon {
+            let d = DaemonGuard::start(&daemon_dir, &[("RUSH_GCLOUD_OAUTH_BASE", &oauth_base)]);
+            let mut warm = home.command("gcloud auth print-access-token", &oauth_base);
+            warm.env("RUSH_DAEMON_DIR", &daemon_dir);
+            let wo = run_with_timeout(warm, &format!("{label} warm daemon"));
+            assert_eq!(String::from_utf8_lossy(&wo.stdout).trim(), "old-stale-token");
+            Some(d)
+        } else {
+            None
+        };
+
+        let mut login_cmd = home.command(
+            &format!(
+                "gcloud auth login --force --client-id-file={}",
+                client_path.display()
+            ),
+            &oauth_base,
+        );
+        login_cmd.env("RUSH_DAEMON_DIR", &daemon_dir);
+        let login = RunningLogin::start(login_cmd);
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label} login stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut read_cmd = home.command("gcloud auth print-access-token", &oauth_base);
+        read_cmd.env("RUSH_DAEMON_DIR", &daemon_dir);
+        let read_out = run_with_timeout(read_cmd, &format!("{label} first read"));
+        assert_eq!(read_out.status.code(), Some(0));
+        let tok = String::from_utf8_lossy(&read_out.stdout).trim().to_string();
+        let expected = if include_expires_in {
+            "ya29.new-login"
+        } else {
+            "ya29.new-refreshed"
+        };
+        assert_eq!(tok, expected, "{label}: first read must use new credential only");
+    }
 }
