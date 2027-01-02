@@ -467,7 +467,9 @@ mod tests {
         assert!(!enc.contains(['+', '/', '=']));
         assert_eq!(base64_url_decode(&enc).unwrap(), raw);
         assert!(allowed_google_host("https://oauth2.googleapis.com/token"));
-        assert!(allowed_google_host("https://accounts.google.com/o/oauth2/auth"));
+        assert!(allowed_google_host(
+            "https://accounts.google.com/o/oauth2/auth"
+        ));
         assert!(!allowed_google_host("http://oauth2.googleapis.com/token"));
         assert!(!allowed_google_host("https://evil.example/token"));
         assert!(!allowed_google_host("https://googleapis.com/token"));

@@ -269,7 +269,6 @@ fn scopes(env: &Env<'_>, dir: &Path, options: &Options) -> Option<Vec<String>> {
     Some(list)
 }
 
-
 fn exchange(env: &Env<'_>, body: &str) -> Result<(String, String), String> {
     let unsent =
         || format!("Failed to send token request: error sending request for url ({TOKEN_URI})");

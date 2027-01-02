@@ -21,9 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::curl_ffi::{ApiOptions, CurlClient};
-use crate::google::oauth::{
-    self, WaitError, WaitOutcome,
-};
+use crate::google::oauth::{self, WaitError, WaitOutcome};
 use crate::google::{field, local, pretty, read_text, CliOutput, Env};
 use crate::ipc::{self, Json};
 
@@ -98,8 +96,12 @@ impl RealBackend {
         let parent = path
             .parent()
             .ok_or_else(|| "cannot determine parent directory for ADC file".to_string())?;
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create config directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create config directory {}: {e}",
+                parent.display()
+            )
+        })?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(
@@ -144,7 +146,10 @@ impl LoginBackend for RealBackend {
         _cred: &Json,
     ) -> Result<(), String> {
         // TODO(integrate-B): delegate to `super::store::Store::open(config_dir)?.save_credential(account, cred)`.
-        Err("credential store backend (src/gcloud/store.rs) is not yet integrated on this branch".into())
+        Err(
+            "credential store backend (src/gcloud/store.rs) is not yet integrated on this branch"
+                .into(),
+        )
     }
 
     fn save_access_token(
@@ -155,7 +160,10 @@ impl LoginBackend for RealBackend {
         _expiry: i64,
     ) -> Result<(), String> {
         // TODO(integrate-B): delegate to `super::store::Store::open(config_dir)?.save_access_token(account, token, expiry)`.
-        Err("credential store backend (src/gcloud/store.rs) is not yet integrated on this branch".into())
+        Err(
+            "credential store backend (src/gcloud/store.rs) is not yet integrated on this branch"
+                .into(),
+        )
     }
 
     fn write_adc(&self, config_dir: &Path, adc: &Json) -> Result<PathBuf, String> {
@@ -247,12 +255,14 @@ enum ParseResult {
 
 /// Fast predicate used by `gcloud::classify` and `google::streams`.
 pub(crate) fn is_login_command(args: &[String]) -> bool {
-    let mut words = args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
-    match (words.next(), words.next(), words.next()) {
-        (Some("auth"), Some("login"), _) => true,
-        (Some("auth"), Some("application-default"), Some("login")) => true,
-        _ => false,
-    }
+    let mut words = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str);
+    matches!(
+        (words.next(), words.next(), words.next()),
+        (Some("auth"), Some("login"), _) | (Some("auth"), Some("application-default"), Some("login"))
+    )
 }
 
 fn match_command(args: &[String]) -> Option<(Target, usize)> {
@@ -265,8 +275,7 @@ fn match_command(args: &[String]) -> Option<(Target, usize)> {
             if next == "login" {
                 return Some((Target::Cli, i + 2));
             }
-            if next == "application-default"
-                && args.get(i + 2).map(String::as_str) == Some("login")
+            if next == "application-default" && args.get(i + 2).map(String::as_str) == Some("login")
             {
                 return Some((Target::Adc, i + 3));
             }
@@ -316,9 +325,7 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
         let tok = tokens[i];
         if !tok.starts_with('-') {
             if positional_account.is_some() {
-                return ParseResult::ValidationError(format!(
-                    "unrecognized argument: {tok}"
-                ));
+                return ParseResult::ValidationError(format!("unrecognized argument: {tok}"));
             }
             positional_account = Some(tok.to_string());
             i += 1;
@@ -328,33 +335,25 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
             Some((k, v)) => (k, Some(v)),
             None => (tok, None),
         };
-        let next_val = |idx: &mut usize| -> Result<String, ParseResult> {
+        let next_val = |idx: &mut usize| -> Result<String, String> {
             if let Some(v) = inline {
                 if v.is_empty() {
-                    return Err(ParseResult::ValidationError(format!(
-                        "argument {flag}: expected non-empty value"
-                    )));
+                    return Err(format!("argument {flag}: expected non-empty value"));
                 }
                 return Ok(v.to_string());
             }
             *idx += 1;
             let Some(v) = tokens.get(*idx) else {
-                return Err(ParseResult::ValidationError(format!(
-                    "argument {flag}: expected one argument"
-                )));
+                return Err(format!("argument {flag}: expected one argument"));
             };
             if v.is_empty() {
-                return Err(ParseResult::ValidationError(format!(
-                    "argument {flag}: expected non-empty value"
-                )));
+                return Err(format!("argument {flag}: expected non-empty value"));
             }
             Ok((*v).to_string())
         };
-        let no_val = || -> Result<(), ParseResult> {
+        let no_val = || -> Result<(), String> {
             if inline.is_some() {
-                return Err(ParseResult::ValidationError(format!(
-                    "argument {flag}: ignored explicit argument"
-                )));
+                return Err(format!("argument {flag}: ignored explicit argument"));
             }
             Ok(())
         };
@@ -362,98 +361,98 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
         match flag {
             "--project" => match next_val(&mut i) {
                 Ok(v) => parsed.project = Some(v),
-                Err(e) => return e,
+                Err(e) => return ParseResult::ValidationError(e),
             },
             "--account" => match next_val(&mut i) {
                 Ok(v) => global_account = Some(v),
-                Err(e) => return e,
+                Err(e) => return ParseResult::ValidationError(e),
             },
             "--configuration" => match next_val(&mut i) {
                 Ok(v) => parsed.configuration = Some(v),
-                Err(e) => return e,
+                Err(e) => return ParseResult::ValidationError(e),
             },
             "--billing-project" => {
                 if let Err(e) = next_val(&mut i) {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
             }
             "--quiet" | "-q" => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.quiet = true;
             }
             "--launch-browser" => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.launch_browser = true;
             }
             "--no-launch-browser" => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.launch_browser = false;
             }
             "--browser" => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.browser = true;
             }
             "--no-browser" => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.browser = false;
             }
             "--remote-bootstrap" => match next_val(&mut i) {
                 Ok(v) => parsed.remote_bootstrap = Some(v),
-                Err(e) => return e,
+                Err(e) => return ParseResult::ValidationError(e),
             },
             "--client-id-file" => match next_val(&mut i) {
                 Ok(v) => parsed.client_id_file = Some(v),
-                Err(e) => return e,
+                Err(e) => return ParseResult::ValidationError(e),
             },
             "--activate" if target == Target::Cli => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.activate = true;
             }
             "--no-activate" | "--do-not-activate" if target == Target::Cli => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.activate = false;
             }
             "--brief" if target == Target::Cli => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.brief = true;
             }
             "--force" if target == Target::Cli => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.force = true;
             }
             "--enable-gdrive-access" if target == Target::Cli => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.enable_gdrive_access = true;
             }
             "--update-adc" if target == Target::Cli => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.update_adc = true;
             }
             "--add-quota-project-to-adc" if target == Target::Cli => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.add_quota_project_to_adc = true;
             }
@@ -472,11 +471,11 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
                     }
                     parsed.scopes = Some(list);
                 }
-                Err(e) => return e,
+                Err(e) => return ParseResult::ValidationError(e),
             },
             "--disable-quota-project" if target == Target::Adc => {
                 if let Err(e) = no_val() {
-                    return e;
+                    return ParseResult::ValidationError(e);
                 }
                 parsed.disable_quota_project = true;
             }
@@ -568,11 +567,12 @@ fn load_client_file(env: &Env<'_>, path_str: &str) -> Result<OAuthClient, String
     let path = Path::new(path_str);
     let text = read_text(path, MAX_CLIENT_FILE_BYTES)
         .ok_or_else(|| format!("cannot read OAuth client file: \"{path_str}\""))?;
-    let json = Json::parse_exact(&text).map_err(|_| {
-        format!("OAuth client file \"{path_str}\" is not valid JSON.")
-    })?;
+    let json = Json::parse_exact(&text)
+        .map_err(|_| format!("OAuth client file \"{path_str}\" is not valid JSON."))?;
     let Some(root) = json.as_object() else {
-        return Err("OAuth client file must contain a JSON object with a single \"installed\" key.".into());
+        return Err(
+            "OAuth client file must contain a JSON object with a single \"installed\" key.".into(),
+        );
     };
     if root.len() != 1 || root[0].0 != "installed" {
         let found = root.first().map(|(k, _)| k.as_str()).unwrap_or("(empty)");
@@ -584,11 +584,15 @@ fn load_client_file(env: &Env<'_>, path_str: &str) -> Result<OAuthClient, String
     let client_id = installed
         .get_str("client_id")
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "OAuth client file is missing a non-empty \"client_id\" field.".to_string())?;
+        .ok_or_else(|| {
+            "OAuth client file is missing a non-empty \"client_id\" field.".to_string()
+        })?;
     let client_secret = match installed.get("client_secret") {
         None | Some(Json::Null) => String::new(),
         Some(Json::Str(s)) => s.clone(),
-        Some(_) => return Err("OAuth client file field \"client_secret\" must be a string.".into()),
+        Some(_) => {
+            return Err("OAuth client file field \"client_secret\" must be a string.".into())
+        }
     };
     let auth_raw = installed.get_str("auth_uri").unwrap_or(DEFAULT_AUTH_URI);
     let token_raw = installed.get_str("token_uri").unwrap_or(DEFAULT_TOKEN_URI);
@@ -772,8 +776,8 @@ fn exchange_code(
     }
     let body = oauth::form(&fields);
     let headers = ["Content-Type: application/x-www-form-urlencoded".to_string()];
-    let mut curl =
-        CurlClient::new().map_err(|_| LoginError::Network("Failed to initialize HTTP client.".into()))?;
+    let mut curl = CurlClient::new()
+        .map_err(|_| LoginError::Network("Failed to initialize HTTP client.".into()))?;
     let resp = curl
         .request("POST", &client.token_uri, &headers, Some(body.as_bytes()))
         .map_err(|_| {
@@ -782,19 +786,12 @@ fn exchange_code(
             )
         })?;
 
-    let secrets = [
-        code,
-        verifier,
-        client.client_secret.as_str(),
-    ];
+    let secrets = [code, verifier, client.client_secret.as_str()];
     let text = std::str::from_utf8(&resp.body).unwrap_or("");
     let json = Json::parse_exact(text).ok();
 
     if !(200..300).contains(&resp.status) {
-        let oauth_err = json
-            .as_ref()
-            .and_then(|j| j.get_str("error"))
-            .unwrap_or("");
+        let oauth_err = json.as_ref().and_then(|j| j.get_str("error")).unwrap_or("");
         let oauth_desc = json
             .as_ref()
             .and_then(|j| j.get_str("error_description"))
@@ -821,7 +818,10 @@ fn exchange_code(
         let safe_err = redact_login_text(oauth_err, &all_secrets);
         let safe_desc = redact_login_text(oauth_desc, &all_secrets);
         let msg = if !safe_err.is_empty() && !safe_desc.is_empty() {
-            format!("Token exchange rejected ({}): {safe_err}: {safe_desc}", resp.status)
+            format!(
+                "Token exchange rejected ({}): {safe_err}: {safe_desc}",
+                resp.status
+            )
         } else if !safe_err.is_empty() {
             format!("Token exchange failed ({}): {safe_err}", resp.status)
         } else {
@@ -898,10 +898,7 @@ fn email_from_userinfo(env: &Env<'_>, access_token: &str) -> Option<String> {
         timeout_ms: 15_000,
         ca_pem: None,
     };
-    let resp = CurlClient::new()
-        .ok()?
-        .api_get(&url, &headers, opts)
-        .ok()?;
+    let resp = CurlClient::new().ok()?.api_get(&url, &headers, opts).ok()?;
     if !(200..300).contains(&resp.status) {
         return None;
     }
@@ -911,7 +908,11 @@ fn email_from_userinfo(env: &Env<'_>, access_token: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn build_user_credential_json(client: &OAuthClient, refresh_token: &str, scopes: &[String]) -> Json {
+fn build_user_credential_json(
+    client: &OAuthClient,
+    refresh_token: &str,
+    scopes: &[String],
+) -> Json {
     let mut entries = Vec::new();
     field(&mut entries, "client_id", &client.client_id);
     field(&mut entries, "client_secret", &client.client_secret);
@@ -942,13 +943,21 @@ fn now_epoch() -> i64 {
     unsafe { libc::time(std::ptr::null_mut()) }
 }
 
-fn parse_pasted_callback(pasted: &str, expected_state: &str) -> Result<(String, Option<u16>), LoginError> {
+fn parse_pasted_callback(
+    pasted: &str,
+    expected_state: &str,
+) -> Result<(String, Option<u16>), LoginError> {
     let pairs = oauth::parse_query(pasted).ok_or_else(|| {
         LoginError::Rejected(
             "The provided authorization response is invalid. Expected a URL with `state` and `code` query parameters.".into(),
         )
     })?;
-    let value = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let value = |name: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
     let Some(state) = value("state") else {
         return Err(LoginError::Rejected(
             "The provided authorization response is missing the `state` parameter.".into(),
@@ -986,16 +995,16 @@ fn wait_error_to_login(err: WaitError) -> LoginError {
     }
 }
 
-fn run_remote_bootstrap(env: &Env<'_>, args: &LoginArgs, partial_url: &str) -> Result<CliOutput, LoginError> {
+fn run_remote_bootstrap(
+    env: &Env<'_>,
+    args: &LoginArgs,
+    partial_url: &str,
+) -> Result<CliOutput, LoginError> {
     let allowed = oauth::allowed_google_host(partial_url)
         || (cfg!(debug_assertions)
             && env.nonempty(TEST_OAUTH_BASE_ENV).is_some()
             && crate::google::http::loopback(
-                &partial_url
-                    .split('/')
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join("/"),
+                &partial_url.split('/').take(3).collect::<Vec<_>>().join("/"),
             ));
     if !allowed {
         return Err(LoginError::Client(
@@ -1005,13 +1014,23 @@ fn run_remote_bootstrap(env: &Env<'_>, args: &LoginArgs, partial_url: &str) -> R
     let params = oauth::parse_query(partial_url).ok_or_else(|| {
         LoginError::Client("Invalid `--remote-bootstrap` URL: missing query parameters.".into())
     })?;
-    let param = |k: &str| params.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str());
+    let param = |k: &str| {
+        params
+            .iter()
+            .find(|(pk, _)| pk == k)
+            .map(|(_, v)| v.as_str())
+    };
     let Some(state) = param("state").filter(|s| !s.is_empty()) else {
         return Err(LoginError::Client(
             "Invalid `--remote-bootstrap` URL: missing `state` parameter.".into(),
         ));
     };
-    for required in ["client_id", "scope", "code_challenge", "code_challenge_method"] {
+    for required in [
+        "client_id",
+        "scope",
+        "code_challenge",
+        "code_challenge_method",
+    ] {
         if param(required).is_none_or(str::is_empty) {
             return Err(LoginError::Client(format!(
                 "Invalid `--remote-bootstrap` URL: missing `{required}` parameter."
@@ -1033,8 +1052,8 @@ fn run_remote_bootstrap(env: &Env<'_>, args: &LoginArgs, partial_url: &str) -> R
         }
     }
 
-    let (port, listeners) =
-        oauth::listen().map_err(|e| LoginError::Network(format!("Failed to start local server: {e}")))?;
+    let (port, listeners) = oauth::listen()
+        .map_err(|e| LoginError::Network(format!("Failed to start local server: {e}")))?;
     let redirect_uri = format!("http://localhost:{port}/");
     let auth_url = format!("{partial_url}&redirect_uri={}", oauth::query(&redirect_uri));
     oauth::say_stderr(&format!(
@@ -1139,9 +1158,8 @@ fn run_flow(
         oauth::say_stderr(&format!(
             "You are authorizing {target_label} without access to a web browser. Please run the following command on a machine with a web browser and copy its output back here:\n\n{cmd} --remote-bootstrap=\"{partial_url}\"\n\n"
         ));
-        let Some(pasted) =
-            oauth::read_line_stderr("Enter the output of the above command: ")
-                .map_err(wait_error_to_login)?
+        let Some(pasted) = oauth::read_line_stderr("Enter the output of the above command: ")
+            .map_err(wait_error_to_login)?
         else {
             return Err(LoginError::Cancelled("Login cancelled.".into()));
         };
@@ -1331,7 +1349,11 @@ pub(crate) fn try_run(arg0: &str, args: &[String], env: &Env<'_>) -> Option<CliO
     let backend = RealBackend;
     match run_flow(env, &config_dir, &parsed, &backend) {
         Ok(out) => Some(out),
-        Err(err) => Some(local(1, String::new(), format!("ERROR: {}\n", err.message()))),
+        Err(err) => Some(local(
+            1,
+            String::new(),
+            format!("ERROR: {}\n", err.message()),
+        )),
     }
 }
 
@@ -1344,12 +1366,14 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
+    type PropKey = (Option<String>, String, String);
+
     #[derive(Default)]
     struct MockBackend {
         creds: RefCell<BTreeMap<String, Json>>,
         tokens: RefCell<BTreeMap<String, (String, i64)>>,
         adc: RefCell<Option<Json>>,
-        props: RefCell<BTreeMap<(Option<String>, String, String), String>>,
+        props: RefCell<BTreeMap<PropKey, String>>,
     }
 
     impl LoginBackend for MockBackend {
@@ -1417,9 +1441,8 @@ mod tests {
                 }
                 let mut body = vec![0u8; len];
                 let _ = reader.read_exact(&mut body);
-                let payload = oauth::base64_url_nopad(
-                    format!(r#"{{"email":"{email}"}}"#).as_bytes(),
-                );
+                let payload =
+                    oauth::base64_url_nopad(format!(r#"{{"email":"{email}"}}"#).as_bytes());
                 let id_token = format!("hdr.{payload}.sig");
                 let reply = format!(
                     r#"{{"access_token":"ya29.unit-tok","refresh_token":"1//unit-ref","id_token":"{id_token}","expires_in":3600,"token_type":"Bearer","scope":"openid {CLOUD_PLATFORM_SCOPE}"}}"#
@@ -1471,25 +1494,45 @@ mod tests {
         assert_eq!(cred.get_str("type"), Some("authorized_user"));
         assert_eq!(cred.get_str("client_secret"), Some(""));
         assert_eq!(cred.get_str("revoke_uri"), Some(DEFAULT_REVOKE_URI));
-        assert_eq!(cred.get_str("universe_domain"), Some(DEFAULT_UNIVERSE_DOMAIN));
+        assert_eq!(
+            cred.get_str("universe_domain"),
+            Some(DEFAULT_UNIVERSE_DOMAIN)
+        );
         backend
             .save_credential(Path::new("/tmp"), &email, &cred)
             .unwrap();
         backend
-            .save_access_token(Path::new("/tmp"), &email, &token.access_token, now_epoch() + 3600)
+            .save_access_token(
+                Path::new("/tmp"),
+                &email,
+                &token.access_token,
+                now_epoch() + 3600,
+            )
             .unwrap();
         backend
             .set_property(Path::new("/tmp"), Some("work"), "core", "account", &email)
             .unwrap();
         backend
-            .set_property(Path::new("/tmp"), Some("work"), "core", "project", "demo-proj")
+            .set_property(
+                Path::new("/tmp"),
+                Some("work"),
+                "core",
+                "project",
+                "demo-proj",
+            )
             .unwrap();
         backend
-            .write_adc(Path::new("/tmp"), &build_adc_json(&client, &email, &token.refresh_token))
+            .write_adc(
+                Path::new("/tmp"),
+                &build_adc_json(&client, &email, &token.refresh_token),
+            )
             .unwrap();
 
         assert!(backend.creds.borrow().contains_key("alice@example.invalid"));
-        assert!(backend.tokens.borrow().contains_key("alice@example.invalid"));
+        assert!(backend
+            .tokens
+            .borrow()
+            .contains_key("alice@example.invalid"));
         assert_eq!(
             backend
                 .props
@@ -1540,7 +1583,9 @@ mod tests {
         let out = run_flow(&env, Path::new("/tmp"), &args, &backend)
             .unwrap_or_else(|e| panic!("{}", e.message()));
         assert_eq!(out.status, 0);
-        assert!(String::from_utf8_lossy(&out.stderr).contains("Re-using locally stored credentials"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Re-using locally stored credentials")
+        );
         assert_eq!(
             backend
                 .props
@@ -1553,12 +1598,17 @@ mod tests {
 
     #[test]
     fn pasted_callback_validates_state_and_errors() {
-        assert!(parse_pasted_callback("http://localhost:8085/?state=bad&code=abc", "good").is_err());
-        assert!(parse_pasted_callback("http://localhost:8085/?state=good&error=access_denied", "good").is_err());
+        assert!(
+            parse_pasted_callback("http://localhost:8085/?state=bad&code=abc", "good").is_err()
+        );
+        assert!(parse_pasted_callback(
+            "http://localhost:8085/?state=good&error=access_denied",
+            "good"
+        )
+        .is_err());
         assert!(parse_pasted_callback("not-a-url", "good").is_err());
         assert_eq!(
-            parse_pasted_callback("http://localhost:8085/?state=good&code=abc", "good")
-                .ok(),
+            parse_pasted_callback("http://localhost:8085/?state=good&code=abc", "good").ok(),
             Some(("abc".into(), Some(8085)))
         );
         // Ensure TcpStream import stays used across platforms.

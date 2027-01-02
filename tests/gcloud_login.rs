@@ -37,8 +37,10 @@ impl TempHome {
     fn new(label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rush-gcloud-login-{label}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "rush-gcloud-login-{label}-{}-{n}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::create_dir_all(dir.join("daemon")).unwrap();
@@ -90,7 +92,10 @@ impl TempHome {
             .env("HOME", &self.0)
             .env("CLOUDSDK_CONFIG", self.config_dir())
             .env("USER", "probe")
-            .env("PATH", format!("{}:/usr/bin:/bin", self.0.join("bin").display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.0.join("bin").display()),
+            )
             .env("LC_ALL", "C")
             .env("RUSH_DAEMON_DIR", self.0.join("daemon"))
             .env("RUSH_GCLOUD_OAUTH_BASE", oauth_base)
@@ -152,7 +157,8 @@ fn b64url_nopad(data: &[u8]) -> String {
 
 fn fake_id_token(email: &str) -> String {
     let header = b64url_nopad(br#"{"alg":"RS256","typ":"JWT"}"#);
-    let payload = b64url_nopad(format!(r#"{{"email":"{email}","email_verified":true}}"#).as_bytes());
+    let payload =
+        b64url_nopad(format!(r#"{{"email":"{email}","email_verified":true}}"#).as_bytes());
     format!("{header}.{payload}.fake-signature")
 }
 
@@ -246,7 +252,10 @@ fn fake_oauth(
     (base, log)
 }
 
-fn ok_token_handler(email: &'static str, scope: &'static str) -> impl Fn(&RecordedRequest) -> (u16, String) + Send + Sync + 'static {
+fn ok_token_handler(
+    email: &'static str,
+    scope: &'static str,
+) -> impl Fn(&RecordedRequest) -> (u16, String) + Send + Sync + 'static {
     move |req: &RecordedRequest| {
         if req.target == "/token" {
             let id_token = fake_id_token(email);
@@ -331,7 +340,11 @@ struct RunningLogin {
 impl RunningLogin {
     fn start(mut cmd: Command) -> Self {
         let started = Instant::now();
-        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut stdout_pipe = child.stdout.take().unwrap();
         let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -498,10 +511,7 @@ fn missing_oauth_client_explains_setup_without_touching_network_or_files() {
     let (_, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
     let before = home.files_snapshot();
 
-    for cmd in [
-        "gcloud auth login",
-        "gcloud auth application-default login",
-    ] {
+    for cmd in ["gcloud auth login", "gcloud auth application-default login"] {
         let out = run_with_timeout(home.command(cmd, "http://127.0.0.1:1"), cmd);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{cmd}: stderr={err}");
@@ -633,7 +643,10 @@ fn adc_login_pkce_without_client_secret_isolates_from_cli_account() {
     assert!(redirect.starts_with("http://localhost:"), "{redirect}");
 
     // Mismatched state must be rejected with 400 and must NOT terminate the wait.
-    let bad_reply = send_callback(&redirect, &format!("state=wrong-state&code={FAKE_AUTH_CODE}"));
+    let bad_reply = send_callback(
+        &redirect,
+        &format!("state=wrong-state&code={FAKE_AUTH_CODE}"),
+    );
     assert!(bad_reply.starts_with("HTTP/1.1 400"), "{bad_reply}");
 
     // Valid callback completes the login.
@@ -651,8 +664,14 @@ fn adc_login_pkce_without_client_secret_isolates_from_cli_account() {
         .find(|r| r.method == "POST" && r.target == "/token")
         .expect("no POST /token request");
     let form = parse_form(&token_req.body);
-    assert_eq!(form.get("grant_type").map(String::as_str), Some("authorization_code"));
-    assert_eq!(form.get("client_id").map(String::as_str), Some(FAKE_CLIENT_ID));
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    assert_eq!(
+        form.get("client_id").map(String::as_str),
+        Some(FAKE_CLIENT_ID)
+    );
     assert!(
         !form.contains_key("client_secret"),
         "must omit empty client_secret in pure PKCE token POST: {form:?}"
@@ -663,14 +682,25 @@ fn adc_login_pkce_without_client_secret_isolates_from_cli_account() {
     assert_no_secrets("adc_login_pkce", &out, Some(verifier));
 
     // Verify ADC JSON written with 0o600 and SDK-compatible fields (including client_secret: "").
-    let adc_path = home.config_dir().join("application_default_credentials.json");
+    let adc_path = home
+        .config_dir()
+        .join("application_default_credentials.json");
     let meta = fs::metadata(&adc_path).expect("ADC file not created");
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     let adc_text = fs::read_to_string(&adc_path).unwrap();
-    assert!(adc_text.contains(r#""type": "authorized_user""#), "{adc_text}");
+    assert!(
+        adc_text.contains(r#""type": "authorized_user""#),
+        "{adc_text}"
+    );
     assert!(adc_text.contains(r#""client_secret": """#), "{adc_text}");
-    assert!(adc_text.contains(&format!(r#""refresh_token": "{FAKE_REFRESH_TOKEN}""#)), "{adc_text}");
-    assert!(adc_text.contains(&format!(r#""account": "{FAKE_EMAIL}""#)), "{adc_text}");
+    assert!(
+        adc_text.contains(&format!(r#""refresh_token": "{FAKE_REFRESH_TOKEN}""#)),
+        "{adc_text}"
+    );
+    assert!(
+        adc_text.contains(&format!(r#""account": "{FAKE_EMAIL}""#)),
+        "{adc_text}"
+    );
 
     // CLI account isolation: credentials.db, access_tokens.db, and configurations must NOT exist.
     assert!(!home.config_dir().join("credentials.db").exists());
@@ -918,7 +948,10 @@ fn no_browser_and_remote_bootstrap_two_step_flow() {
         "gcloud auth application-default login --quiet --remote-bootstrap=\"{partial_url}\""
     );
     let helper = RunningLogin::start(home.command(&helper_cmd, &base));
-    assert_eq!(query_param(&helper.url, "state").as_deref(), Some(state.as_str()));
+    assert_eq!(
+        query_param(&helper.url, "state").as_deref(),
+        Some(state.as_str())
+    );
     let redirect = query_param(&helper.url, "redirect_uri").expect("helper missing redirect_uri");
     send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
     let helper_out = helper.finish();
