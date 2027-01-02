@@ -4006,6 +4006,13 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                 "u@example.com",
                 &user_cred_json("c", "r5-csec-secret-val", "1//r5-secret-refresh"),
             );
+            seed_sqlite_access_token(
+                &cfg_empty,
+                "u@example.com",
+                "ya29.R5_EMPTY_PROJ_TOK",
+                "2030-01-01 00:00:00",
+                Some("fake.empty.idtok"),
+            );
             let adc = cfg_empty.join("application_default_credentials.json");
             fs::write(
                 &adc,
@@ -4014,9 +4021,9 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             .unwrap();
             fs::set_permissions(&adc, fs::Permissions::from_mode(0o600)).unwrap();
 
+            // Write (revoke) commands must still exit 1, name config file, send 0 requests, leave files intact.
             mock.take_requests();
             for cmd in [
-                "gcloud auth list",
                 "gcloud auth revoke",
                 "gcloud auth revoke --all",
                 "gcloud auth application-default revoke --quiet",
@@ -4039,7 +4046,7 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             }
             assert!(
                 mock.take_requests().is_empty(),
-                "empty project= in {cfg_name} must send 0 requests"
+                "empty project= in {cfg_name} must send 0 requests on revoke commands"
             );
             assert_eq!(
                 sqlite_query(
@@ -4054,6 +4061,63 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                 adc.is_file(),
                 "ADC must remain untouched on empty project= in {cfg_name}"
             );
+
+            // Read-only auth & config commands do NOT use core/project and must exit 0 (matching SDK 594.0.1).
+            for (cmd, expected) in [
+                ("gcloud auth list", "u@example.com"),
+                ("gcloud auth list --format=json", "u@example.com"),
+                ("gcloud auth print-access-token", "ya29.R5_EMPTY_PROJ_TOK"),
+                (
+                    "gcloud auth print-access-token --format='value(token)'",
+                    "ya29.R5_EMPTY_PROJ_TOK",
+                ),
+                ("gcloud auth print-identity-token", "fake.empty.idtok"),
+                (
+                    "gcloud auth application-default print-access-token",
+                    "ya29.R5_NEW_TOK",
+                ),
+                ("gcloud config list", "u@example.com"),
+                ("gcloud config get-value account", "u@example.com"),
+                ("gcloud config configurations list", cfg_name),
+            ] {
+                let (rc, out, err) = out_tuple(&rush_gcloud(&home, &cfg_empty, &daemon, cmd, &env));
+                assert_eq!(
+                    rc, 0,
+                    "empty project= in {cfg_name} for read-only `{cmd}` must exit 0: {err}"
+                );
+                assert!(
+                    out.contains(expected),
+                    "read-only `{cmd}` output must contain `{expected}`: out={out:?} err={err:?}"
+                );
+            }
+            if cfg_name == "trial" {
+                fs::write(cfg_empty.join("active_config"), "default").unwrap();
+                fs::write(
+                    cfg_empty.join("configurations/config_default"),
+                    "[core]\naccount = def@example.com\nproject = def-proj\n",
+                )
+                .unwrap();
+                for (cmd, expected) in [
+                    (
+                        "gcloud auth list --configuration=trial",
+                        "u@example.com",
+                    ),
+                    (
+                        "gcloud auth print-access-token --configuration=trial",
+                        "ya29.R5_EMPTY_PROJ_TOK",
+                    ),
+                    (
+                        "gcloud auth print-access-token --format='value(token)' --configuration=trial",
+                        "ya29.R5_EMPTY_PROJ_TOK",
+                    ),
+                ] {
+                    let (rc, out, err) =
+                        out_tuple(&rush_gcloud(&home, &cfg_empty, &daemon, cmd, &env));
+                    assert_eq!(rc, 0, "`{cmd}` must exit 0: {err}");
+                    assert!(out.contains(expected), "`{cmd}`: out={out:?}");
+                }
+                fs::write(cfg_empty.join("active_config"), "trial").unwrap();
+            }
 
             // Contrast: UNSET project (key omitted) must succeed normally.
             fs::write(&ini_path, "[core]\naccount = u@example.com\n").unwrap();
@@ -4690,6 +4754,29 @@ fn round5_step0_remediation_revoke_and_concurrency() {
         assert_eq!(rl2, 0, "AC8 general read while locked failed: {el2}");
         assert!(ol2.contains("seen-ya29.R5_NEW_TOK"), "{ol2}");
         drop(lock_file);
+
+        // Explicit --project overrides empty `project =` in config INI for API reads.
+        let cfg_ini_path = cfg.join("configurations/config_default");
+        let saved_ini = fs::read_to_string(&cfg_ini_path).unwrap();
+        fs::write(
+            &cfg_ini_path,
+            format!("[core]\naccount = {email}\nproject =\n"),
+        )
+        .unwrap();
+        let (re, oe, ee) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon_dir,
+            "gcloud projects list --format=json --project=demo-proj",
+            &env,
+        ));
+        fs::write(&cfg_ini_path, saved_ini).unwrap();
+        assert_eq!(
+            re, 0,
+            "explicit --project read with empty INI project= failed: {ee}"
+        );
+        assert!(oe.contains("seen-ya29.R5_NEW_TOK"), "{oe}");
+
         daemon.stop();
     }
 }
