@@ -29,6 +29,8 @@
 
 #[cfg(target_os = "macos")]
 pub(crate) mod errors;
+#[cfg(target_os = "macos")]
+pub(crate) mod login;
 mod output;
 mod reads;
 
@@ -759,6 +761,10 @@ fn identifier(s: &str) -> bool {
 }
 
 pub fn classify(args: &[String]) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    if login::is_login_command(args) {
+        return Some("in-process");
+    }
     Some(match parse(args)?.1 {
         Read::ConfigGet(..) | Read::ConfigList(..) => "in-process",
         _ => "daemon",
@@ -810,6 +816,10 @@ pub fn try_run_gcloud(
         || env_lookup(vars, temp, "RUSH_EXTERNAL").as_deref() == Some("1")
     {
         return None;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(res) = login::try_run(prog, &argv[1..], &Env { vars, temp }) {
+        return Some(res);
     }
     let (mut flags, op) = parse(&argv[1..])?;
     if let Read::Token(Some(account)) = &op {

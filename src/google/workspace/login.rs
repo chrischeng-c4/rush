@@ -3,16 +3,14 @@
 //! gives up after a while. Nothing is written before Google returns a token.
 //! Ported in part from gws (Apache-2.0, Copyright 2026 Google LLC):
 //! crates/google-workspace-cli/src/auth_commands.rs.
-use super::encoding::{base64_url, form};
+use super::encoding::form;
 use super::store::Store;
 use super::{account, auth, prompt};
 use crate::curl_ffi::{ApiOptions, CurlClient};
+use crate::google::oauth::{answer, listen, query, random_token as random, unescape, wait};
 use crate::google::{field, local, pretty, CliOutput, Env};
 use crate::ipc::Json;
-use ring::rand::{SecureRandom, SystemRandom};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -22,7 +20,6 @@ const USERINFO_URI: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const SCOPE: &str = "https://www.googleapis.com/auth/";
 const WAIT: Duration = Duration::from_secs(300);
 const PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><h1>Success!</h1><p>You may now close this window.</p></body></html>";
-const REJECT: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// The first seven are what a plain login asks for.
 const SCOPES: [(&str, &str); 9] = [
@@ -272,154 +269,6 @@ fn scopes(env: &Env<'_>, dir: &Path, options: &Options) -> Option<Vec<String>> {
     Some(list)
 }
 
-/// Percent-encoding for a query value, leaving what the original leaves.
-fn query(value: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~:/@!$'()*,;".contains(&b) {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn unescape(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = (bytes[i] == b'%')
-            .then(|| value.get(i + 1..i + 3))
-            .flatten()
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex {
-            Some(byte) => {
-                out.push(byte);
-                i += 3;
-            }
-            None => {
-                out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn random() -> Option<String> {
-    let mut bytes = [0; 32];
-    SystemRandom::new().fill(&mut bytes).ok()?;
-    Some(base64_url(&bytes).trim_end_matches('=').to_string())
-}
-
-/// The same port on both loopback addresses: the redirect names `localhost`,
-/// and no other program should be able to take the address left over.
-fn listen() -> std::io::Result<(u16, Vec<TcpListener>)> {
-    let mut attempts = 0;
-    loop {
-        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = v4.local_addr()?.port();
-        match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
-            Ok(v6) => return Ok((port, vec![v4, v6])),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts < 20 => attempts += 1,
-            // No IPv6 loopback on this machine.
-            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
-                return Ok((port, vec![v4]))
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Read one request. Only an answer carrying our `state` ends the wait.
-fn answer(stream: &mut TcpStream, state: &str, until: Instant) -> Option<Result<String, String>> {
-    // One limit for the whole request: a client sending a byte at a time must
-    // not keep the browser waiting.
-    let until = until.min(Instant::now() + Duration::from_secs(2));
-    let mut request = Vec::new();
-    let mut chunk = [0; 1024];
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 16 * 1024 {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            break;
-        }
-        match stream.read(&mut chunk) {
-            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
-            _ => break,
-        }
-    }
-    let text = String::from_utf8_lossy(&request);
-    let mut words = text.lines().next()?.split(' ');
-    let (method, target) = (words.next()?, words.next()?);
-    let pairs: Vec<(&str, String)> = target
-        .strip_prefix("/?")?
-        .split('&')
-        .filter_map(|p| p.split_once('='))
-        .map(|(k, v)| (k, unescape(v)))
-        .collect();
-    let value = |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
-    if method != "GET" || value("state").map(String::as_str) != Some(state) {
-        return None;
-    }
-    if let Some(error) = value("error") {
-        return Some(Err(error.clone()));
-    }
-    value("code").filter(|c| !c.is_empty()).cloned().map(Ok)
-}
-
-fn wait(
-    listeners: &[TcpListener],
-    state: &str,
-    limit: Duration,
-) -> Result<(String, TcpStream), String> {
-    let until = Instant::now() + limit;
-    loop {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err("timed out waiting for the browser".into());
-        }
-        // A trapped signal does not end the process, so it must end the wait.
-        if [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
-            .into_iter()
-            .any(crate::signal::pending)
-        {
-            return Err("interrupted".into());
-        }
-        let mut fds: Vec<libc::pollfd> = listeners
-            .iter()
-            .map(|l| libc::pollfd {
-                fd: l.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        let ms = left.as_millis().min(1000) as i32 + 1;
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } <= 0 {
-            continue;
-        }
-        for (listener, fd) in listeners.iter().zip(&fds) {
-            if fd.revents == 0 {
-                continue;
-            }
-            let Ok((mut stream, _)) = listener.accept() else {
-                continue;
-            };
-            match answer(&mut stream, state, until) {
-                Some(Ok(code)) => return Ok((code, stream)),
-                Some(Err(error)) => {
-                    let _ = stream.write_all(REJECT.as_bytes());
-                    return Err(error);
-                }
-                None => {
-                    let _ = stream.write_all(REJECT.as_bytes());
-                }
-            }
-        }
-    }
-}
 
 fn exchange(env: &Env<'_>, body: &str) -> Result<(String, String), String> {
     let unsent =
@@ -577,21 +426,19 @@ fn flow(env: &Env<'_>, dir: &Path, options: &Options) -> Result<CliOutput, Faile
     let (Some(state), Some(verifier)) = (random(), random()) else {
         return Err(oauth("no random numbers".into()));
     };
-    let digest = ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes());
-    let challenge = base64_url(digest.as_ref());
+    let challenge = crate::google::oauth::pkce_challenge(&verifier);
     let list: Vec<String> = wanted.iter().map(|s| query(s)).collect();
     prompt::say(&format!(
-        "Open this URL in your browser to authenticate:\n\n  {AUTH_URI}?scope={}&access_type=offline&redirect_uri={redirect}&response_type=code&client_id={}&prompt=select_account+consent&state={state}&code_challenge={}&code_challenge_method=S256\n\n",
+        "Open this URL in your browser to authenticate:\n\n  {AUTH_URI}?scope={}&access_type=offline&redirect_uri={redirect}&response_type=code&client_id={}&prompt=select_account+consent&state={state}&code_challenge={challenge}&code_challenge_method=S256\n\n",
         list.join("%20"),
         query(&id),
-        challenge.trim_end_matches('='),
     ));
     let limit = env
         .get("RUSH_GWS_LOGIN_TIMEOUT_MS")
         .filter(|_| cfg!(debug_assertions))
         .and_then(|ms| ms.parse().ok())
         .map_or(WAIT, Duration::from_millis);
-    let (code, mut browser) = wait(&listeners, &state, limit).map_err(oauth)?;
+    let (code, mut browser) = wait(&listeners, &state, limit).map_err(|e| oauth(e.to_string()))?;
     let _ = browser.write_all(PAGE.as_bytes());
     drop((browser, listeners));
 
@@ -651,6 +498,7 @@ fn flow(env: &Env<'_>, dir: &Path, options: &Options) -> Result<CliOutput, Faile
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, TcpStream};
 
     #[test]
     fn flags_and_encodings() {

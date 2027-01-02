@@ -16,6 +16,8 @@ pub(crate) use kube::known_resource as kube_word;
 mod kustomize;
 pub(crate) mod storage;
 #[cfg(target_os = "macos")]
+pub(crate) mod oauth;
+#[cfg(target_os = "macos")]
 mod workspace;
 mod yaml;
 pub(crate) use yaml::render_with as render_yaml_with;
@@ -284,13 +286,22 @@ fn read_bytes(file: &Path, limit: u64) -> Option<Vec<u8>> {
     (data.len() as u64 <= limit).then_some(data)
 }
 
-/// `gws auth login` and `setup` write while they wait for the user, so a
-/// pipeline or command substitution must give them a process of their own.
+/// `gws auth login`, `gws auth setup`, and `gcloud auth [application-default] login`
+/// write while they wait for the user, so a pipeline or command substitution
+/// must give them a process of their own.
 pub(crate) fn streams(argv: &[String]) -> bool {
-    matches!(argv, [name, auth, verb, ..]
-        if name.rsplit('/').next() == Some("gws")
-            && auth == "auth"
-            && matches!(verb.as_str(), "login" | "setup"))
+    let Some(name) = argv.first().and_then(|s| s.rsplit('/').next()) else {
+        return false;
+    };
+    if name == "gws" {
+        return matches!(argv.get(1..), Some([auth, verb, ..])
+            if auth == "auth" && matches!(verb.as_str(), "login" | "setup"));
+    }
+    #[cfg(target_os = "macos")]
+    if name == "gcloud" {
+        return gcloud::login::is_login_command(&argv[1..]);
+    }
+    false
 }
 
 pub fn status(name: &str, args: &[String]) -> Option<&'static str> {
