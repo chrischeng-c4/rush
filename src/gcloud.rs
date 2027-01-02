@@ -1134,6 +1134,7 @@ fn describe_unsupported(args: &[String]) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn has_external_gcloud(
     argv0: &str,
     vars: &HashMap<String, Var>,
