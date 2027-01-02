@@ -979,6 +979,75 @@ fn transport_override_var(env: &Env<'_>) -> Option<&'static str> {
     .find(|key| env.nonempty(key).is_some())
 }
 
+#[cfg(target_os = "macos")]
+pub(in crate::gcloud) fn nonstandard_login_transport_reason(
+    prog: &str,
+    configuration: Option<&str>,
+    env: &Env<'_>,
+) -> Option<&'static str> {
+    if transport_override_var(env).is_some() {
+        return Some("custom proxy/CA transport configuration");
+    }
+    for key in [
+        "CLOUDSDK_PROXY_ADDRESS",
+        "CLOUDSDK_PROXY_TYPE",
+        "CLOUDSDK_PROXY_PORT",
+        "CLOUDSDK_PROXY_USERNAME",
+        "CLOUDSDK_PROXY_PASSWORD",
+        "CLOUDSDK_PROXY_RDNS",
+        "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
+        "CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION",
+        "CLOUDSDK_CORE_UNIVERSE_DOMAIN",
+    ] {
+        if let Some(val) = env.nonempty(key) {
+            if key == "CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION"
+                && matches!(val, "false" | "False" | "0")
+            {
+                continue;
+            }
+            if key == "CLOUDSDK_CORE_UNIVERSE_DOMAIN" && val == "googleapis.com" {
+                continue;
+            }
+            return Some("custom proxy/CA transport configuration");
+        }
+    }
+    let flags = GlobalFlags {
+        configuration: configuration.map(str::to_owned),
+        ..Default::default()
+    };
+    let Ok(cfg) = load_effective_config_with(prog, &flags, env.vars, env.temp, true, |_| ()) else {
+        return None;
+    };
+    let is_set = |sec: &str, prop: &str| {
+        cfg.property(sec, prop)
+            .is_some_and(|v| !matches!(v, "false" | "False" | "0"))
+    };
+    for (sec, prop) in [
+        ("proxy", "address"),
+        ("proxy", "type"),
+        ("proxy", "port"),
+        ("proxy", "username"),
+        ("proxy", "password"),
+        ("proxy", "rdns"),
+        ("core", "custom_ca_certs_file"),
+        ("auth", "disable_ssl_validation"),
+    ] {
+        if is_set(sec, prop) {
+            return Some("custom proxy/CA transport configuration");
+        }
+    }
+    if cfg.props.contains_key("api_endpoint_overrides") {
+        return Some("custom API endpoint overrides");
+    }
+    if cfg
+        .property("core", "universe_domain")
+        .is_some_and(|v| v != "googleapis.com")
+    {
+        return Some("custom universe domain");
+    }
+    None
+}
+
 /// Hook point for Work B (`src/gcloud/auth.rs`) and Work C (`src/gcloud/login.rs`).
 ///
 /// Return `Some(output)` when handled natively (including real auth/refresh/network

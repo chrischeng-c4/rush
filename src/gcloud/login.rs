@@ -68,7 +68,38 @@ const ADC_DEFAULT_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/sqlservice.login",
 ];
 
-const LANDING_OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Authentication Successful</title></head><body><h1>You are now authenticated.</h1><p>You may close this window and return to your terminal.</p></body></html>";
+const LANDING_OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Callback Received</title></head><body><h1>Callback received.</h1><p>You may close this window and return to your terminal to check the result.</p></body></html>";
+
+/// Step 0 read-only check for the shared `legacy_credentials` parent directory
+/// when `[ACCOUNT]` is omitted. Rejects non-directory obstacles (e.g. a regular
+/// file) before opening a browser or sending any request.
+fn check_legacy_parent_writable(store: &Store) -> Result<(), String> {
+    let parent = store.config_dir().join("legacy_credentials");
+    match std::fs::symlink_metadata(&parent) {
+        Ok(meta) if !meta.is_dir() => Err(format!(
+            "legacy credentials path {} is not a directory",
+            parent.display()
+        )),
+        Ok(_) => {
+            let Ok(c_path) = std::ffi::CString::new(parent.to_string_lossy().as_bytes()) else {
+                return Err(format!("invalid path: {}", parent.display()));
+            };
+            let rc = unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) };
+            if rc != 0 {
+                return Err(format!(
+                    "legacy credentials directory {} is not writable: {}",
+                    parent.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            check_parent_dir_writable(&parent).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(format!("cannot inspect {}: {e}", parent.display())),
+    }
+}
 
 /// Step 0 read-only check for `application-default login` only (does not inspect
 /// `credentials.db`, `access_tokens.db`, or active configuration so CLI errors
@@ -107,7 +138,6 @@ struct LoginArgs {
     enable_gdrive_access: bool,
     update_adc: bool,
     add_quota_project_to_adc: bool,
-    disable_quota_project: bool,
     launch_browser: bool,
     browser: bool,
     remote_bootstrap: Option<String>,
@@ -129,7 +159,6 @@ impl LoginArgs {
             enable_gdrive_access: false,
             update_adc: false,
             add_quota_project_to_adc: false,
-            disable_quota_project: false,
             launch_browser: true,
             browser: true,
             remote_bootstrap: None,
@@ -248,6 +277,9 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
             if v.is_empty() {
                 return Err(format!("argument {flag}: expected non-empty value"));
             }
+            if v.starts_with('-') && *v != "-" {
+                return Err(format!("argument {flag}: expected one argument"));
+            }
             Ok((*v).to_string())
         };
         let no_val = || -> Result<(), String> {
@@ -274,6 +306,7 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
                 if let Err(e) = next_val(&mut i) {
                     return ParseResult::ValidationError(e);
                 }
+                return ParseResult::Unsupported(format!("`gcloud auth` flag `{flag}`"));
             }
             "--quiet" | "-q" => {
                 if let Err(e) = no_val() {
@@ -376,7 +409,9 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
                 if let Err(e) = no_val() {
                     return ParseResult::ValidationError(e);
                 }
-                parsed.disable_quota_project = true;
+                return ParseResult::Unsupported(
+                    "`gcloud auth application-default login` flag `--disable-quota-project`".into(),
+                );
             }
             "--cred-file" | "--login-config" => {
                 return ParseResult::Unsupported(format!("`gcloud auth` flag `{flag}`"));
@@ -399,9 +434,20 @@ fn parse_args(args: &[String], target: Target, cmd_end: usize) -> ParseResult {
             "argument --no-browser: Not allowed with argument --remote-bootstrap".into(),
         );
     }
-    if parsed.target == Target::Cli && !parsed.update_adc && parsed.add_quota_project_to_adc {
+    if parsed.target == Target::Cli && parsed.add_quota_project_to_adc {
+        if !parsed.update_adc {
+            return ParseResult::ValidationError(
+                "--add-quota-project-to-adc cannot be specified without specifying --update-adc."
+                    .into(),
+            );
+        }
+        return ParseResult::Unsupported(
+            "`gcloud auth login` flag `--add-quota-project-to-adc`".into(),
+        );
+    }
+    if parsed.target == Target::Adc && parsed.client_id_file.is_some() && !parsed.launch_browser {
         return ParseResult::ValidationError(
-            "--add-quota-project-to-adc cannot be specified without specifying --update-adc."
+            "argument --no-launch-browser: `--no-launch-browser` flow no longer works with the `--client-id-file`. Please replace `--no-launch-browser` with `--no-browser`."
                 .into(),
         );
     }
@@ -1171,6 +1217,10 @@ fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOut
                 store
                     .check_legacy_write_targets(acct)
                     .map_err(|e| LoginError::Storage(e.to_string()))?;
+            } else {
+                // Unknown account still must validate the shared `legacy_credentials`
+                // parent directory before opening a browser or hitting the network.
+                check_legacy_parent_writable(&store).map_err(LoginError::Storage)?;
             }
         }
         Target::Adc => {
@@ -1486,13 +1536,10 @@ fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOut
                     token.refresh_token.as_str(),
                     token.id_token.as_deref().unwrap_or(""),
                 ])))?;
-            let mut stderr = format!(
+            let stderr = format!(
                 "\nCredentials saved to file: [{}]\n\nThese credentials will be used by any library that requests Application Default Credentials (ADC).\n",
                 path.display()
             );
-            if args.disable_quota_project {
-                stderr.push_str("\nWARNING: Quota project is disabled.\n");
-            }
             Ok(local(0, String::new(), stderr))
         }
     }
@@ -1512,8 +1559,12 @@ pub(crate) fn try_run(arg0: &str, args: &[String], env: &Env<'_>) -> Option<CliO
             return hand_over(arg0, env, &reason);
         }
     };
-    if !env.standard_transport() {
-        return hand_over(arg0, env, "custom proxy/CA transport configuration");
+    if let Some(reason) = crate::gcloud::nonstandard_login_transport_reason(
+        arg0,
+        parsed.configuration.as_deref(),
+        env,
+    ) {
+        return hand_over(arg0, env, reason);
     }
     let Some(config_dir) = resolve_config_dir(env) else {
         return Some(local(
