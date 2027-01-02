@@ -1018,9 +1018,8 @@ fn no_browser_and_remote_bootstrap_two_step_flow() {
     );
 
     // Step 2: run --remote-bootstrap on machine with browser, confirming interactively with `y`.
-    let helper_cmd = format!(
-        "gcloud auth application-default login --remote-bootstrap=\"{partial_url}\""
-    );
+    let helper_cmd =
+        format!("gcloud auth application-default login --remote-bootstrap=\"{partial_url}\"");
     let mut hcmd = home.command_with_browser(&helper_cmd, &base, &browser);
     hcmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1038,7 +1037,11 @@ fn no_browser_and_remote_bootstrap_two_step_flow() {
     send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
     let helper_out = helper.finish();
     let helper_err = String::from_utf8_lossy(&helper_out.stderr);
-    assert_eq!(helper_out.status.code(), Some(0), "helper stderr:\n{helper_err}");
+    assert_eq!(
+        helper_out.status.code(),
+        Some(0),
+        "helper stderr:\n{helper_err}"
+    );
     assert!(
         helper_out.stdout.is_empty(),
         "helper must print callback URL on stderr (matching SDK log.status), not stdout:\n{}",
@@ -1047,7 +1050,9 @@ fn no_browser_and_remote_bootstrap_two_step_flow() {
     let callback_line = helper_err
         .lines()
         .find(|l| l.starts_with("https://localhost:"))
-        .unwrap_or_else(|| panic!("helper did not print https:// callback URL to stderr:\n{helper_err}"))
+        .unwrap_or_else(|| {
+            panic!("helper did not print https:// callback URL to stderr:\n{helper_err}")
+        })
         .to_string();
 
     // Step 3: paste SDK-style https:// callback URL back into headless --no-browser process.
@@ -2105,7 +2110,10 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         assert_eq!(r1.status.code(), Some(0));
         assert_eq!(r2.status.code(), Some(0));
         let work_acct = run_with_timeout(
-            home.command("gcloud config get-value account --configuration work", &base),
+            home.command(
+                "gcloud config get-value account --configuration work",
+                &base,
+            ),
             "step5 get account work",
         );
         assert_eq!(
@@ -2113,7 +2121,10 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             FAKE_EMAIL
         );
         let work_proj = run_with_timeout(
-            home.command("gcloud config get-value project --configuration work", &base),
+            home.command(
+                "gcloud config get-value project --configuration work",
+                &base,
+            ),
             "step5 get project work",
         );
         assert_eq!(
@@ -2129,10 +2140,7 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             "def@example.invalid"
         );
         let work_tok = run_with_timeout(
-            home.command(
-                "gcloud auth print-access-token --configuration work",
-                &base,
-            ),
+            home.command("gcloud auth print-access-token --configuration work", &base),
             "step5 print-access-token work",
         );
         assert_eq!(work_tok.status.code(), Some(0));
@@ -2235,12 +2243,10 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             "ya29.step6-refetched"
         );
         assert!(
-            oauth_log
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|r| parse_form(&r.body).get("grant_type").map(String::as_str)
-                    == Some("refresh_token")),
+            oauth_log.lock().unwrap().iter().any(|r| parse_form(&r.body)
+                .get("grant_type")
+                .map(String::as_str)
+                == Some("refresh_token")),
             "step6 next read must hit /token refresh"
         );
     }
@@ -2411,7 +2417,8 @@ fn browser_launcher_stub_positive_control_records_url_without_secrets() {
 
     let launched = fs::read_to_string(&browser_log).expect("browser launcher must be invoked");
     assert!(
-        launched.contains(&format!("state={state}")) && launched.contains("code_challenge_method=S256"),
+        launched.contains(&format!("state={state}"))
+            && launched.contains("code_challenge_method=S256"),
         "unexpected launcher args:\n{launched}"
     );
     for secret in [
@@ -2422,7 +2429,10 @@ fn browser_launcher_stub_positive_control_records_url_without_secrets() {
     ] {
         assert!(!launched.contains(secret), "launcher arg leaked {secret}");
     }
-    assert!(!launched.contains("code_verifier"), "launcher arg leaked code_verifier");
+    assert!(
+        !launched.contains("code_verifier"),
+        "launcher arg leaked code_verifier"
+    );
 }
 
 #[test]
@@ -2526,8 +2536,14 @@ fn group1_transfer_limits_scrubbing_and_remote_bootstrap_checks() {
         let out = login.finish();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
-        assert!(!err.contains("1//0gechoed-refresh"), "leaked refresh token pattern:\n{err}");
-        assert!(!err.contains("GOCSPX-echoed-secret"), "leaked client secret pattern:\n{err}");
+        assert!(
+            !err.contains("1//0gechoed-refresh"),
+            "leaked refresh token pattern:\n{err}"
+        );
+        assert!(
+            !err.contains("GOCSPX-echoed-secret"),
+            "leaked client secret pattern:\n{err}"
+        );
     }
 
     // (c) --remote-bootstrap rejects plain PKCE, unknown query fields, and defaults to cancel under --quiet.
@@ -2730,7 +2746,10 @@ fn group4_adc_client_id_file_with_no_launch_browser_rejected_before_auth() {
     );
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "stderr:\n{err}");
-    assert!(err.contains("--no-browser"), "must suggest --no-browser:\n{err}");
+    assert!(
+        err.contains("--no-browser"),
+        "must suggest --no-browser:\n{err}"
+    );
     assert!(log.lock().unwrap().is_empty());
     assert!(!browser_log.exists());
 }
@@ -2778,7 +2797,9 @@ fn group5_cli_reuse_validates_cred_and_runs_update_adc_before_activate() {
         assert!(log.lock().unwrap().is_empty());
         assert!(!browser_log.exists());
         assert!(
-            fs::read_to_string(&old_adc).unwrap().contains("1//cached-ref"),
+            fs::read_to_string(&old_adc)
+                .unwrap()
+                .contains("1//cached-ref"),
             "reuse with --update-adc must update ADC"
         );
         assert!(
@@ -2926,7 +2947,10 @@ fn group6_adc_reuse_no_email_and_env_var_warning() {
         let out = wait_output_with_timeout(child, "g6 GOOGLE_APPLICATION_CREDENTIALS declined");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
-        assert!(err.contains("GOOGLE_APPLICATION_CREDENTIALS"), "stderr:\n{err}");
+        assert!(
+            err.contains("GOOGLE_APPLICATION_CREDENTIALS"),
+            "stderr:\n{err}"
+        );
         assert!(log.lock().unwrap().is_empty());
         assert!(!browser_log.exists());
     }
@@ -3011,12 +3035,9 @@ fn group10_landing_page_is_neutral_and_unstyled() {
 
 #[test]
 fn ac4_matrix_four_independent_combinations() {
-    for (with_daemon, include_expires_in) in [
-        (false, true),
-        (false, false),
-        (true, true),
-        (true, false),
-    ] {
+    for (with_daemon, include_expires_in) in
+        [(false, true), (false, false), (true, true), (true, false)]
+    {
         let label = format!(
             "ac4-d{}-e{}",
             usize::from(with_daemon),
@@ -3075,7 +3096,10 @@ fn ac4_matrix_four_independent_combinations() {
             let mut warm = home.command("gcloud auth print-access-token", &oauth_base);
             warm.env("RUSH_DAEMON_DIR", &daemon_dir);
             let wo = run_with_timeout(warm, &format!("{label} warm daemon"));
-            assert_eq!(String::from_utf8_lossy(&wo.stdout).trim(), "old-stale-token");
+            assert_eq!(
+                String::from_utf8_lossy(&wo.stdout).trim(),
+                "old-stale-token"
+            );
             Some(d)
         } else {
             None
@@ -3111,6 +3135,9 @@ fn ac4_matrix_four_independent_combinations() {
         } else {
             "ya29.new-refreshed"
         };
-        assert_eq!(tok, expected, "{label}: first read must use new credential only");
+        assert_eq!(
+            tok, expected,
+            "{label}: first read must use new credential only"
+        );
     }
 }

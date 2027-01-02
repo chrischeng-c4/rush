@@ -1526,16 +1526,19 @@ fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOut
         }
         Target::Adc => {
             let adc_json = build_adc_json(&client, &email, &token.refresh_token);
-            let path = store
-                .write_adc(&adc_json)
-                .map_err(|e| LoginError::Storage(token::scrub_secrets(&e.to_string(), &[
-                    code.as_str(),
-                    verifier.as_str(),
-                    client.client_secret.as_str(),
-                    token.access_token.as_str(),
-                    token.refresh_token.as_str(),
-                    token.id_token.as_deref().unwrap_or(""),
-                ])))?;
+            let path = store.write_adc(&adc_json).map_err(|e| {
+                LoginError::Storage(token::scrub_secrets(
+                    &e.to_string(),
+                    &[
+                        code.as_str(),
+                        verifier.as_str(),
+                        client.client_secret.as_str(),
+                        token.access_token.as_str(),
+                        token.refresh_token.as_str(),
+                        token.id_token.as_deref().unwrap_or(""),
+                    ],
+                ))
+            })?;
             let stderr = format!(
                 "\nCredentials saved to file: [{}]\n\nThese credentials will be used by any library that requests Application Default Credentials (ADC).\n",
                 path.display()
