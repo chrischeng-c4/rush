@@ -107,6 +107,27 @@ cargo run --example gcloud_coverage -- refresh                   # 不需 SDK，
 
 這 8 個指令仍維持 `partial`，因為 16 個全域參數中尚有 10 個會交回原版（或以狀態 3 結束），且 `--installation`、`--filter`、`--limit`、`--sort-by` 尚未實作。
 
+### 3.3 階段 1 工作 B（#397：`auth` 憑證與 token）合併後現況
+
+執行 `cargo run --locked --example gcloud_coverage -- refresh` 後：
+
+- **GA 公開指令**：5,972 個中，`native` **0**、`partial` **52**（較 3.2 +7）、`unsupported` **5,920**。
+- **GA 隱藏指令**：80 個中，`native` **0**、`partial` **1**（`config get-value`）、`unsupported` **79**。
+- **Beta / Alpha**：全數 `unsupported`（5,020 / 6,042）。
+- **合計**：`native=0`、`partial=53`（18 個 `in-process`、35 個 `daemon`）、`unsupported=17,061`（`ga` 5,999 + `beta` 5,020 + `alpha` 6,042）。
+
+新增的 7 個 `in-process` 指令（`auth::parse`／`Read::Token` 已收斂旗標與 `--filter` 檢查，不將未實作旗標計為支援）：
+
+- `auth activate-service-account`（5/19，含 `--key-file`）
+- `auth application-default print-access-token`（5/18，含 `--scopes`）
+- `auth application-default revoke`（4/16）
+- `auth application-default set-quota-project`（4/16）
+- `auth list`（6/21，含 `--filter-account`、`--format`；`--filter` 僅接受 `status`/`account` 簡易條件）
+- `auth print-identity-token`（5/20，含 `--audiences`）
+- `auth revoke`（5/17，含 `--all`，不與位置參數並用）
+
+既有 `daemon` 指令 `auth print-access-token` 同步移除未使用的 `--billing-project`（4/17）。
+
 ## 4. 與 040 v0.1 第 2 節近似數字的差異
 
 | 項目 | 040 v0.1 近似值 | 階段 0 覆蓋表（公開） | 差異說明 |

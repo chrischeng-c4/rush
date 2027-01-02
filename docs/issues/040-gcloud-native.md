@@ -126,6 +126,56 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
   - 環境變數覆寫警告對機密屬性（`client_secret`、`password`、`api_key`、`gs_xml_secret_access_key`）與 token 樣式一律遮蔽，避免出現在 stderr。
 - **分派接點：** `src/gcloud.rs` 保留 `auth` 與 `login` 的獨立分派入口，以及 daemon 不可用時的用戶端讀取接點，讓工作 B（憑證與 `auth`）和工作 C（瀏覽器登入）可直接接入而不影響設定與既有讀取路徑。
 
+### 4.5 階段 1 工作 B：憑證存放、Token 更新與 Auth 指令
+
+範圍涵蓋 `credentials.db`、`access_tokens.db`、`application_default_credentials.json`、`legacy_credentials/` 的相容讀寫，token 取得與更新（已存登入、服務帳戶金鑰、`GOOGLE_APPLICATION_CREDENTIALS`），`auth` 與 `auth application-default` 指令，以及既有讀取（含 daemon 與 [#345](https://github.com/chrischeng-c4/rush/issues/345)）全面改用 Rush 自己取得的 token。
+
+- **共用存放介面（`src/gcloud/store.rs`）。** 供工作 B 與工作 C（瀏覽器登入後寫入憑證與 ADC）共用，只從絕對路徑 `dlopen("/usr/lib/libsqlite3.dylib")` 存取 SQLite（不新增 crate；僅在存取憑證時載入，不增加其他指令的啟動成本）：
+  - `store::Store::open(config_dir: &Path) -> Result<Store, StoreError>`
+  - `accounts(&self) -> Result<Vec<String>, StoreError>`、`credential(&self, account: &str) -> Result<Option<Json>, StoreError>`、`save_credential(&self, account: &str, cred: &Json) -> Result<(), StoreError>`、`remove(&self, account: &str) -> Result<(), StoreError>`
+  - `access_token(&self, account: &str) -> Result<Option<CachedToken>, StoreError>`、`save_access_token(&self, account: &str, token: &str, expiry: i64) -> Result<(), StoreError>`（另提供 `save_cached_token`、`remove_access_token` 與 ADC 讀寫輔助 `adc_path`、`read_adc`、`write_adc`、`remove_adc`）
+  - 表格結構與 Google Cloud SDK 594.0.1 完全相同：`credentials(account_id TEXT PRIMARY KEY, value BLOB)` 與 `access_tokens(account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT, regional_access_boundary TEXT, regional_access_boundary_expiry TIMESTAMP)`，`token_expiry` 使用 Python `sqlite3` `PARSE_DECLTYPES` 相容的 UTC `YYYY-MM-DD HH:MM:SS` 格式。
+  - **鎖定與權限。** 建立資料庫前先以 `0o600` 建立空檔（目錄 `0o700`），SQLite 使用預設 rollback journal 與 `busy_timeout = 5000` 及 `BEGIN IMMEDIATE` 序列化寫入；覆寫既有檔案時沿用原有權限且不寬於 `0o600`，暫存檔建立起即使用目標權限，`-journal` 等旁檔亦限制為 `0o600`。資料庫檔案是唯讀時回報錯誤，不自動改權限（刻意與原版不同）。
+- **憑證寫入原則：「先檢查、固定順序、失敗不自動復原」。**（依 [#393 決策](https://github.com/chrischeng-c4/rush/issues/393#issuecomment-8306661055)，取代先前的快照與復原機制，同時適用於 #397 的 `activate-service-account`、`revoke`、`application-default revoke` 與 #401 的 `auth login`、`application-default login`。）
+  - **步驟 0 檢查（不建立、不修改任何檔案，失敗則回狀態 1、零網路請求、不開瀏覽器）：**
+    - 目標組態存在、不是 `NONE`、讀得懂，`core/account` 與 `core/project` 的值有效，設定檔所在目錄可寫。
+    - `credentials.db`、`access_tokens.db` 與它們的目錄可寫；還不存在時檢查最近的上層目錄。
+    - `legacy_credentials/<account>/` 可檢查與寫入，且已知檔名（`singlestore_bq.json`、`private_key.p12`、`adc.json`、`.boto`）的位置不是目錄。
+    - 使用 `--update-adc` 或 ADC 指令時，ADC 所在目錄可寫。
+    - `login` 在開瀏覽器前先檢查共用位置；取得帳號後、步驟 1 前再檢查該帳號的 legacy 目錄。
+    - **只有 `NotFound` 算不存在。** 整個 `store.rs`（含讀取 `accounts`、`credential`、`access_token`、`read_adc`）不得以 `is_file()`／`exists()` 把權限或路徑錯誤當成不存在，一律回報路徑並回狀態 1。
+    - 已知檔名若是符號連結，只移除或取代連結本身，不動它指向的檔案；不使用 `remove_dir_all`，不觸碰未記錄的檔案、子目錄或符號連結。
+  - **寫入順序（`activate` 與 `login` 共用 `store.rs` 單一函式）：**
+    1. 向 Google 換發（不取鎖）；失敗回狀態 1，本機不變。
+    2. 步驟 1：取更新鎖，刪除該帳號的舊 token 快取；失敗回狀態 1，憑證與設定不變。
+    3. 步驟 2：寫 `credentials.db`；失敗回狀態 1，舊憑證仍可用，下次使用時重新換 token。
+    4. 步驟 3：legacy（移除過期的 `singlestore_bq.json`、`private_key.p12`，再寫 `adc.json`、`.boto`）；失敗回狀態 1，憑證已存，使用中的帳號不變。
+    5. 步驟 4（僅 `--update-adc`）：寫 ADC；失敗回狀態 1，憑證已存，舊 ADC 與使用中的帳號不變。
+    6. 步驟 5：呼叫 `config_write::set_properties` 一次寫入 `core/account` 與（若有）`core/project`（`--no-activate` 略過）；失敗回狀態 1，憑證已存，兩個設定皆維持原值。
+    7. 步驟 6：寫新 token 快取並放開鎖；失敗回**狀態 0 加警告**，下次使用時重新換 token。
+    - 步驟 1 之後不論成功或失敗都清 daemon token 快取。補救指令印出實際帳號（非使用中組態時加 `--configuration`）：步驟 1、2 排除原因後重跑；步驟 3、4 已可 `gcloud config set account <帳號>`（補齊檔案則 `activate` 重跑、`login` 加 `--force`）；步驟 5 執行 `gcloud config set account <帳號>`（有專案時再 `gcloud config set project <專案>`），不需重新登入。
+  - **寫入順序（`revoke`）：**
+    - 步驟 0：檢查所有目標帳號（失敗回狀態 1，不向 Google 撤銷，本機不變）。
+    - 步驟 1：向 Google 撤銷（僅使用者憑證；失敗回狀態 1，本機不變）。
+    - 步驟 2：取更新鎖，刪除 token 快取（失敗回狀態 1，憑證與設定仍在）。
+    - 步驟 3：刪除 `credentials.db` 的資料列（失敗回狀態 1，憑證與設定仍在）。
+    - 步驟 4：刪除 legacy 的已知檔案；目錄空了才以 `remove_dir` 移除（失敗回狀態 1，憑證已移除，列出留下的路徑）。
+    - 步驟 5：若是使用中的帳號，清 `core/account`，放開鎖（失敗回狀態 1，憑證已移除，提示 `gcloud config unset account`）。
+    - 步驟 2–5 失敗時訊息一定說明 Google 端是否已撤銷，且步驟 2 後必清 daemon 快取。多帳號或 `--all` 在失敗的帳號停下，列出已完成與未處理的帳號。`application-default revoke` 先檢查 ADC 能否刪除，再向 Google 撤銷，最後刪檔。
+  - **鎖與限制。** 共用既有的 `.rush_token_refresh.lock`（`0o600`、`flock`），不新增鎖檔。`activate`、`login`、`revoke` 只在本機寫入期間取鎖；換發、撤銷與等待瀏覽器時不取。順序固定為「先 `.rush_token_refresh.lock`，再 `config_sentinel`」。token 更新與 `print-identity-token` 取得鎖後必須重讀 `credentials.db` 與 `access_tokens.db`。快取仍有效的讀取不取鎖，成本不變。**接受的限制：** 原版 `gcloud` 不認得這個鎖，Rush 與原版同時寫同一帳號時，每一列、每個檔案以最後寫入者為準（與兩個原版同時執行相同）。
+  - **刻意與原版不同：** 檢查在換發／撤銷／開瀏覽器前完成；先刪舊 token 再寫憑證；`revoke` 最後才清 `core/account`；`revoke` 留下已知檔案時回狀態 1；`revoke` 不刪 legacy 目錄裡的未知檔案；資料庫唯讀時回報錯誤不自動改權限。
+- **Token 取得、跨程序更新與身分隔離（`src/gcloud/token.rs`）。**
+  - 一般 CLI 讀取與 `auth print-access-token` 僅依序使用 `CLOUDSDK_AUTH_ACCESS_TOKEN`、目前設定的 CLI 帳號（`credentials.db` + `access_tokens.db`），絕不退而使用 ADC 或 `GOOGLE_APPLICATION_CREDENTIALS`。
+  - `auth application-default …` 僅使用 ADC（`GOOGLE_APPLICATION_CREDENTIALS` 優先，其次 `<config_dir>/application_default_credentials.json`），絕不使用 CLI 帳號。
+  - 送出憑證（refresh token、JWT、授權碼）的主機清單固定為 HTTPS 的 `oauth2.googleapis.com`、`accounts.google.com`，以及 `www.googleapis.com` 的 `/oauth2/v3/token` 與 `/oauth2/v4/token`；憑證 JSON 內的 `token_uri` / `revoke_uri` 不在清單內就在送出前拒絕，且不跟隨轉址。access token 只送往 `*.googleapis.com`。測試用的假服務只接受本機回環位址，且僅由明確的測試環境變數開啟，憑證檔不能自行指定。
+  - 多個程序同時更新同一帳號的 token 時，以設定目錄下的 `.rush_token_refresh.lock`（`0o600`、`flock`）序列化：取得鎖後重讀 `credentials.db` 與 `access_tokens.db`，若已有未過期（剩餘壽命 > 300s）的 token 直接沿用，避免重複換發與互相覆蓋。
+  - 錯誤分類明確區分：未登入（`NoActiveAccount` / `NoCredentials`）、憑證被撤銷或需重新認證（`invalid_grant` / `Revoked`）、OAuth/伺服器拒絕（`RefreshFailed`）、網路/傳輸失敗（`Network`），絕不回報為「不支援」；`external_account`、`impersonation` 等尚未支援的類型以狀態 3 說明。所有錯誤、記錄、trace 與統計皆遮蔽 token、refresh token、ID token、client secret 與私鑰。
+- **Auth 指令（`src/gcloud/auth.rs`）。**
+  - `auth list`、`auth revoke`、`auth activate-service-account`、`auth print-access-token`、`auth print-identity-token`，以及 `auth application-default` 的 `print-access-token`、`revoke`、`set-quota-project`。寫入 `core/account` / `core/project` 共用工作 A 的 `config_write::set_properties` / `unset_property`。
+- **既有讀取與 daemon（含 [#345](https://github.com/chrischeng-c4/rush/issues/345)）。**
+  - daemon RAM 快取保留 `CachedToken.expiry`，有效期限取「15 分鐘」與「token 到期前安全餘裕」較早者，過期絕不回傳；切換帳號、更新或撤銷後立即失效。
+  - daemon 不再依賴啟動外部 `gcloud auth print-access-token` 取證，改由 Rush 直接讀取設定目錄的 `credentials.db` / `access_tokens.db` 並自行更新 token；daemon 不可用時，用戶端亦可在行程內直接完成相同的讀取流程。
+
 ## 5. 架構
 
 1. **指令樹。** 由工具從固定版本的 SDK 產生指令、參數與說明的資料，連同版本和雜湊記錄下來。執行時不需要 SDK。放進執行檔前先量測大小與啟動成本；其他指令的啟動成本不得增加。

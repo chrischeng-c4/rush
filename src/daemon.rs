@@ -915,11 +915,12 @@ mod imp {
             }
         }
 
-        /// A `gh` / `glab` request that was left to the original program.
+        /// A `gh` / `glab` / `gcloud` request that was left to the original program.
         fn record_forge(&mut self, msg: &Json) {
             let command = msg.get_str("command").unwrap_or("");
             // fixed words only: nothing of the user is kept
-            if matches!(command, "gh" | "glab") && msg.get_str("reason") == Some("login") {
+            if matches!(command, "gh" | "glab" | "gcloud") && msg.get_str("reason") == Some("login")
+            {
                 *self
                     .forge_fallbacks
                     .entry((command.into(), "login".into()))

@@ -2011,7 +2011,10 @@ Notice file: none (the SDK 594.0.1 archive has no top-level NOTICE file and no N
 Changes: Adapted for rush: these files are part of rush's own binary and differ from the upstream Python source files. Each file header names the upstream files it follows ("Ported in part"). Line-by-line differences are not listed; compare with the pinned archive above. Subsequent ported gcloud source files (credentials, auth, login) only need to be appended under files: below.
 Files in rush:
   src/gcloud.rs
+  src/gcloud/auth.rs
   src/gcloud/config_write.rs
+  src/gcloud/store.rs
+  src/gcloud/token.rs
 
 #### google-cloud-sdk-594.0.1/LICENSE
 ----- BEGIN LICENSE FILE -----

@@ -30,11 +30,16 @@
 //! Any unrecognized flag, unsupported output format, TTY stdout, write command,
 //! or `RUSH_EXTERNAL=1` falls back transparently to real `gcloud`.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod auth;
 pub(crate) mod config_write;
 #[cfg(target_os = "macos")]
 pub(crate) mod errors;
 mod output;
 mod reads;
+pub(crate) mod store;
+#[cfg(target_os = "macos")]
+pub(crate) mod token;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,7 +48,7 @@ use crate::ipc::{self, Json};
 use crate::shell::Var;
 use crate::sys;
 
-use crate::google::{field, rpc, storage, Args, CliOutput, Env};
+use crate::google::{field, storage, Args, CliOutput, Env};
 
 // ---------------------------------------------------------------------------
 // Environment & Config Resolution Helpers
@@ -96,34 +101,56 @@ fn is_valid_config_name(name: &str) -> bool {
 
 /// A missing profile is valid. An unreadable, malformed or non-regular
 /// profile must never silently select another account or stall the shell.
-fn optional_config(path: &Path, limit: u64) -> Option<String> {
-    crate::google::read_text(path, limit).or_else(|| (!path.try_exists().ok()?).then(String::new))
+fn optional_config_checked(path: &Path, limit: u64) -> Result<String, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    crate::google::read_text(path, limit).ok_or_else(|| "unable to read file".into())
 }
 
 /// Resolve active configuration name using exact `gcloud` precedence:
 /// `--configuration` > `CLOUDSDK_ACTIVE_CONFIG_NAME` > `$CLOUDSDK_CONFIG/active_config` > `"default"`.
-/// Returns `None` to fall back if `active_config` has corrupt/unusual content.
-fn resolve_active_config_name(
+fn resolve_active_config_name_checked(
     flag_configuration: Option<&str>,
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
     config_dir: &Path,
-) -> Option<String> {
+) -> Result<(String, bool), (Option<PathBuf>, String)> {
     if let Some(c) = flag_configuration {
         if !c.is_empty() {
-            return is_valid_config_name(c).then(|| c.to_string());
+            return if is_valid_config_name(c) {
+                Ok((c.to_string(), false))
+            } else {
+                Err((None, format!("invalid configuration name '{c}'")))
+            };
         }
     }
     if let Some(c) = env_lookup(vars, temp, "CLOUDSDK_ACTIVE_CONFIG_NAME") {
         if !c.is_empty() {
-            return is_valid_config_name(&c).then_some(c);
+            return if is_valid_config_name(&c) {
+                Ok((c, false))
+            } else {
+                Err((None, format!("invalid configuration name '{c}'")))
+            };
         }
     }
-    let content = optional_config(&config_dir.join("active_config"), 4096)?;
+    let active_path = config_dir.join("active_config");
+    let content = optional_config_checked(&active_path, 4096)
+        .map_err(|reason| (Some(active_path.clone()), reason))?;
     if content.is_empty() {
-        Some("default".to_string())
+        Ok(("default".to_string(), false))
+    } else if is_valid_config_name(&content) {
+        Ok((content, true))
     } else {
-        is_valid_config_name(&content).then_some(content)
+        Err((
+            Some(active_path),
+            format!("invalid active configuration name '{content}'"),
+        ))
     }
 }
 
@@ -330,13 +357,13 @@ fn is_known_property(section: &str, prop: &str) -> bool {
 }
 
 #[derive(Default)]
-struct GlobalFlags {
-    project: Option<String>,
-    account: Option<String>,
-    billing_project: Option<String>,
-    configuration: Option<String>,
-    format: Option<String>,
-    quiet: bool,
+pub(in crate::gcloud) struct GlobalFlags {
+    pub(in crate::gcloud) project: Option<String>,
+    pub(in crate::gcloud) account: Option<String>,
+    pub(in crate::gcloud) billing_project: Option<String>,
+    pub(in crate::gcloud) configuration: Option<String>,
+    pub(in crate::gcloud) format: Option<String>,
+    pub(in crate::gcloud) quiet: bool,
     display: Option<output::Display>,
     projects_limit: Option<i64>,
     project_filter: Option<String>,
@@ -344,9 +371,11 @@ struct GlobalFlags {
     compute_window: Option<(String, i64)>,
 }
 
-struct LoadedConfig {
-    config_dir: PathBuf,
-    active_name: String,
+pub(in crate::gcloud) struct LoadedConfig {
+    pub(in crate::gcloud) config_dir: PathBuf,
+    pub(in crate::gcloud) active_name: String,
+    #[cfg(target_os = "macos")]
+    pub(in crate::gcloud) has_active_config_file: bool,
     props: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -358,21 +387,73 @@ struct LoadedConfig {
 ///
 /// Returns `None` to fall back transparently to real `gcloud` on invalid/empty overrides
 /// (e.g. `CLOUDSDK_CORE_PROJECT=""`) or unreadable `active_config`.
+#[cfg(test)]
 fn load_effective_config(
     argv0: &str,
     flags: &GlobalFlags,
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<LoadedConfig> {
-    let config_dir = std::path::absolute(resolve_config_dir(vars, temp)?).ok()?;
-    let active_name =
-        resolve_active_config_name(flags.configuration.as_deref(), vars, temp, &config_dir)?;
+    load_effective_config_with(argv0, flags, vars, temp, false, |_| ()).ok()
+}
+
+fn load_effective_config_with<E>(
+    argv0: &str,
+    flags: &GlobalFlags,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+    allow_empty_ini_project: bool,
+    on_err: impl FnOnce(Option<(&Path, &str, bool)>) -> E,
+) -> Result<LoadedConfig, E> {
+    let Some(raw_dir) = resolve_config_dir(vars, temp) else {
+        return Err(on_err(None));
+    };
+    let Ok(config_dir) = std::path::absolute(raw_dir) else {
+        return Err(on_err(None));
+    };
+    match std::fs::metadata(&config_dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(on_err(Some((&config_dir, "not a directory", true))));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let reason = e.to_string();
+            return Err(on_err(Some((&config_dir, &reason, true))));
+        }
+    }
+    let (active_name, has_active_config_file) = match resolve_active_config_name_checked(
+        flags.configuration.as_deref(),
+        vars,
+        temp,
+        &config_dir,
+    ) {
+        Ok(v) => v,
+        Err((Some(path), reason)) => {
+            return Err(on_err(Some((&path, &reason, false))));
+        }
+        Err((None, reason)) => {
+            return Err(on_err(Some((&config_dir, &reason, true))));
+        }
+    };
 
     let mut props: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     // Layer 1: installation properties
     if let Some(inst_path) = find_installation_properties(argv0, vars, temp) {
-        parse_ini_into(&optional_config(&inst_path, 1024 * 1024)?, &mut props)?;
+        let content = match optional_config_checked(&inst_path, 1024 * 1024) {
+            Ok(c) => c,
+            Err(reason) => {
+                return Err(on_err(Some((&inst_path, &reason, false))));
+            }
+        };
+        if parse_ini_into(&content, &mut props).is_none() {
+            return Err(on_err(Some((
+                &inst_path,
+                "malformed INI configuration file",
+                false,
+            ))));
+        }
     }
 
     // Layer 2: active configuration INI file
@@ -380,7 +461,19 @@ fn load_effective_config(
         let cfg_file = config_dir
             .join("configurations")
             .join(format!("config_{active_name}"));
-        parse_ini_into(&optional_config(&cfg_file, 1024 * 1024)?, &mut props)?;
+        let content = match optional_config_checked(&cfg_file, 1024 * 1024) {
+            Ok(c) => c,
+            Err(reason) => {
+                return Err(on_err(Some((&cfg_file, &reason, false))));
+            }
+        };
+        if parse_ini_into(&content, &mut props).is_none() {
+            return Err(on_err(Some((
+                &cfg_file,
+                "malformed INI configuration file",
+                false,
+            ))));
+        }
     }
 
     // Layer 3: CLOUDSDK_<SECTION>_<PROP> environment variables
@@ -393,7 +486,7 @@ fn load_effective_config(
             if v.is_empty() {
                 // Empty env var triggers gcloud validation errors (e.g. empty project);
                 // fall back to real gcloud for exact error parity.
-                return None;
+                return Err(on_err(None));
             }
             props.entry(sec).or_default().insert(prop, v.clone());
         }
@@ -402,7 +495,7 @@ fn load_effective_config(
     // Layer 4: CLI flags
     if let Some(ref p) = flags.project {
         if p.is_empty() {
-            return None;
+            return Err(on_err(None));
         }
         props
             .entry("core".to_string())
@@ -411,7 +504,7 @@ fn load_effective_config(
     }
     if let Some(ref a) = flags.account {
         if a.is_empty() {
-            return None;
+            return Err(on_err(None));
         }
         props
             .entry("core".to_string())
@@ -420,7 +513,7 @@ fn load_effective_config(
     }
     if let Some(ref bp) = flags.billing_project {
         if bp.is_empty() {
-            return None;
+            return Err(on_err(None));
         }
         props
             .entry("billing".to_string())
@@ -435,36 +528,50 @@ fn load_effective_config(
     }
 
     // If core/project ended up empty string in INI, fall back to real gcloud validation
-    if props
-        .get("core")
-        .and_then(|s| s.get("project"))
-        .is_some_and(|v| v.is_empty())
+    // unless caller validates effective values in step 0.
+    if !allow_empty_ini_project
+        && props
+            .get("core")
+            .and_then(|s| s.get("project"))
+            .is_some_and(|v| v.is_empty())
     {
-        return None;
+        return Err(on_err(None));
     }
 
-    Some(LoadedConfig {
+    let _ = has_active_config_file;
+    Ok(LoadedConfig {
         config_dir,
         active_name,
+        #[cfg(target_os = "macos")]
+        has_active_config_file,
         props,
     })
 }
 
-/// Compute a lightweight change-detection signature of active_config + config_<name>
-/// (mtime secs/nanos + size) so daemon token cache invalidates immediately on config edits.
+/// Compute a lightweight change-detection signature of `active_config`,
+/// `credentials.db`, `access_tokens.db`, and `config_<name>` (ino, mtime, size)
+/// so daemon token cache invalidates immediately on config/credential/revoke edits.
 fn config_file_signature(config_dir: &Path, active_name: &str) -> String {
     use std::os::unix::fs::MetadataExt;
     let mut sig = String::new();
     for p in [
         config_dir.join("active_config"),
         config_dir.join("credentials.db"),
+        config_dir.join("access_tokens.db"),
         config_dir
             .join("configurations")
             .join(format!("config_{active_name}")),
     ] {
         if let Ok(m) = std::fs::metadata(&p) {
             use std::fmt::Write;
-            let _ = write!(sig, "{}:{}:{};", m.mtime(), m.mtime_nsec(), m.size());
+            let _ = write!(
+                sig,
+                "{}:{}:{}:{};",
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.size()
+            );
         } else {
             sig.push_str("none;");
         }
@@ -602,7 +709,9 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
         ["config", "list", rest @ ..] if rest.len() <= 1 => {
             Read::ConfigList(rest.first().copied(), parse_config_list_format(fmt)?)
         }
-        ["auth", "print-access-token", rest @ ..] if rest.len() <= 1 && fmt.is_none() => {
+        ["auth", "print-access-token", rest @ ..]
+            if rest.len() <= 1 && fmt.is_none() && flags.billing_project.is_none() =>
+        {
             Read::Token(rest.first().copied())
         }
         ["storage", "ls", rest @ ..] if fmt.is_none() && rest.len() <= 1 => {
@@ -702,7 +811,7 @@ fn parse(args: &[String]) -> Option<(GlobalFlags, Read<'_>)> {
     a.done().then_some((flags, op))
 }
 
-fn identifier(s: &str) -> bool {
+pub(in crate::gcloud) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && !matches!(s, "." | "..")
         && s.bytes()
@@ -713,6 +822,10 @@ pub fn classify(args: &[String]) -> Option<&'static str> {
     if is_supported_config_command(args) {
         return Some("in-process");
     }
+    #[cfg(target_os = "macos")]
+    if let Some(kind) = auth::classify(args) {
+        return Some(kind);
+    }
     Some(match parse(args)?.1 {
         Read::ConfigGet(..) | Read::ConfigList(..) => "in-process",
         _ => "daemon",
@@ -720,12 +833,20 @@ pub fn classify(args: &[String]) -> Option<&'static str> {
 }
 
 impl LoadedConfig {
-    fn property(&self, section: &str, key: &str) -> Option<&str> {
+    pub(in crate::gcloud) fn property(&self, section: &str, key: &str) -> Option<&str> {
         self.props
             .get(section)?
             .get(key)
             .filter(|v| !v.is_empty())
             .map(String::as_str)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_empty_core_project(&self) -> bool {
+        self.props
+            .get("core")
+            .and_then(|s| s.get("project"))
+            .is_some_and(String::is_empty)
     }
 
     fn nonstandard_auth_reason(&self) -> Option<&'static str> {
@@ -857,7 +978,76 @@ fn transport_override_var(env: &Env<'_>) -> Option<&'static str> {
 /// Return `Some(output)` when handled natively (including real auth/refresh/network
 /// errors, which must never be reported as "unsupported"). Return `None` to fall
 /// through to existing daemon reads (`auth print-access-token`) or unsupported hand-over.
-fn dispatch_auth(_prog: &str, _args: &[String], _env: &Env<'_>) -> Option<CliOutput> {
+fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput> {
+    if args.iter().any(|a| {
+        a == "--impersonate-service-account" || a.starts_with("--impersonate-service-account=")
+    }) {
+        return hand_over(prog, env, "flag '--impersonate-service-account'");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((auth_flags, auth_action)) = auth::parse(args) {
+        let is_plain_print_token = matches!(
+            auth_action,
+            auth::AuthAction::PrintAccessToken { format: None, .. }
+        );
+        if !is_plain_print_token {
+            let cmd_name = auth_action.cmd_name();
+            let cfg = match load_effective_config_with(
+                prog,
+                &auth_flags,
+                env.vars,
+                env.temp,
+                true,
+                |failure| match failure {
+                    None => None,
+                    Some((path, reason, true)) => {
+                        let msg = match auth_action {
+                            auth::AuthAction::List { .. } | auth::AuthAction::Revoke { .. } => {
+                                format!(
+                                    "cannot inspect {}: {reason}",
+                                    path.join("credentials.db").display()
+                                )
+                            }
+                            auth::AuthAction::AdcRevoke => format!(
+                                "cannot inspect {}: {reason}",
+                                path.join("application_default_credentials.json").display()
+                            ),
+                            _ => format!(
+                                "cannot inspect configuration directory {}: {reason}",
+                                path.display()
+                            ),
+                        };
+                        Some(auth::err_out(cmd_name, &msg))
+                    }
+                    Some((path, reason, false)) => Some(auth::err_out(
+                        cmd_name,
+                        &format!("cannot read {}: {reason}", path.display()),
+                    )),
+                },
+            ) {
+                Ok(c) => c,
+                Err(out) => return out,
+            };
+            if matches!(
+                auth_action,
+                auth::AuthAction::Revoke { .. } | auth::AuthAction::AdcRevoke
+            ) && cfg.has_empty_core_project()
+            {
+                let cfg_file = cfg
+                    .config_dir
+                    .join("configurations")
+                    .join(format!("config_{}", cfg.active_name));
+                return Some(auth::err_out(
+                    cmd_name,
+                    &format!(
+                        "The project property in [{}] is set to the empty string, which is invalid.",
+                        cfg_file.display()
+                    ),
+                ));
+            }
+            return auth::run(&auth_action, &cfg, &auth_flags, env.vars, env.temp);
+        }
+    }
     None
 }
 
@@ -1098,6 +1288,32 @@ fn describe_unsupported(args: &[String]) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn has_external_gcloud(
+    argv0: &str,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+) -> bool {
+    if argv0.contains('/') {
+        return Path::new(argv0).is_file();
+    }
+    let Some(path_env) = env_lookup(vars, temp, "PATH") else {
+        // When PATH is completely absent (e.g. minimal unit-test env maps),
+        // assume an external gcloud may exist so missing-daemon fallback tests
+        // preserve existing behavior; explicit `PATH=""` means no external CLI.
+        return true;
+    };
+    for dir in path_env.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        if Path::new(dir).join(argv0).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn try_run_gcloud(
     argv: &[String],
     vars: &HashMap<String, Var>,
@@ -1139,9 +1355,27 @@ pub fn try_run_gcloud(
     if let Read::Token(Some(account)) = &op {
         flags.account = Some((*account).to_owned());
     }
-    let Some(cfg) = load_effective_config(prog, &flags, vars, temp) else {
+    let allow_empty_ini_project = matches!(
+        op,
+        Read::Token(_) | Read::ConfigGet(..) | Read::ConfigList(..)
+    ) || flags.project.is_some();
+    let Ok(cfg) =
+        load_effective_config_with(prog, &flags, vars, temp, allow_empty_ini_project, |_| ())
+    else {
         return hand_over(prog, &env, "configuration override or invalid config file");
     };
+    let check_project = !matches!(
+        op,
+        Read::Token(_) | Read::ConfigGet(..) | Read::ConfigList(..)
+    );
+    if check_project {
+        if let Some(ref p) = flags.project {
+            if let Err(out) = check_read_project_id("gcloud", p) {
+                return Some(out);
+            }
+        }
+    }
+    let is_token_only = matches!(op, Read::Token(_));
     let mut fields = Vec::new();
     match op {
         Read::ConfigGet(section, prop) => {
@@ -1205,10 +1439,12 @@ pub fn try_run_gcloud(
                 fields.push(("limit".into(), Json::Int(n)))
             }
             if !matches!(kind, "projects_list" | "project_describe") {
-                let Some(project) = cfg.property("core", "project").filter(|s| identifier(s))
-                else {
+                let Some(project) = cfg.property("core", "project") else {
                     return hand_over(prog, &env, "missing core/project configuration");
                 };
+                if let Err(out) = check_read_project_id(kind, project) {
+                    return Some(out);
+                }
                 field(&mut fields, "project", project);
             }
             let location = match kind {
@@ -1249,16 +1485,54 @@ pub fn try_run_gcloud(
             }
         }
     }
+    if check_project {
+        if let Some(proj) = fields
+            .iter()
+            .find(|(k, _)| k == "project")
+            .and_then(|(_, v)| v.as_str())
+        {
+            if let Err(out) = check_read_project_id("gcloud", proj) {
+                return Some(out);
+            }
+        }
+    }
     if let Some(var) = transport_override_var(&env) {
         return hand_over(prog, &env, &format!("environment variable '{var}'"));
     }
     push_common_api_fields(&mut fields, &cfg, &flags, vars, temp);
-    let Some(mut result) = rpc(fields, &env) else {
-        return hand_over(
-            prog,
-            &env,
-            &format!("daemon-accelerated {}", describe_unsupported(args)),
-        );
+    let mut result = match gcloud_rpc(&fields, &env) {
+        GcloudRpc::Replied(res) => res,
+        GcloudRpc::Fallback => return None,
+        GcloudRpc::NoDaemon => {
+            if is_token_only
+                && env.get("RUSH_TOOL_STRICT") == Some("1")
+                && !cfg.config_dir.join("credentials.db").is_file()
+            {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let external_gcloud = has_external_gcloud(prog, vars, temp);
+                match run_gcloud_read_inproc(&fields, &env, external_gcloud) {
+                    Some(res) => res,
+                    None => {
+                        return hand_over(
+                            prog,
+                            &env,
+                            &format!("daemon-accelerated {}", describe_unsupported(args)),
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return hand_over(
+                    prog,
+                    &env,
+                    &format!("daemon-accelerated {}", describe_unsupported(args)),
+                );
+            }
+        }
     };
     if let Some(display) = flags.display {
         if result.status != 0 && display.sorted() {
@@ -1307,7 +1581,9 @@ pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<C
         None
     };
     let flags = GlobalFlags::default();
-    let cfg = load_effective_config(prog, &flags, env.vars, env.temp)?;
+    let Ok(cfg) = load_effective_config_with(prog, &flags, env.vars, env.temp, true, |_| ()) else {
+        return None;
+    };
     if !cfg.standard_auth()
         || cfg
             .property("core", "pass_credentials_to_gsutil")
@@ -1324,7 +1600,21 @@ pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<C
         &mut fields,
         cfg.property("core", "project").filter(|s| identifier(s)),
     )?;
-    rpc(fields, env)
+    match gcloud_rpc(&fields, env) {
+        GcloudRpc::Replied(res) => Some(res),
+        GcloudRpc::Fallback => None,
+        GcloudRpc::NoDaemon => {
+            #[cfg(target_os = "macos")]
+            {
+                let external_gsutil = has_external_gcloud(prog, env.vars, env.temp);
+                run_gcloud_read_inproc(&fields, env, external_gsutil)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,6 +1771,17 @@ fn parse_config_args<'a>(args: &'a [String], cmd_label: &str) -> ConfigArgs<'a> 
         }
     }
     out
+}
+
+fn check_read_project_id(cmd_path: &str, project: &str) -> Result<(), CliOutput> {
+    if config_write::is_valid_project_id(project) {
+        return Ok(());
+    }
+    let msg = match config_write::validate_project(project) {
+        Err(e) => e.to_string(),
+        Ok(()) => format!("Invalid project ID [{project}]."),
+    };
+    Err(gcloud_error(cmd_path, 1, &msg))
 }
 
 fn gcloud_error(cmd_path: &str, code: i32, msg: &str) -> CliOutput {
@@ -1664,7 +1965,15 @@ fn try_run_config(
                     ));
                 }
             };
-            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+            let allow_empty_ini_project = !(section == "core" && prop == "project");
+            let Ok(cfg) = load_effective_config_with(
+                prog,
+                &parsed.flags,
+                vars,
+                temp,
+                allow_empty_ini_project,
+                |_| (),
+            ) else {
                 return ConfigDispatch::Unsupported(
                     "configuration override or invalid config file".into(),
                 );
@@ -1687,7 +1996,8 @@ fn try_run_config(
                     ));
                 }
             };
-            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+            let Ok(cfg) = load_effective_config_with(prog, &parsed.flags, vars, temp, true, |_| ())
+            else {
                 return ConfigDispatch::Unsupported(
                     "configuration override or invalid config file".into(),
                 );
@@ -2053,7 +2363,8 @@ fn try_run_config(
                             "true" | "1" | "yes" | "y" | "on"
                         )
                     })
-                || load_effective_config(prog, &parsed.flags, vars, temp)
+                || load_effective_config_with(prog, &parsed.flags, vars, temp, true, |_| ())
+                    .ok()
                     .and_then(|c| c.property("core", "disable_prompts").map(str::to_owned))
                     .is_some_and(|v| {
                         matches!(
@@ -2336,9 +2647,7 @@ fn run_config_list(
             }
             if let Some(entries) = cfg.props.get(&sec) {
                 for (k, v) in entries {
-                    if !v.is_empty() {
-                        m.insert(k.clone(), Some(v.clone()));
-                    }
+                    m.insert(k.clone(), Some(v.clone()));
                 }
             }
             if !m.is_empty() {
@@ -2356,12 +2665,16 @@ fn run_config_list(
                 Ok(p) => p,
                 Err(msg) => return Ok(gcloud_error("config.list", 1, &msg)),
             };
-            let val = cfg
-                .props
-                .get(&sec)
-                .and_then(|s| s.get(&prop))
-                .filter(|v| !v.is_empty())
-                .cloned();
+            let val = cfg.props.get(&sec).and_then(|s| s.get(&prop)).cloned();
+            if sec == "core" && prop == "project" && val.as_deref() == Some("") {
+                let msg = config_write::validate_project("")
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| {
+                        "The project property is set to the empty string, which is invalid.".into()
+                    });
+                return Ok(gcloud_error("config.list", 1, &msg));
+            }
             if val.is_none() {
                 if let Err(e) = config_write::find_property(&sec, &prop) {
                     return Ok(gcloud_error("config.list", 1, &e.to_string()));
@@ -2386,9 +2699,7 @@ fn run_config_list(
         for (sec, entries) in &cfg.props {
             let m = display.entry(sec.clone()).or_default();
             for (k, v) in entries {
-                if !v.is_empty() {
-                    m.insert(k.clone(), Some(v.clone()));
-                }
+                m.insert(k.clone(), Some(v.clone()));
             }
             if m.is_empty() {
                 display.remove(sec);
@@ -2398,6 +2709,7 @@ fn run_config_list(
 
     let mut stdout = String::new();
     let mut stderr = String::new();
+    let mut status = 0;
 
     match fmt {
         ConfigListFormat::Ini => {
@@ -2407,6 +2719,10 @@ fn run_config_list(
                 stdout.push_str("]\n");
                 for (k, v_opt) in entries {
                     match v_opt {
+                        Some(v) if v.is_empty() => {
+                            stdout.push_str(k);
+                            stdout.push_str(" =\n");
+                        }
                         Some(v) => {
                             stdout.push_str(k);
                             stdout.push_str(" = ");
@@ -2424,6 +2740,23 @@ fn run_config_list(
                 "\nYour active configuration is: [{}]\n",
                 cfg.active_name
             ));
+            // Match SDK 594.0.1 `config/list.py` Epilog: reading core/project validates
+            // an explicitly empty value after displaying the configuration.
+            if cfg
+                .props
+                .get("core")
+                .and_then(|s| s.get("project"))
+                .is_some_and(String::is_empty)
+            {
+                let msg = config_write::validate_project("")
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| {
+                        "The project property is set to the empty string, which is invalid.".into()
+                    });
+                stderr.push_str(&format!("ERROR: (gcloud.config.list) {msg}\n"));
+                status = 1;
+            }
         }
         ConfigListFormat::Json => {
             let root = display_map_to_json(&display);
@@ -2459,7 +2792,7 @@ fn run_config_list(
         }
     }
 
-    Ok(crate::google::local(0, stdout, stderr))
+    Ok(crate::google::local(status, stdout, stderr))
 }
 
 fn display_map_to_json(display: &BTreeMap<String, BTreeMap<String, Option<String>>>) -> Json {
@@ -2737,6 +3070,82 @@ fn push_common_api_fields(
     if let Some(tok) = env_token {
         fields.push(("env_token".into(), Json::Str(tok)));
     }
+    #[cfg(target_os = "macos")]
+    if cfg!(debug_assertions) {
+        if let Some(base) = env_lookup(vars, temp, token::TEST_OAUTH_BASE_ENV)
+            .filter(|s| !s.is_empty() && crate::google::http::loopback(s))
+        {
+            fields.push(("oauth_base".into(), Json::Str(base)));
+        }
+    }
+}
+
+enum GcloudRpc {
+    Replied(CliOutput),
+    Fallback,
+    NoDaemon,
+}
+
+fn gcloud_rpc(req_fields: &[(String, Json)], env: &Env<'_>) -> GcloudRpc {
+    if !cfg!(target_os = "macos") || !env.standard_transport() {
+        return GcloudRpc::Fallback;
+    }
+    let req = Json::Object(req_fields.to_vec());
+    let dir = env.daemon_dir();
+    match ipc::rpc_once_detailed(&dir, &req, 45_000) {
+        ipc::RpcOutcome::Replied(resp) => {
+            let status = resp.get_i64("exit_code").unwrap_or(1) as i32;
+            let stdout = resp.get_str("stdout").unwrap_or("").as_bytes().to_vec();
+            let stderr = resp.get_str("stderr").unwrap_or("").as_bytes().to_vec();
+            GcloudRpc::Replied(CliOutput {
+                status,
+                stdout,
+                stderr,
+                route: if resp.get_bool("auth_helper") == Some(true) {
+                    "rush_daemon_auth"
+                } else {
+                    "rush_daemon"
+                },
+            })
+        }
+        ipc::RpcOutcome::Error(_) => GcloudRpc::Replied(CliOutput {
+            status: 1,
+            stdout: Vec::new(),
+            stderr: b"rush: incomplete daemon reply\n".to_vec(),
+            route: "rush_daemon",
+        }),
+        ipc::RpcOutcome::Fallback => GcloudRpc::Fallback,
+        ipc::RpcOutcome::NoDaemon => GcloudRpc::NoDaemon,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_gcloud_read_inproc(
+    fields: &[(String, Json)],
+    env: &Env<'_>,
+    external_gcloud: bool,
+) -> Option<CliOutput> {
+    if !env.standard_transport() {
+        return None;
+    }
+    let req = Json::Object(fields.to_vec());
+    let custom_base = env.nonempty("RUSH_GCLOUD_API_BASE").map(str::to_string);
+    let cache = std::sync::Mutex::new(HashMap::new());
+    let mut client = crate::curl_ffi::CurlClient::new().ok();
+    let resp = daemon_side::handle_gcloud_read_with_base(
+        &req,
+        client.as_mut(),
+        &cache,
+        custom_base.as_deref(),
+        !external_gcloud,
+    );
+    if resp.get_bool("fallback") == Some(true) {
+        return None;
+    }
+    let status = resp.get_i64("exit_code").unwrap_or(1) as i32;
+    let stdout = resp.get_str("stdout").unwrap_or("").to_string();
+    let stderr = resp.get_str("stderr").unwrap_or("").to_string();
+    Some(crate::google::local(status, stdout, stderr))
 }
 
 // ---------------------------------------------------------------------------
@@ -2766,13 +3175,40 @@ mod daemon_side {
     pub struct GcloudTokenEntry {
         token: String,
         fetched_at: Instant,
+        /// Optional UTC Unix expiry timestamp (seconds since epoch) from the token response.
+        expiry: Option<i64>,
+    }
+
+    impl GcloudTokenEntry {
+        fn is_fresh(&self, now_epoch: i64) -> bool {
+            self.fetched_at.elapsed() < TOKEN_CACHE_TTL
+                && self.expiry.is_none_or(|exp| {
+                    exp > now_epoch.saturating_add(super::token::EXPIRY_WINDOW_SECS)
+                })
+        }
     }
 
     #[derive(Clone, Copy, PartialEq)]
     enum Source {
         Inline,
         Cached,
+        Native,
         Helper,
+    }
+
+    enum TokenResolution {
+        Token(String, Source),
+        AuthError(String),
+        Unsupported(String),
+        NoLogin,
+    }
+
+    fn fallback_login_json() -> Json {
+        Json::Object(vec![
+            ("ok".into(), Json::Bool(true)),
+            ("fallback".into(), Json::Bool(true)),
+            ("reason".into(), Json::Str("login".into())),
+        ])
     }
 
     pub fn handle_gcloud_read(
@@ -2780,14 +3216,57 @@ mod daemon_side {
         client: Option<&mut CurlClient>,
         token_cache: &Mutex<HashMap<String, GcloudTokenEntry>>,
     ) -> Json {
+        let custom_base = std::env::var("RUSH_GCLOUD_API_BASE")
+            .ok()
+            .filter(|s| !s.is_empty());
+        handle_gcloud_read_with_base(req, client, token_cache, custom_base.as_deref(), false)
+    }
+
+    pub(super) fn handle_gcloud_read_with_base(
+        req: &Json,
+        client: Option<&mut CurlClient>,
+        token_cache: &Mutex<HashMap<String, GcloudTokenEntry>>,
+        custom_base: Option<&str>,
+        no_external_gcloud: bool,
+    ) -> Json {
         let kind = req.get_str("kind").unwrap_or("");
+        if kind == "auth_invalidate" {
+            if let Some(dir) = req.get_str("config_dir").filter(|s| !s.is_empty()) {
+                let prefix = format!("{dir}\0");
+                if let Ok(mut entries) = token_cache.lock() {
+                    entries.retain(|k, _| !k.starts_with(&prefix));
+                }
+            }
+            return ok_result(0, String::new(), String::new());
+        }
         if kind == "auth_token" {
-            return match resolve_request_token(req, token_cache, false, None) {
-                Some((value, source)) => finish_response(
+            return match resolve_request_token(req, token_cache, false, None, no_external_gcloud) {
+                TokenResolution::Token(value, source) => finish_response(
                     ok_result(0, format!("{value}\n"), String::new()),
                     source == Source::Helper,
                 ),
-                None => fallback_json(),
+                TokenResolution::AuthError(msg) => ok_result(
+                    1,
+                    String::new(),
+                    format!("ERROR: (gcloud.auth.print-access-token) {msg}\n"),
+                ),
+                TokenResolution::Unsupported(msg) => ok_result(
+                    3,
+                    String::new(),
+                    format!("rush: gcloud: {msg} and requires the original gcloud\n"),
+                ),
+                TokenResolution::NoLogin => {
+                    if no_external_gcloud {
+                        let msg = missing_account_message(req);
+                        ok_result(
+                            1,
+                            String::new(),
+                            format!("ERROR: (gcloud.auth.print-access-token) {msg}\n"),
+                        )
+                    } else {
+                        fallback_login_json()
+                    }
+                }
             };
         }
         if !matches!(
@@ -2820,31 +3299,62 @@ mod daemon_side {
             return fallback_json();
         };
 
-        let custom_base = std::env::var("RUSH_GCLOUD_API_BASE")
-            .ok()
-            .filter(|s| !s.is_empty());
-
-        if custom_base.as_deref().is_some_and(|s| !http::loopback(s)) {
+        if custom_base.is_some_and(|s| !http::loopback(s)) {
             return fallback_json();
         }
         let mock = custom_base.is_some();
-        let auth = resolve_request_token(req, token_cache, mock, None);
-        if auth.is_none() && !mock {
-            return fallback_json();
-        }
-        let token = auth.as_ref().map(|(value, _)| value.as_str());
-        let mut resp = dispatch_api_kind(kind, req, custom_base.as_deref(), token, client);
-        let mut helper = matches!(auth, Some((_, Source::Helper)));
+        let auth = resolve_request_token(req, token_cache, mock, None, no_external_gcloud);
+        let (token_owned, source) = match auth {
+            TokenResolution::Token(value, src) => (Some(value), Some(src)),
+            TokenResolution::AuthError(msg) => {
+                return ok_result(1, String::new(), format!("ERROR: (gcloud) {msg}\n"));
+            }
+            TokenResolution::Unsupported(msg) => {
+                return ok_result(
+                    3,
+                    String::new(),
+                    format!("rush: gcloud: {msg} and requires the original gcloud\n"),
+                );
+            }
+            TokenResolution::NoLogin => {
+                if mock {
+                    (None, None)
+                } else if no_external_gcloud {
+                    let msg = missing_account_message(req);
+                    return ok_result(1, String::new(), format!("ERROR: (gcloud) {msg}\n"));
+                } else {
+                    return fallback_login_json();
+                }
+            }
+        };
+        let token = token_owned.as_deref();
+        let mut resp = dispatch_api_kind(kind, req, custom_base, token, client);
+        let mut helper = source == Some(Source::Helper);
 
         // Never replace a caller token. Evict the specific rejected cached
         // value, not a newer credential refreshed by a concurrent request.
-        if matches!(auth, Some((_, Source::Cached))) && resp.get_bool("auth_retry") == Some(true) {
-            if let Some((fresh, source)) = resolve_request_token(req, token_cache, mock, token) {
-                resp = dispatch_api_kind(kind, req, custom_base.as_deref(), Some(&fresh), client);
-                helper = source == Source::Helper;
+        if matches!(source, Some(Source::Cached | Source::Native))
+            && resp.get_bool("auth_retry") == Some(true)
+        {
+            if let TokenResolution::Token(fresh, src) =
+                resolve_request_token(req, token_cache, mock, token, no_external_gcloud)
+            {
+                resp = dispatch_api_kind(kind, req, custom_base, Some(&fresh), client);
+                helper = src == Source::Helper;
             }
         }
         finish_response(resp, helper)
+    }
+
+    fn missing_account_message(req: &Json) -> String {
+        let acct = req
+            .get_str("explicit_account")
+            .filter(|s| !s.is_empty())
+            .or_else(|| req.get_str("account").filter(|s| !s.is_empty()));
+        match acct {
+            Some(a) => super::token::TokenError::NoCredentials(a.to_string()).to_string(),
+            None => super::token::TokenError::NoActiveAccount.to_string(),
+        }
     }
 
     fn dispatch_api_kind(
@@ -2889,19 +3399,22 @@ mod daemon_side {
         format!("{dir}\0{cfg}\0{acct}\0{sig}")
     }
 
-    /// Resolve token strictly in RAM:
+    /// Resolve token:
     /// 1. Caller's `CLOUDSDK_AUTH_ACCESS_TOKEN` (`env_token`), never cached globally.
     /// 2. Daemon RAM cache hit (within 15-min TTL, keyed by config_dir/config_name/account/sig).
-    /// 3. Spawn real `gcloud auth print-access-token` once and cache in daemon RAM.
+    /// 3. Native Rush credential store (`credentials.db` + `access_tokens.db` + OAuth refresh).
+    /// 4. Legacy external `gcloud auth print-access-token` helper (only when no native
+    ///    credential exists in `credentials.db` and not in mock mode).
     fn resolve_request_token(
         req: &Json,
         cache: &Mutex<HashMap<String, GcloudTokenEntry>>,
         mock: bool,
         rejected: Option<&str>,
-    ) -> Option<(String, Source)> {
+        no_external_gcloud: bool,
+    ) -> TokenResolution {
         use std::hash::{Hash, Hasher};
         if let Some(token) = req.get_str("env_token").filter(|v| !v.is_empty()) {
-            return Some((token.to_string(), Source::Inline));
+            return TokenResolution::Token(token.to_string(), Source::Inline);
         }
         let key = cache_key(req);
         // Coalesce cold starts without holding the cache lock over process
@@ -2909,37 +3422,132 @@ mod daemon_side {
         static REFRESH: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hash);
-        let _refresh = REFRESH[hash.finish() as usize % REFRESH.len()]
-            .lock()
-            .ok()?;
+        let Ok(_refresh) = REFRESH[hash.finish() as usize % REFRESH.len()].lock() else {
+            return TokenResolution::NoLogin;
+        };
         {
-            let mut entries = cache.lock().ok()?;
+            let Ok(mut entries) = cache.lock() else {
+                return TokenResolution::NoLogin;
+            };
             if let Some(entry) = entries.get(&key) {
-                if entry.fetched_at.elapsed() < TOKEN_CACHE_TTL
+                if entry.is_fresh(super::token::now_epoch())
                     && rejected != Some(entry.token.as_str())
                 {
-                    return Some((entry.token.clone(), Source::Cached));
+                    return TokenResolution::Token(entry.token.clone(), Source::Cached);
                 }
                 entries.remove(&key);
             }
         }
-        // A mock origin must never initiate a real credential lookup.
-        if mock {
-            return None;
+
+        // Step 3: Native Rush credential resolution (works without original `gcloud`
+        // and when daemon PATH has only system directories, #345 / #393).
+        let config_dir = req.get_str("config_dir").filter(|s| !s.is_empty());
+        let target_account = req
+            .get_str("explicit_account")
+            .filter(|s| !s.is_empty())
+            .or_else(|| req.get_str("account").filter(|s| !s.is_empty()));
+        let oauth_base_owned = if cfg!(debug_assertions) {
+            req.get_str("oauth_base")
+                .filter(|s| !s.is_empty() && http::loopback(s))
+                .map(str::to_string)
+                .or_else(|| {
+                    std::env::var(super::token::TEST_OAUTH_BASE_ENV)
+                        .ok()
+                        .filter(|s| !s.is_empty() && http::loopback(s))
+                })
+        } else {
+            None
+        };
+        let oauth_base = oauth_base_owned.as_deref();
+
+        if let Some(dir_str) = config_dir {
+            let dir = std::path::Path::new(dir_str);
+            if dir.join("credentials.db").is_file() {
+                if let Some(acct) = target_account {
+                    match super::token::get_cli_access_token(
+                        dir,
+                        Some(acct),
+                        None,
+                        oauth_base,
+                        rejected,
+                    ) {
+                        Ok(cached) => {
+                            let cfg_name = req.get_str("config_name").unwrap_or("default");
+                            let acct_field = req.get_str("account").unwrap_or("");
+                            let new_sig = super::config_file_signature(dir, cfg_name);
+                            let new_key = format!("{dir_str}\0{cfg_name}\0{acct_field}\0{new_sig}");
+                            if let Ok(mut entries) = cache.lock() {
+                                let now = super::token::now_epoch();
+                                entries.retain(|_, v| v.is_fresh(now));
+                                if entries.len() < 256 {
+                                    entries.insert(
+                                        key,
+                                        GcloudTokenEntry {
+                                            token: cached.token.clone(),
+                                            fetched_at: Instant::now(),
+                                            expiry: cached.expiry,
+                                        },
+                                    );
+                                    if entries.len() < 256 {
+                                        entries.insert(
+                                            new_key,
+                                            GcloudTokenEntry {
+                                                token: cached.token.clone(),
+                                                fetched_at: Instant::now(),
+                                                expiry: cached.expiry,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            return TokenResolution::Token(cached.token, Source::Native);
+                        }
+                        Err(super::token::TokenError::NoCredentials(_)) => {}
+                        Err(super::token::TokenError::UnsupportedCredentialType(msg)) => {
+                            if no_external_gcloud {
+                                return TokenResolution::Unsupported(msg);
+                            }
+                        }
+                        Err(super::token::TokenError::Store(
+                            super::store::StoreError::Sqlite { code: 26, .. },
+                        )) if !no_external_gcloud => {}
+                        Err(e) => {
+                            return TokenResolution::AuthError(e.to_string());
+                        }
+                    }
+                }
+            }
         }
-        let token = fetch_token(req)?;
-        let mut entries = cache.lock().ok()?;
-        entries.retain(|_, v| v.fetched_at.elapsed() < TOKEN_CACHE_TTL);
-        if entries.len() < 256 {
-            entries.insert(
-                key,
-                GcloudTokenEntry {
-                    token: token.clone(),
-                    fetched_at: Instant::now(),
-                },
-            );
+
+        // In mock mode with explicit OAuth test base and a real config dir (but no active
+        // CLI account or credential), report the proper auth error instead of sending an
+        // unauthenticated request.
+        if mock && oauth_base.is_some() && config_dir.is_some() {
+            return TokenResolution::AuthError(missing_account_message(req));
         }
-        Some((token, Source::Helper))
+
+        // A mock origin must never initiate a real external gcloud lookup.
+        if mock || no_external_gcloud {
+            return TokenResolution::NoLogin;
+        }
+        let Some(token) = fetch_token(req) else {
+            return TokenResolution::NoLogin;
+        };
+        if let Ok(mut entries) = cache.lock() {
+            let now = super::token::now_epoch();
+            entries.retain(|_, v| v.is_fresh(now));
+            if entries.len() < 256 {
+                entries.insert(
+                    key,
+                    GcloudTokenEntry {
+                        token: token.clone(),
+                        fetched_at: Instant::now(),
+                        expiry: None,
+                    },
+                );
+            }
+        }
+        TokenResolution::Token(token, Source::Helper)
     }
 
     fn fetch_token(req: &Json) -> Option<String> {
@@ -3378,6 +3986,7 @@ mod daemon_side {
             GcloudTokenEntry {
                 token: token.to_string(),
                 fetched_at: Instant::now(),
+                expiry: None,
             },
         );
         key
