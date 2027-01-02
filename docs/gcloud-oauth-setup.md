@@ -89,12 +89,25 @@ cat > "$CLOUDSDK_CONFIG/test-client.json" <<'EOF'
 EOF
 chmod 600 "$CLOUDSDK_CONFIG/test-client.json"
 
-# 3. 執行 Rush 原生登入並實測換發與 refresh
+# 3. 執行 Rush 原生登入（完成後會把新 access token 快取在 access_tokens.db）
 rush -c 'gcloud auth login --client-id-file="$CLOUDSDK_CONFIG/test-client.json"'
+
+# 4. 驗證真的走過一次 refresh_token（不要直接印出 token 值！）
+#    登入後立刻執行 print-access-token 只會命中快取（refresh 請求數為 0），
+#    因此請先清除暫存目錄內的 access_tokens.db 快取列，再呼叫一次並只確認成功與非空。
+python3 -c '
+import os, sqlite3
+db = os.path.join(os.environ["CLOUDSDK_CONFIG"], "access_tokens.db")
+con = sqlite3.connect(db)
+con.execute("DELETE FROM access_tokens")
+con.commit()
+con.close()
+'
+rush -c 'gcloud auth print-access-token' >/dev/null && echo "refresh succeeded (token hidden)"
 ```
 
 觀察結果：
-- **若換發與 `gcloud auth print-access-token` 皆成功：** 代表 Google 線上端點接受該 Desktop client 僅用 PKCE（無 `client_secret`），只需把公開的 **Client ID** 填入程式碼即可。
+- **若換發與清除快取後的 `gcloud auth print-access-token` 皆成功（exit 0）：** 代表 Google 線上端點接受該 Desktop client 僅用 PKCE（無 `client_secret`）完成授權碼換發與 refresh，只需把公開的 **Client ID** 填入程式碼即可。
 - **若 Google 回傳 `client_secret is missing`：** 代表 Google 線上端點對該 Desktop client 仍強制要求 `client_secret`。因本專案規定不得將任何 `client_secret` 寫入 repo，請由維護者決定採用哪種方案（例如要求使用者透過 `--client-id-file` 或本機設定檔提供自己的 client JSON，或評估其他認證架構）。
 
 完成測試後記得清除暫存目錄（並可至 [Google 帳號第三方存取設定](https://myaccount.google.com/permissions) 撤銷測試授權）：
