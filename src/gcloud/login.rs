@@ -27,7 +27,7 @@ use super::token;
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::oauth::{self, WaitError, WaitOutcome};
 use crate::google::{field, local, read_text, CliOutput, Env};
-use crate::ipc::{self, Json};
+use crate::ipc::Json;
 
 /// Rush's own OAuth 2.0 Desktop app client ID (GCP project: `Rustation`).
 ///
@@ -48,6 +48,7 @@ const TEST_OAUTH_BASE_ENV: &str = "RUSH_GCLOUD_OAUTH_BASE";
 const TEST_CLIENT_ID_ENV: &str = "RUSH_GCLOUD_OAUTH_CLIENT_ID";
 const TEST_TIMEOUT_MS_ENV: &str = "RUSH_GCLOUD_LOGIN_TIMEOUT_MS";
 const TEST_NO_OPEN_ENV: &str = "RUSH_GCLOUD_NO_OPEN_BROWSER";
+const TEST_OPEN_CMD_ENV: &str = "RUSH_GCLOUD_OPEN_CMD";
 const LOGIN_WAIT: Duration = Duration::from_secs(300);
 const MAX_CLIENT_FILE_BYTES: u64 = 64 * 1024;
 
@@ -448,32 +449,47 @@ fn resolve_config_dir(env: &Env<'_>) -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config").join("gcloud"))
 }
 
-fn check_endpoint(env: &Env<'_>, uri: &str, field_name: &str) -> Result<String, String> {
-    if !oauth::allowed_google_host(uri) {
-        return Err(format!(
-            "invalid `{field_name}` in OAuth client file: only HTTPS Google OAuth endpoints are allowed"
-        ));
+fn check_auth_endpoint(env: &Env<'_>, uri: &str) -> Result<String, String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(['?', '#'])
+        || !oauth::allowed_google_host(trimmed)
+    {
+        return Err(
+            "invalid `auth_uri` in OAuth client file: only HTTPS Google OAuth endpoints are allowed"
+                .into(),
+        );
     }
-    oauth::endpoint_override(env, TEST_OAUTH_BASE_ENV, uri).ok_or_else(|| {
+    oauth::endpoint_override(env, TEST_OAUTH_BASE_ENV, trimmed).ok_or_else(|| {
         format!(
             "invalid `{TEST_OAUTH_BASE_ENV}` override: only loopback HTTP URLs are allowed in debug builds"
         )
     })
 }
 
+fn check_token_endpoint(env: &Env<'_>, uri: &str) -> Result<String, String> {
+    token::resolve_token_endpoint(uri, env.nonempty(TEST_OAUTH_BASE_ENV))
+        .map_err(|e| token::scrub_secrets(&e.to_string(), &[]))
+}
+
 fn load_client_file(env: &Env<'_>, path_str: &str) -> Result<OAuthClient, String> {
     let path = Path::new(path_str);
+    let safe_path = token::scrub_secrets(path_str, &[]);
     let text = read_text(path, MAX_CLIENT_FILE_BYTES)
-        .ok_or_else(|| format!("cannot read OAuth client file: \"{path_str}\""))?;
+        .ok_or_else(|| format!("cannot read OAuth client file: \"{safe_path}\""))?;
     let json = Json::parse_exact(&text)
-        .map_err(|_| format!("OAuth client file \"{path_str}\" is not valid JSON."))?;
+        .map_err(|_| format!("OAuth client file \"{safe_path}\" is not valid JSON."))?;
     let Some(root) = json.as_object() else {
         return Err(
             "OAuth client file must contain a JSON object with a single \"installed\" key.".into(),
         );
     };
     if root.len() != 1 || root[0].0 != "installed" {
-        let found = root.first().map(|(k, _)| k.as_str()).unwrap_or("(empty)");
+        let found = token::scrub_secrets(
+            root.first().map(|(k, _)| k.as_str()).unwrap_or("(empty)"),
+            &[],
+        );
         return Err(format!(
             "Only OAuth client IDs of type 'installed' (Desktop app) are supported, but encountered '{found}'."
         ));
@@ -494,14 +510,14 @@ fn load_client_file(env: &Env<'_>, path_str: &str) -> Result<OAuthClient, String
     };
     let auth_raw = installed.get_str("auth_uri").unwrap_or(DEFAULT_AUTH_URI);
     let token_raw = installed.get_str("token_uri").unwrap_or(DEFAULT_TOKEN_URI);
-    let auth_uri = check_endpoint(env, auth_raw, "auth_uri")?;
-    let token_uri = check_endpoint(env, token_raw, "token_uri")?;
+    let auth_uri = check_auth_endpoint(env, auth_raw)?;
+    let token_uri = check_token_endpoint(env, token_raw)?;
     Ok(OAuthClient {
         client_id: client_id.to_string(),
         client_secret,
         auth_uri,
         token_uri,
-        raw_token_uri: token_raw.to_string(),
+        raw_token_uri: token_raw.trim().to_string(),
     })
 }
 
@@ -517,8 +533,8 @@ fn resolve_client(env: &Env<'_>, args: &LoginArgs) -> Result<OAuthClient, String
         ""
     };
     if !built_in_id.is_empty() {
-        let auth_uri = check_endpoint(env, DEFAULT_AUTH_URI, "auth_uri")?;
-        let token_uri = check_endpoint(env, DEFAULT_TOKEN_URI, "token_uri")?;
+        let auth_uri = check_auth_endpoint(env, DEFAULT_AUTH_URI)?;
+        let token_uri = check_token_endpoint(env, DEFAULT_TOKEN_URI)?;
         return Ok(OAuthClient {
             client_id: built_in_id.to_string(),
             client_secret: String::new(),
@@ -568,10 +584,25 @@ fn maybe_open_browser(env: &Env<'_>, args: &LoginArgs, url: &str) {
     if !args.launch_browser {
         return;
     }
-    if cfg!(debug_assertions)
-        && (env.nonempty(TEST_NO_OPEN_ENV).is_some() || env.nonempty(TEST_OAUTH_BASE_ENV).is_some())
-    {
-        return;
+    if cfg!(debug_assertions) {
+        if let Some(launcher) = env.nonempty(TEST_OPEN_CMD_ENV) {
+            if let Err(e) = Command::new(launcher)
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                let safe = token::scrub_secrets(&e.to_string(), &[]);
+                oauth::say_stderr(&format!(
+                    "Warning: could not launch browser automatically ({safe}). Open the URL above manually.\n"
+                ));
+            }
+            return;
+        }
+        if env.nonempty(TEST_NO_OPEN_ENV).is_some() || env.nonempty(TEST_OAUTH_BASE_ENV).is_some() {
+            return;
+        }
     }
     if let Err(e) = Command::new("/usr/bin/open")
         .arg(url)
@@ -580,20 +611,15 @@ fn maybe_open_browser(env: &Env<'_>, args: &LoginArgs, url: &str) {
         .stderr(Stdio::null())
         .spawn()
     {
+        let safe = token::scrub_secrets(&e.to_string(), &[]);
         oauth::say_stderr(&format!(
-            "Warning: could not launch browser automatically ({e}). Open the URL above manually.\n"
+            "Warning: could not launch browser automatically ({safe}). Open the URL above manually.\n"
         ));
     }
 }
 
 fn redact_login_text(text: &str, secrets: &[&str]) -> String {
-    let mut out = ipc::redact_secrets(text);
-    for secret in secrets {
-        if !secret.is_empty() && out.contains(secret) {
-            out = out.replace(secret, "[REDACTED]");
-        }
-    }
-    out
+    token::scrub_secrets(text, secrets)
 }
 
 fn build_auth_url(
@@ -675,16 +701,34 @@ fn exchange_code(
         fields.push(("client_secret", client.client_secret.as_str()));
     }
     let body = oauth::form(&fields);
-    let headers = ["Content-Type: application/x-www-form-urlencoded".to_string()];
+    let headers = [
+        "Content-Type: application/x-www-form-urlencoded".to_string(),
+        "Accept: application/json".to_string(),
+    ];
     let mut curl = CurlClient::new()
         .map_err(|_| LoginError::Network("Failed to initialize HTTP client.".into()))?;
     let resp = curl
-        .request("POST", &client.token_uri, &headers, Some(body.as_bytes()))
+        .post_no_redirect(
+            &client.token_uri,
+            &headers,
+            body.as_bytes(),
+            ApiOptions {
+                max_bytes: 1024 * 1024,
+                timeout_ms: 30_000,
+                ca_pem: None,
+            },
+        )
         .map_err(|_| {
             LoginError::Network(
                 "Network error: failed to reach Google OAuth token endpoint.".into(),
             )
         })?;
+    if (300..400).contains(&resp.status) {
+        return Err(LoginError::Exchange(format!(
+            "Refusing to follow HTTP {} redirect from token endpoint.",
+            resp.status
+        )));
+    }
 
     let secrets = [code, verifier, client.client_secret.as_str()];
     let text = std::str::from_utf8(&resp.body).unwrap_or("");
@@ -869,7 +913,7 @@ fn parse_pasted_callback(
         ));
     }
     if let Some(error) = value("error") {
-        let safe = ipc::redact_secrets(error);
+        let safe = token::scrub_secrets(error, &[expected_state]);
         return Err(LoginError::Rejected(format!(
             "Authorization was denied: {safe}"
         )));
@@ -889,7 +933,7 @@ fn wait_error_to_login(err: WaitError) -> LoginError {
         }
         WaitError::Interrupted => LoginError::Cancelled("Login cancelled.".into()),
         WaitError::Denied(e) => {
-            let safe = ipc::redact_secrets(&e);
+            let safe = token::scrub_secrets(&e, &[]);
             LoginError::Rejected(format!("Authorization was denied: {safe}"))
         }
     }
@@ -900,11 +944,20 @@ fn run_remote_bootstrap(
     args: &LoginArgs,
     partial_url: &str,
 ) -> Result<CliOutput, LoginError> {
-    let allowed = oauth::allowed_google_host(partial_url)
+    if partial_url.contains('#') || partial_url.chars().any(char::is_control) {
+        return Err(LoginError::Client(
+            "Invalid `--remote-bootstrap` URL: unexpected fragment or control character.".into(),
+        ));
+    }
+    let base_url = partial_url
+        .split_once('?')
+        .map(|(b, _)| b)
+        .unwrap_or(partial_url);
+    let allowed = oauth::allowed_google_host(base_url)
         || (cfg!(debug_assertions)
             && env.nonempty(TEST_OAUTH_BASE_ENV).is_some()
             && crate::google::http::loopback(
-                &partial_url.split('/').take(3).collect::<Vec<_>>().join("/"),
+                &base_url.split('/').take(3).collect::<Vec<_>>().join("/"),
             ));
     if !allowed {
         return Err(LoginError::Client(
@@ -914,6 +967,35 @@ fn run_remote_bootstrap(
     let params = oauth::parse_query(partial_url).ok_or_else(|| {
         LoginError::Client("Invalid `--remote-bootstrap` URL: missing query parameters.".into())
     })?;
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for (k, _) in &params {
+        if !matches!(
+            k.as_str(),
+            "response_type"
+                | "client_id"
+                | "scope"
+                | "state"
+                | "code_challenge"
+                | "code_challenge_method"
+                | "access_type"
+                | "prompt"
+                | "token_usage"
+                | "login_hint"
+                | "include_granted_scopes"
+                | "hd"
+        ) {
+            return Err(LoginError::Client(format!(
+                "Invalid `--remote-bootstrap` URL: disallowed parameter `{}`.",
+                token::scrub_secrets(k, &[])
+            )));
+        }
+        if !seen_keys.insert(k.as_str()) {
+            return Err(LoginError::Client(format!(
+                "Invalid `--remote-bootstrap` URL: duplicate parameter `{}`.",
+                token::scrub_secrets(k, &[])
+            )));
+        }
+    }
     let param = |k: &str| {
         params
             .iter()
@@ -937,25 +1019,45 @@ fn run_remote_bootstrap(
             )));
         }
     }
-
-    if !args.quiet {
-        let cmd = match args.target {
-            Target::Cli => "gcloud auth login",
-            Target::Adc => "gcloud auth application-default login",
-        };
-        let prompt = format!(
-            "DO NOT PROCEED UNLESS YOU ARE BOOTSTRAPPING GCLOUD ON A TRUSTED MACHINE WITHOUT A WEB BROWSER AND THE ABOVE COMMAND WAS THE OUTPUT OF `{cmd} --no-browser`.\nProceed (y/N)? "
-        );
-        let answer = oauth::read_line_stderr(&prompt).map_err(wait_error_to_login)?;
-        if !answer.is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes")) {
-            return Err(LoginError::Cancelled("Login cancelled.".into()));
+    if param("code_challenge_method") != Some("S256") {
+        return Err(LoginError::Client(
+            "Invalid `--remote-bootstrap` URL: `code_challenge_method` must be `S256`.".into(),
+        ));
+    }
+    if let Some(rt) = param("response_type") {
+        if rt != "code" {
+            return Err(LoginError::Client(
+                "Invalid `--remote-bootstrap` URL: `response_type` must be `code`.".into(),
+            ));
         }
+    }
+
+    // Helper confirmation defaults to False (including under `--quiet`),
+    // matching SDK `NoBrowserHelperFlow._ShouldContinue`.
+    if args.quiet {
+        return Err(LoginError::Cancelled("Login cancelled.".into()));
+    }
+    let cmd = match args.target {
+        Target::Cli => "gcloud auth login",
+        Target::Adc => "gcloud auth application-default login",
+    };
+    let prompt = format!(
+        "DO NOT PROCEED UNLESS YOU ARE BOOTSTRAPPING GCLOUD ON A TRUSTED MACHINE WITHOUT A WEB BROWSER AND THE ABOVE COMMAND WAS THE OUTPUT OF `{cmd} --no-browser`.\nProceed (y/N)? "
+    );
+    let answer = oauth::read_line_stderr(&prompt).map_err(wait_error_to_login)?;
+    if !answer.is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes")) {
+        return Err(LoginError::Cancelled("Login cancelled.".into()));
     }
 
     let (port, listeners) = oauth::listen()
         .map_err(|e| LoginError::Network(format!("Failed to start local server: {e}")))?;
     let redirect_uri = format!("http://localhost:{port}/");
-    let auth_url = format!("{partial_url}&redirect_uri={}", oauth::query(&redirect_uri));
+    let mut rebuilt = Vec::with_capacity(params.len() + 1);
+    for (k, v) in &params {
+        rebuilt.push(format!("{}={}", oauth::query(k), oauth::query(v)));
+    }
+    rebuilt.push(format!("redirect_uri={}", oauth::query(&redirect_uri)));
+    let auth_url = format!("{base_url}?{}", rebuilt.join("&"));
     oauth::say_stderr(&format!(
         "Your browser has been opened to visit:\n\n    {auth_url}\n\n"
     ));
@@ -969,19 +1071,16 @@ fn run_remote_bootstrap(
     let _ = browser.write_all(LANDING_OK.as_bytes());
     drop((browser, listeners));
 
+    // Match SDK `NoBrowserHelperFlow`: use `https:` and print to stderr (`log.status`).
     let callback_url = format!(
-        "{redirect_uri}?state={}&code={}",
+        "https://localhost:{port}/?state={}&code={}",
         oauth::query(state),
         oauth::query(&code)
     );
-    let cmd = match args.target {
-        Target::Cli => "gcloud auth login",
-        Target::Adc => "gcloud auth application-default login",
-    };
     let stderr = format!(
-        "Copy the following line back to the trusted machine running `{cmd} --no-browser`:\n"
+        "Copy the following line back to the gcloud CLI waiting to continue the login flow. WARNING: The following line enables access to your Google Cloud resources. Only copy it to the trusted machine that you ran the `{cmd} --no-browser` command on earlier.\n\n{callback_url}\n"
     );
-    Ok(local(0, format!("{callback_url}\n"), stderr))
+    Ok(local(0, String::new(), stderr))
 }
 
 fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOutput, LoginError> {
@@ -1282,7 +1381,14 @@ fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOut
             let adc_json = build_adc_json(&client, &email, &token.refresh_token);
             let path = store
                 .write_adc(&adc_json)
-                .map_err(|e| LoginError::Storage(e.to_string()))?;
+                .map_err(|e| LoginError::Storage(token::scrub_secrets(&e.to_string(), &[
+                    code.as_str(),
+                    verifier.as_str(),
+                    client.client_secret.as_str(),
+                    token.access_token.as_str(),
+                    token.refresh_token.as_str(),
+                    token.id_token.as_deref().unwrap_or(""),
+                ])))?;
             let mut stderr = format!(
                 "\nCredentials saved to file: [{}]\n\nThese credentials will be used by any library that requests Application Default Credentials (ADC).\n",
                 path.display()

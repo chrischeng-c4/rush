@@ -506,7 +506,7 @@ fn send_callback(redirect_uri: &str, query: &str) -> String {
     };
     let mut stream = TcpStream::connect(host_port).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     write!(
         stream,
