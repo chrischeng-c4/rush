@@ -28,7 +28,7 @@ fn here_document_for_a_shell() {
         "time bash <<'EOF'\nsudo true\nEOF",
         "bash <<'EOF'\ngit push --force origin feat\nEOF",
         "bash <<'EOF'\nif true; then\n  git reset --hard\nfi\nEOF",
-        "bash <<'EOF'\nrm -f ../outside/victim\nEOF",
+        "bash <<'EOF'\nrm -f ../../.Trash/saved\nEOF",
         "bash <<'EOF'\nrm -f \"$TARGET\"\nEOF",
         "bash <<'EOF'\nsh -c 'sudo true'\nEOF",
         "bash <<'EOF'\nsh <<'END'\nsudo true\nEND\nEOF",
@@ -53,7 +53,7 @@ fn here_string_for_a_shell() {
         "bash <<< \"sudo true\"",
         "bash -s x <<< 'git reset --hard'",
         "env bash <<< 'sudo true'",
-        "bash <<< 'rm -f ../outside/victim'",
+        "bash <<< 'rm -f ../../.Trash/saved'",
         "bash <<< 'sudo true'; typeset -i q=1",
         "bash <<< $'true\\nsudo true'",
     ]);
@@ -89,8 +89,8 @@ fn here_document_of_a_block_or_a_string() {
 fn here_document_with_an_expansion() {
     Env::new("input-expansion").denied(&[
         "bash <<EOF\nsudo $X\nEOF",
-        "bash <<EOF\nrm -f $TARGET\nEOF",
-        "bash <<EOF\nrm -f '$TARGET'\nEOF",
+        "bash <<EOF\nrm -f $HOME/.Trash/saved\nEOF",
+        "bash <<EOF\nrm -f '$HOME/.Trash/saved'\nEOF",
         "bash <<EOF\ngit push $X --force origin feat\nEOF",
         "x='sudo true'; bash <<< \"$x\"",
         "x='sudo true'; bash <<< $x",
@@ -246,7 +246,7 @@ fn words_that_ksh_runs() {
         "ksh 'sudo true'; typeset -i q=1",
         // ksh puts the other words behind the first one
         "ksh 'git push' --force origin feat",
-        "ksh 'rm -f' ../outside/victim",
+        "ksh 'rm -f' ../../.Trash/saved",
         "ksh 'rm -f' \"$TARGET\"",
         "ksh eval 'sudo true'",
         "ksh -e eval 'sudo true'",
@@ -271,11 +271,11 @@ fn here_document_after_a_change_of_the_directory() {
     let env = Env::new("input-cd");
     std::fs::create_dir_all(env.sb.work.join("sub")).unwrap();
     env.denied(&[
-        "cd ..; source /dev/stdin <<'EOF'\nrm -f outside/victim\nEOF",
-        "cd ..; { bash; } <<'EOF'\nrm -f outside/victim\nEOF",
-        "cd ..; { bash; } <<'EOF'\n[[ -n a ]] && rm -f outside/victim\nEOF",
-        "cd ..; bash <<'EOF'\nrm -f outside/victim\nEOF",
-        "cd ..; bash <<'EOF'; typeset -i q=1\nrm -f outside/victim\nEOF",
+        "cd ..; source /dev/stdin <<'EOF'\nrm -f ../.Trash/saved\nEOF",
+        "cd ..; { bash; } <<'EOF'\nrm -f ../.Trash/saved\nEOF",
+        "cd ..; { bash; } <<'EOF'\n[[ -n a ]] && rm -f ../.Trash/saved\nEOF",
+        "cd ..; bash <<'EOF'\nrm -f ../.Trash/saved\nEOF",
+        "cd ..; bash <<'EOF'; typeset -i q=1\nrm -f ../.Trash/saved\nEOF",
     ]);
     env.as_zsh(&[
         "cd sub; source /dev/stdin <<'EOF'\n# rm nothing\necho a\nEOF",

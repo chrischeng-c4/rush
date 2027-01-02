@@ -188,7 +188,7 @@ M1 是當前的路由目標。M2 用來找值得內建的形式。以下按 agen
 2. **只有證明過的形式在 rush 內執行**。其他形式在做任何 I/O 之前交給真正的程式。
 3. **尊重 `PATH`**：`PATH` 前面有同名程式時，執行那個程式。
 4. **`RUSH_EXTERNAL=1` 保留**，只供測試與找錯（見設計原則 3），不是一般使用的開關。
-5. **guard 必須仍能看到會刪除、覆寫或改變公開資料的命令**。唯一刻意改變刪除效果的例外是 [`rm` 的垃圾桶規則](../README.md#guard)。Rush 的 agent guard 對工作區外的直接刪除預設移到垃圾桶，`rmdir` 和 `unlink` 共用此規則。受保護目標仍拒絕。回退不得使可還原的操作變成永久刪除。已知缺口與驗證進度見 [020](issues/020-claude-prefix-fallbacks.md)，其餘限制見 [guard 實作](../src/guard.rs)與[測試](../tests/agent_guard.rs)。
+5. **guard 必須仍能看到會刪除、覆寫或改變公開資料的命令**。維護者於 2026-12-31 決定移除垃圾桶規則（[#330](https://github.com/chrischeng-c4/rush/issues/330)）：`rm`、`rmdir`、`unlink` 與 zsh 一樣直接刪除，不再移到垃圾桶（理由：不釋放空間且造成困擾；代價：刪錯救不回來）。家目錄本身、Git 專案根目錄、包含家目錄或 Git 專案根目錄的資料夾（如 `~/Repos`；維護者 2027-01-01 決定，目前工作區內含其他 Git 根目錄的子資料夾維持放行，代價是工作區內未推送的獨立 clone 會直接刪除，見 [039](issues/039-guard-delete-contains-protected.md)）、系統路徑、`.` 與 `..`、`~/.Trash` 內容等受保護目標仍一律拒絕，交給其他 shell 且目標執行時才知道的刪除仍拒絕。已知缺口與驗證進度見 [020](issues/020-claude-prefix-fallbacks.md)，其餘限制見 [guard 實作](../src/guard.rs)與[測試](../tests/agent_guard.rs)。
 6. **不新增 crate，除非使用者決定**（見 D4）。2026-12-20 決定：`gh secret set` 可加入 `crypto_box`（加入前確認審查狀態、授權和執行檔大小）；`gh`／`glab` 的其他相依研究後再決定，見 [026](issues/026-gh-glab-native.md#11-決定與待決定事項)。
 7. **互動模式保留工作控制。** 互動執行外部工具時，保留前景程序群組與 Ctrl-C、Ctrl-Z 的行為。`cd` 等改變 shell 狀態的 builtin 仍由 shell 自己執行。
 8. **agent 模式與目標 shell 的結果必須相同**。[011](issues/011-agent-mode-differs-from-zsh.md) 已處理 glob、排序與 BOM 等已知差異。Claude Code 的呼叫格式更新後，分別驗證外層 login shell 和內層 prefix，見 [020](issues/020-claude-prefix-fallbacks.md)。

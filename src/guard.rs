@@ -53,8 +53,7 @@ pub enum Verdict {
     /// A command name that is not literal: the guard cannot tell what runs.
     Opaque,
     /// Not decided before the run: the words of a guarded command are not literal, or
-    /// the current directory changes first, or a direct `rm`/`rmdir`/`unlink` outside
-    /// a Git repository will be redirected to Trash by rush at runtime.
+    /// the current directory changes first.
     Runtime(String),
     Deny(String),
 }
@@ -63,37 +62,7 @@ pub enum Verdict {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArgvAction {
     Allow,
-    /// Redirect direct `rm`/`rmdir`/`unlink` outside a Git repository to Trash.
-    Trash,
     Deny(String),
-}
-
-/// Whether out-of-repo `rm`/`rmdir`/`unlink` redirects to Trash instead of blocking.
-/// Enabled by default; set `RUSH_GUARD_TRASH=0` (or `false`) to restore strict blocking.
-pub fn trash_mode_enabled() -> bool {
-    match std::env::var("RUSH_GUARD_TRASH") {
-        Ok(v) => !matches!(
-            v.trim(),
-            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
-        ),
-        Err(_) => true,
-    }
-}
-
-/// Resolve the Trash directory (`RUSH_TRASH_DIR` if set, otherwise `$HOME/.Trash`).
-pub fn trash_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("RUSH_TRASH_DIR") {
-        if !dir.trim().is_empty() {
-            let p = PathBuf::from(dir);
-            return Some(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_normalize(&p)));
-        }
-    }
-    let home = std::env::var("HOME").ok()?;
-    if home.trim().is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(home).join(".Trash");
-    Some(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_normalize(&p)))
 }
 
 impl Verdict {
@@ -812,9 +781,6 @@ struct Guard<'a> {
     /// The standard input of the commands, also in a block or a string.
     input: RefCell<Input>,
     depth: u32,
-    /// The commands are not in a string that another shell or `eval` runs, so rush can
-    /// move the targets of an `rm` to the Trash.
-    direct: bool,
     /// The commands are the action of a `trap`: what is known only when they run is no
     /// reason to deny them.
     trap: bool,
@@ -828,6 +794,9 @@ struct Guard<'a> {
     files: RefCell<Option<Option<PathBuf>>>,
     /// `files` holds although the list can change the directory.
     files_stay: bool,
+    /// Execution directory set explicitly by a wrapper (`env -C`, `find -execdir`):
+    /// `None` if no wrapper changed it, `Some(Some(dir))` if known, `Some(None)` if unknown.
+    wrapper_dir: RefCell<Option<Option<PathBuf>>>,
     /// The files that `source` reads are judged with the list; `None`: they are not.
     sources: Option<Sources<'a>>,
     /// What the command gives its variables.
@@ -872,7 +841,6 @@ struct JudgedAs {
     moves: bool,
     called_elsewhere: bool,
     input: Input,
-    direct: bool,
     trap: bool,
 }
 
@@ -1670,12 +1638,12 @@ impl<'a> Guard<'a> {
             leaves: list.program().is_some_and(leaves_dir),
             input: RefCell::default(),
             depth: 0,
-            direct: true,
             trap: false,
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: RefCell::new(None),
             sources: Some(Sources::new(list, start, Vec::new(), Shared::new())),
             values: Values::new(list.program(), None),
         }
@@ -1690,12 +1658,12 @@ impl<'a> Guard<'a> {
             leaves: false,
             input: RefCell::default(),
             depth: 0,
-            direct: true,
             trap: false,
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: RefCell::new(None),
             sources: None,
             values: Values::default(),
         }
@@ -1766,9 +1734,17 @@ impl<'a> Guard<'a> {
                 text.push(' ');
                 text.push_str(w.unwrap_or("\"$x\""));
             }
-            // `env -C dir -S '...'`: the files of the string are below `dir`
+            // `env -C dir -S '...'` and `env -S '-C dir ...'`: judge as `env` arguments.
             let before = all.iter().position(|w| w.as_deref() == Some(opt));
-            return self.after_wrappers(&all[..before.unwrap_or(0)], || self.nested(&text, false));
+            let before_words = &all[..before.unwrap_or(0)];
+            let as_env = format!("env {text}");
+            let v = self.after_wrappers(before_words, || self.nested(&as_env, false));
+            if !remote::env_chdirs(before_words).is_empty()
+                && (text.contains("-C") || text.contains("--chdir"))
+            {
+                return v.join(self.nested(&as_env, false));
+            }
+            return v;
         }
         Verdict::Allow
     }
@@ -1880,7 +1856,7 @@ impl<'a> Guard<'a> {
                 if indirect {
                     Verdict::Deny(format!("`{program}' gets its targets from another program; the guard cannot check them"))
                 } else {
-                    self.remove(program, args, wrapped)
+                    self.remove(program, args)
                 }
             }
             "find" | "gfind" | "bfs" => self.find(args),
@@ -2305,28 +2281,39 @@ impl<'a> Guard<'a> {
         self.file_dir()
     }
 
-    /// Judge with other places for the files that `gh`/`glab` read.
+    /// Judge with another execution directory set by a wrapper (`env -C`, `find -execdir`).
     fn with_files(&self, dir: Option<PathBuf>, judge: impl FnOnce() -> Verdict) -> Verdict {
-        let saved = self.files.replace(Some(dir));
+        let saved_files = self.files.replace(Some(dir.clone()));
+        let saved_wrapper = self.wrapper_dir.replace(Some(dir));
         let verdict = judge();
-        self.files.replace(saved);
+        self.files.replace(saved_files);
+        self.wrapper_dir.replace(saved_wrapper);
         verdict
     }
 
     /// `judge` the words, in the directory that `env -C` in `wrappers` gives.
     fn after_wrappers(&self, wrappers: Words, judge: impl FnOnce() -> Verdict) -> Verdict {
-        match remote::env_chdir(wrappers) {
-            Some(to) => {
-                let dir = match (to, self.read_dir()) {
-                    (Some(to), Some(dir)) => Some(dir.join(crate::raw::os(&to))),
-                    (to, _) => to
-                        .map(|to| PathBuf::from(crate::raw::os(&to).into_owned()))
-                        .filter(|to| to.is_absolute()),
-                };
-                self.with_files(dir, judge)
-            }
-            None => judge(),
+        let chdirs = remote::env_chdirs(wrappers);
+        if chdirs.is_empty() {
+            return judge();
         }
+        let mut dir = self.read_dir();
+        for step in chdirs {
+            dir = match step {
+                Some(to) if to.is_empty() => Some(PathBuf::new()),
+                Some(to) if self.runtime || !has_dynamic_path_chars(&to) => {
+                    let os = crate::raw::os(&to);
+                    let p = Path::new(&*os);
+                    if p.is_absolute() {
+                        Some(p.to_path_buf())
+                    } else {
+                        dir.map(|base| base.join(p))
+                    }
+                }
+                _ => None,
+            };
+        }
+        self.with_files(dir, judge)
     }
 
     /// The whole command list, with what only the list as a whole can show.
@@ -2630,7 +2617,6 @@ impl<'a> Guard<'a> {
             moves: start.moves,
             called_elsewhere,
             input: self.input.borrow().clone(),
-            direct: self.direct,
             trap: self.trap,
         };
         // a sourced file is found from the directory, and its verdict may be kept
@@ -2652,12 +2638,12 @@ impl<'a> Guard<'a> {
             leaves: start.moves || source.list.as_ref().is_ok_and(leaves_dir),
             input: self.input.borrow().inside(),
             depth: self.depth,
-            direct: self.direct,
             trap: self.trap,
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: Some(Sources {
                 called_elsewhere,
                 ..Sources::new(list, start, open, sources.shared.clone())
@@ -2720,13 +2706,13 @@ impl<'a> Guard<'a> {
             leaves: self.leaves || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth,
-            direct: self.direct,
             trap: self.trap,
             unrun: self.unrun,
             unverified: Cell::new(None),
             // as without the substitution: better a wrong file than none
             files: RefCell::new(Some(self.file_dir())),
             files_stay: true,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: self.sources.as_ref().map(|s| s.within(List::Program(prog))),
             values: Values::new(None, Some(&self.values)),
         };
@@ -2811,12 +2797,12 @@ impl<'a> Guard<'a> {
                             leaves: true,
                             input: self.input.borrow().inside(),
                             depth: self.depth + 1,
-                            direct: false,
                             trap: self.trap,
                             unrun: true,
                             unverified: Cell::new(None),
                             files: RefCell::new(None),
                             files_stay: false,
+                            wrapper_dir: self.wrapper_dir.clone(),
                             sources: Some(sources),
                             values: Values::new(None, Some(&self.values)),
                         };
@@ -2841,7 +2827,6 @@ impl<'a> Guard<'a> {
             leaves: moved || leaves_dir(prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
-            direct: false,
             trap: self.trap,
             unrun: true,
             unverified: Cell::new(None),
@@ -2851,6 +2836,7 @@ impl<'a> Guard<'a> {
                 dir => Some(dir),
             }),
             files_stay: false,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: self
                 .sources
                 .as_ref()
@@ -2914,12 +2900,12 @@ impl<'a> Guard<'a> {
             leaves: self.leaves || called_elsewhere || leaves_dir(&prog),
             input: self.input.borrow().inside(),
             depth: self.depth + 1,
-            direct: self.direct,
             trap: true,
             unrun: self.unrun,
             unverified: Cell::new(None),
             files: RefCell::new(Some(self.file_dir())),
             files_stay: false,
+            wrapper_dir: self.wrapper_dir.clone(),
             sources: self
                 .sources
                 .as_ref()
@@ -2932,7 +2918,29 @@ impl<'a> Guard<'a> {
         }
     }
 
-    fn remove(&self, program: &str, args: Words, wrapped: bool) -> Verdict {
+    fn remove(&self, program: &str, args: Words) -> Verdict {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.remove_with_rules(program, args, home.as_deref(), DEFAULT_PROTECTED_RULES)
+    }
+
+    fn remove_with_rules(
+        &self,
+        program: &str,
+        args: Words,
+        home: Option<&Path>,
+        rules: ProtectedRules<'_>,
+    ) -> Verdict {
+        self.remove_with_limits(program, args, home, rules, DEFAULT_SCAN_LIMITS)
+    }
+
+    fn remove_with_limits(
+        &self,
+        program: &str,
+        args: Words,
+        home: Option<&Path>,
+        rules: ProtectedRules<'_>,
+        limits: ScanLimits,
+    ) -> Verdict {
         // BSD `rm', `rmdir' and `unlink' stop reading options at the first operand:
         // a later word that starts with `-' is a path.
         let mut operands: Vec<&Option<String>> = Vec::new();
@@ -2950,83 +2958,165 @@ impl<'a> Guard<'a> {
         if operands.is_empty() {
             return Verdict::Allow;
         }
+        let wrapper_dir = self.wrapper_dir.borrow().clone();
+        let wrapper_unknown = matches!(wrapper_dir, Some(None));
+        let mut trap_unknown: Option<&str> = None;
         if !self.runtime {
             // what about an operand is known only when the command runs
             asks_for_the_directory();
             let unknown = |op: &Option<String>| match op {
-                // a word that the shell can still change: a pattern, a brace, `~`, `=name`
-                Some(t) if t.contains(['*', '?', '[', ']', '{', '}', '~']) => Some("targets"),
-                Some(t) if t.starts_with('=') => Some("targets"),
+                // a word that the shell can still change: a pattern (including zsh
+                // extendedglob `^`, `#`, `(`, `)`, `|`, `<`, `>` and bash extglob),
+                // a brace, `~`, `=name`
+                Some(t) if has_dynamic_path_chars(t) => Some("targets"),
                 None => Some("targets"),
-                Some(t) if self.moves.get() && !t.starts_with('/') => Some("directory"),
+                Some(t) if self.moves.get() && wrapper_dir.is_none() && !t.starts_with('/') => {
+                    Some("directory")
+                }
                 Some(_) => None,
             };
             if self.trap {
+                trap_unknown = operands.iter().find_map(|op| unknown(op));
                 operands.retain(|op| unknown(op).is_none());
-                if operands.is_empty() && defined::inside() {
+                if operands.is_empty() && !wrapper_unknown && defined::inside() {
                     return Verdict::Allow;
                 }
-            } else if let Some(what) = operands.iter().find_map(|op| unknown(op)) {
+            } else if !wrapper_unknown {
+                if let Some(what) = operands.iter().find_map(|op| unknown(op)) {
+                    let verb = if what == "targets" { "are" } else { "is" };
+                    return Verdict::Runtime(format!(
+                        "the {what} of `{program}' {verb} known only when it runs"
+                    ));
+                }
+            }
+        }
+        let orig_cwd = self
+            .cwd
+            .as_ref()
+            .and_then(|c| std::fs::canonicalize(c).ok());
+        let effective_cwd = match wrapper_dir {
+            Some(Some(ref wdir)) => {
+                if wdir.as_os_str().is_empty() {
+                    return Verdict::Deny(format!(
+                        "`{program}': the working directory is not known"
+                    ));
+                }
+                match std::fs::canonicalize(wdir).ok().filter(|p| p.is_dir()) {
+                    Some(c) => Some(c),
+                    None => {
+                        return Verdict::Deny(format!(
+                            "`{program}': the directory `{}' is not known",
+                            crate::raw::os_string(wdir)
+                        ));
+                    }
+                }
+            }
+            Some(None) => None,
+            None => match orig_cwd.clone() {
+                Some(c) => Some(c),
+                None => {
+                    return Verdict::Deny(format!(
+                        "`{program}': the current directory is not known"
+                    ));
+                }
+            },
+        };
+        let recursive = rm_is_recursive(program, args, self.runtime);
+        let current_workspace = effective_cwd.as_deref().and_then(workspace_root);
+        let mut git_roots: Vec<PathBuf> = Vec::new();
+        if let Some(ref r) = current_workspace {
+            git_roots.push(r.clone());
+        }
+        if let Some(ref c) = orig_cwd {
+            if let Some(r) = workspace_root(c) {
+                if !git_roots.contains(&r) {
+                    git_roots.push(r);
+                }
+            }
+        }
+        let in_git = !git_roots.is_empty();
+        let mut protected: Option<ProtectedSet<'_>> = None;
+
+        for op in &operands {
+            let Some(op) = op.as_deref() else {
+                continue;
+            };
+            if !self.runtime && has_dynamic_path_chars(op) {
+                continue;
+            }
+            if op == "~" {
+                return Verdict::Deny(format!("`{program} ~' targets the home directory"));
+            }
+            if let Some(reason) = protected_reference_reason(program, op) {
+                return Verdict::Deny(reason);
+            }
+            let target = if let Some(rest) = op.strip_prefix("~/") {
+                match home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
+                    Some(base) => {
+                        let rest = rest.trim_start_matches('/');
+                        if rest.is_empty() {
+                            resolve_path(base, true)
+                        } else {
+                            resolve_target(base, rest)
+                        }
+                    }
+                    None => {
+                        return Verdict::Deny(format!(
+                            "`{program} {op}': the home directory is not known"
+                        ));
+                    }
+                }
+            } else if op.starts_with('/') {
+                resolve_target(Path::new("/"), op)
+            } else if let Some(ref cwd) = effective_cwd {
+                resolve_target(cwd, op)
+            } else {
+                continue;
+            };
+            let target = match target {
+                Ok(t) => t,
+                Err(reason) => {
+                    return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
+                }
+            };
+            let set = match protected {
+                Some(ref s) => s,
+                None => {
+                    let root_refs: Vec<&Path> = git_roots.iter().map(PathBuf::as_path).collect();
+                    match ProtectedSet::new(current_workspace.as_deref(), &root_refs, home, rules) {
+                        Ok(s) => protected.insert(s),
+                        Err(reason) => {
+                            return Verdict::Deny(format!("`{program}' target `{op}': {reason}"));
+                        }
+                    }
+                }
+            };
+            if let Some(reason) = set.check(program, op, &target) {
+                return Verdict::Deny(reason);
+            }
+            if recursive {
+                if let Some(reason) = set.check_contains(program, op, &target, limits) {
+                    return Verdict::Deny(reason);
+                }
+            }
+        }
+        if wrapper_unknown {
+            if self.runtime || self.trap {
+                return Verdict::Deny(format!("`{program}': the working directory is not known"));
+            }
+            return Verdict::Runtime(format!(
+                "the directory of `{program}' is known only when it runs"
+            ));
+        }
+        if let Some(what) = trap_unknown {
+            if !in_git {
                 let verb = if what == "targets" { "are" } else { "is" };
                 return Verdict::Runtime(format!(
                     "the {what} of `{program}' {verb} known only when it runs"
                 ));
             }
         }
-        let cwd = match self
-            .cwd
-            .as_ref()
-            .and_then(|c| std::fs::canonicalize(c).ok())
-        {
-            Some(c) => c,
-            None => {
-                return Verdict::Deny(format!("`{program}': the current directory is not known"))
-            }
-        };
-        let root = workspace_root(&cwd);
-        let can_trash = trash_mode_enabled() && !wrapped && self.direct;
-        let mut needs_trash = root.is_none();
-
-        for op in &operands {
-            let op = op.as_deref().unwrap_or("");
-            if op == "~" {
-                return Verdict::Deny(format!("`{program} ~' targets the home directory"));
-            }
-            if op.starts_with("~/") {
-                if !can_trash {
-                    return Verdict::Deny(format!("`{program} {op}' is in the home directory"));
-                }
-                needs_trash = true;
-                continue;
-            }
-            let target = resolve_target(&cwd, op);
-            if let Some(reason) = is_catastrophic_target(program, op, &target, root.as_deref()) {
-                return Verdict::Deny(reason);
-            }
-            if let Some(ref r) = root {
-                if target == *r || !target.starts_with(r) {
-                    if !can_trash {
-                        return Verdict::Deny(format!(
-                            "`{program}' target `{op}' is not below the Git root `{}'",
-                            crate::raw::os_string(r)
-                        ));
-                    }
-                    needs_trash = true;
-                }
-            } else if !can_trash {
-                return Verdict::Deny(format!(
-                    "`{program}' outside a Git repository: `{}' has no Git root",
-                    crate::raw::os_string(cwd)
-                ));
-            }
-        }
-        if needs_trash {
-            Verdict::Runtime(format!(
-                "`{program}' outside a Git repository will be moved to Trash by rush"
-            ))
-        } else {
-            Verdict::Allow
-        }
+        Verdict::Allow
     }
 
     // ----- the syntax tree -----
@@ -3462,9 +3552,200 @@ fn workspace_root(cwd: &Path) -> Option<PathBuf> {
         .and_then(|d| std::fs::canonicalize(d).ok())
 }
 
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileId {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+fn file_id_follow(path: &Path) -> Option<FileId> {
+    std::fs::metadata(path).ok().as_ref().map(FileId::from_meta)
+}
+
+fn file_id_nofollow(path: &Path) -> Option<FileId> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .as_ref()
+        .map(FileId::from_meta)
+}
+
+fn push_unique_id(out: &mut Vec<FileId>, id: FileId) {
+    if !out.contains(&id) {
+        out.push(id);
+    }
+}
+
+fn collect_path_ids(out: &mut Vec<FileId>, path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let is_symlink = meta.file_type().is_symlink();
+        push_unique_id(out, FileId::from_meta(&meta));
+        if is_symlink {
+            if let Some(id) = file_id_follow(path) {
+                push_unique_id(out, id);
+            }
+        }
+    }
+}
+
+struct ResolvedPath {
+    path: PathBuf,
+    /// `(st_dev, st_ino)` for every existing component below `/`, including the final
+    /// component when it exists. For an unfollowed trailing symlink this is the link's
+    /// own identity.
+    ids: Vec<FileId>,
+    /// Identity of the resolved target itself when it exists.
+    target_id: Option<FileId>,
+}
+
+#[derive(Debug)]
+enum PathStep {
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+fn push_steps(queue: &mut std::collections::VecDeque<PathStep>, path: &Path, front: bool) {
+    let steps = path.components().filter_map(|c| match c {
+        Component::ParentDir => Some(PathStep::Parent),
+        Component::Normal(part) => Some(PathStep::Normal(part.to_os_string())),
+        Component::Prefix(_) | Component::RootDir | Component::CurDir => None,
+    });
+    if front {
+        let items: Vec<PathStep> = steps.collect();
+        for step in items.into_iter().rev() {
+            queue.push_front(step);
+        }
+    } else {
+        queue.extend(steps);
+    }
+}
+
+/// Resolve `path` left-to-right like the kernel: expand symbolic links before applying
+/// `..`, and apply lexical normalization only to a nonexistent tail. Unreadable
+/// directories, symlink loops, or other I/O errors return `Err` so callers fail closed.
+/// Also collects `(st_dev, st_ino)` for every existing component encountered without
+/// extra `stat` calls.
+fn resolve_path(path: &Path, follow_last: bool) -> Result<ResolvedPath, String> {
+    let start: std::borrow::Cow<Path> = if path.is_absolute() {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("cannot determine current directory: {e}"))?;
+        std::borrow::Cow::Owned(cwd.join(path))
+    };
+    let mut cur = PathBuf::from("/");
+    let mut ids: Vec<FileId> = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    push_steps(&mut queue, &start, false);
+    let mut missing: usize = 0;
+    let mut symlinks: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Parent => {
+                if missing > 0 {
+                    cur.pop();
+                    missing -= 1;
+                } else {
+                    let dotdot = cur.join("..");
+                    std::fs::symlink_metadata(&dotdot).map_err(|e| {
+                        format!("cannot traverse `{}`: {e}", crate::raw::os_string(&cur))
+                    })?;
+                    if cur != Path::new("/") {
+                        cur.pop();
+                        ids.pop();
+                    }
+                }
+            }
+            PathStep::Normal(name) => {
+                if missing > 0 {
+                    cur.push(name);
+                    missing += 1;
+                    continue;
+                }
+                let next = cur.join(&name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if !queue.is_empty() || follow_last {
+                            symlinks += 1;
+                            if symlinks > MAX_SYMLINK_DEPTH {
+                                return Err(format!(
+                                    "too many levels of symbolic links at `{}`",
+                                    crate::raw::os_string(&next)
+                                ));
+                            }
+                            let target = std::fs::read_link(&next).map_err(|e| {
+                                format!("cannot read link `{}`: {e}", crate::raw::os_string(&next))
+                            })?;
+                            if target.as_os_str().is_empty() {
+                                return Err(format!(
+                                    "empty symbolic link target at `{}`",
+                                    crate::raw::os_string(&next)
+                                ));
+                            }
+                            if target.is_absolute() {
+                                cur = PathBuf::from("/");
+                                ids.clear();
+                                missing = 0;
+                            }
+                            push_steps(&mut queue, &target, true);
+                        } else {
+                            ids.push(FileId::from_meta(&meta));
+                            cur = next;
+                        }
+                    }
+                    Ok(meta) => {
+                        if !queue.is_empty() && !meta.file_type().is_dir() {
+                            return Err(format!(
+                                "`{}` is not a directory",
+                                crate::raw::os_string(&next)
+                            ));
+                        }
+                        ids.push(FileId::from_meta(&meta));
+                        cur = next;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        cur = next;
+                        missing = 1;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot inspect `{}`: {e}",
+                            crate::raw::os_string(&next)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let target_id = if missing > 0 {
+        None
+    } else if cur == Path::new("/") {
+        file_id_nofollow(Path::new("/"))
+    } else {
+        ids.last().copied()
+    };
+    Ok(ResolvedPath {
+        path: cur,
+        ids,
+        target_id,
+    })
+}
+
 /// The path that a delete command acts on. The last component is not followed when it
 /// is a symbolic link (`rm link' removes the link), unless a trailing `/' asks for it.
-fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
+fn resolve_target(cwd: &Path, operand: &str) -> Result<ResolvedPath, String> {
     let operand_os = crate::raw::os(operand);
     let path = Path::new(&*operand_os);
     let candidate = if path.is_absolute() {
@@ -3472,14 +3753,8 @@ fn resolve_target(cwd: &Path, operand: &str) -> PathBuf {
     } else {
         cwd.join(path)
     };
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| lexical_normalize(p));
-    if operand.ends_with('/') {
-        return canonical(&candidate);
-    }
-    match (candidate.parent(), candidate.components().next_back()) {
-        (Some(parent), Some(Component::Normal(name))) => canonical(parent).join(name),
-        _ => canonical(&candidate),
-    }
+    let follow_last = operand.ends_with('/') || operand == "." || operand.ends_with("/.");
+    resolve_path(&candidate, follow_last)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -4401,6 +4676,7 @@ pub fn deny_unparsed(text: &str, msg: &str) -> Option<String> {
 
 fn check_as(prog: &Program, unrun: bool) -> Verdict {
     let _judgement = work::Judgement::start();
+    let _scan_cache = ScanCacheGuard::start();
     // the caller of `check_source` takes a `Runtime` for an `Allow`
     let verdict = if unrun {
         values::without(|| judge(prog, true))
@@ -4426,60 +4702,14 @@ fn judge(prog: &Program, unrun: bool) -> Verdict {
     v.join(g.waiting())
 }
 
-/// Targets that must ALWAYS be blocked (never even moved to Trash).
-fn is_catastrophic_target(
-    program: &str,
-    raw_op: &str,
-    target: &Path,
-    git_root: Option<&Path>,
-) -> Option<String> {
-    let trimmed = raw_op.trim_end_matches('/');
-    if raw_op.is_empty()
-        || raw_op == "/"
-        || trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.ends_with("/.")
-        || trimmed.ends_with("/..")
-    {
-        return Some(format!(
-            "`{program}' target `{raw_op}' is a protected directory reference"
-        ));
-    }
-    if target == Path::new("/") {
-        return Some(format!(
-            "`{program}' target `{raw_op}' is the root directory"
-        ));
-    }
-    if let Some(root) = git_root {
-        if target == root {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is the Git root `{}'",
-                crate::raw::os_string(root)
-            ));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            let home_p = PathBuf::from(&home);
-            let home_canon =
-                std::fs::canonicalize(&home_p).unwrap_or_else(|_| lexical_normalize(&home_p));
-            if target == home_canon {
-                return Some(format!(
-                    "`{program}' target `{raw_op}' is the home directory"
-                ));
-            }
-        }
-    }
-    if let Some(trash) = trash_dir() {
-        if target == trash || target.starts_with(&trash) {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is inside Trash `{}'",
-                crate::raw::os_string(&trash)
-            ));
-        }
-    }
-    const PROTECTED_PREFIXES: &[&str] = &[
+#[derive(Clone, Copy)]
+struct ProtectedRules<'a> {
+    prefixes: &'a [&'a str],
+    exact: &'a [&'a str],
+}
+
+const DEFAULT_PROTECTED_RULES: ProtectedRules<'static> = ProtectedRules {
+    prefixes: &[
         "/System",
         "/bin",
         "/sbin",
@@ -4489,16 +4719,8 @@ fn is_catastrophic_target(
         "/etc",
         "/private/etc",
         "/dev",
-    ];
-    for prefix in PROTECTED_PREFIXES {
-        let p = Path::new(prefix);
-        if target == p || target.starts_with(p) {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is in protected system path `{prefix}'"
-            ));
-        }
-    }
-    const PROTECTED_EXACT: &[&str] = &[
+    ],
+    exact: &[
         "/Applications",
         "/Library",
         "/Users",
@@ -4513,13 +4735,497 @@ fn is_catastrophic_target(
         "/tmp",
         "/usr",
         "/var",
-    ];
-    for exact in PROTECTED_EXACT {
-        if target == Path::new(exact) {
-            return Some(format!(
-                "`{program}' target `{raw_op}' is protected system directory `{exact}'"
+    ],
+};
+
+fn has_dynamic_path_chars(s: &str) -> bool {
+    s.contains([
+        '*', '?', '[', ']', '{', '}', '~', '^', '#', '(', ')', '|', '<', '>',
+    ]) || s.starts_with('=')
+}
+
+#[derive(Clone, Copy)]
+struct ScanLimits {
+    max_dirs: usize,
+    max_entries: usize,
+    max_depth: usize,
+}
+
+const DEFAULT_SCAN_LIMITS: ScanLimits = ScanLimits {
+    max_dirs: 10_000,
+    max_entries: 100_000,
+    max_depth: 64,
+};
+
+/// Whether `rm` is invoked recursively (`-r`, `-R`, `--recursive` or any unambiguous
+/// GNU prefix `--r`..`--recursiv`, or a short flag cluster containing `r`/`R`, anywhere
+/// before `--` so GNU `rm` permutation is covered). Before runtime, an unknown word
+/// (variable/expansion or dynamic text such as `*` from a double-quoted `trap`) before
+/// `--` is conservatively treated as potentially recursive.
+fn rm_is_recursive(program: &str, args: Words, runtime: bool) -> bool {
+    if program != "rm" {
+        return false;
+    }
+    for arg in args {
+        let Some(a) = arg.as_deref() else {
+            return true;
+        };
+        if a == "--" {
+            break;
+        }
+        if !runtime && has_dynamic_path_chars(a) {
+            return true;
+        }
+        if (a.len() >= 3 && "--recursive".starts_with(a))
+            || (a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].contains(['r', 'R']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+type ScanCacheKey = (PathBuf, usize, usize, usize);
+type ScanCacheMap = HashMap<ScanCacheKey, Result<(), String>>;
+
+thread_local! {
+    static SCAN_CACHE: RefCell<Option<ScanCacheMap>> = const { RefCell::new(None) };
+}
+
+struct ScanCacheGuard(Option<ScanCacheMap>);
+
+impl ScanCacheGuard {
+    fn start() -> Self {
+        Self(SCAN_CACHE.replace(Some(HashMap::new())))
+    }
+}
+
+impl Drop for ScanCacheGuard {
+    fn drop(&mut self) {
+        SCAN_CACHE.set(self.0.take());
+    }
+}
+
+fn collect_strict_ancestor_ids(out: &mut Vec<FileId>, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(anc) = cur {
+        collect_path_ids(out, anc);
+        cur = anc.parent();
+    }
+}
+
+fn is_git_entry_name(name: &std::ffi::OsStr) -> bool {
+    if cfg!(target_os = "macos") {
+        name.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+    } else {
+        name == ".git"
+    }
+}
+
+/// Whether a regular `.git` file is a Git worktree/submodule pointer (`gitdir: ...`).
+/// Unreadable `.git` files fail closed (`Err`).
+fn is_gitdir_file(path: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| {
+        format!(
+            "cannot read `{}` to verify Git metadata: {e}",
+            crate::raw::os_string(path)
+        )
+    })?;
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).map_err(|e| {
+        format!(
+            "cannot read `{}` to verify Git metadata: {e}",
+            crate::raw::os_string(path)
+        )
+    })?;
+    let mut slice = &buf[..n];
+    while let Some((first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    Ok(slice.starts_with(b"gitdir:"))
+}
+
+/// Bounded BFS check that `target` is neither a Git root nor contains one (including
+/// worktree/submodule `.git` files). Symlinks are never followed. Unreadable directories
+/// and exceeded limits fail closed (`Err`). Results are cached only within a single
+/// guard judgement (`ScanCacheGuard`) so pre-exec checks never reuse stale results.
+fn check_contains_git_root(target: &Path, limits: ScanLimits) -> Result<(), String> {
+    let key = (
+        target.to_path_buf(),
+        limits.max_dirs,
+        limits.max_entries,
+        limits.max_depth,
+    );
+    if let Some(cached) = SCAN_CACHE.with_borrow(|c| c.as_ref().and_then(|m| m.get(&key).cloned()))
+    {
+        return cached;
+    }
+    let result = check_contains_git_root_uncached(target, limits);
+    SCAN_CACHE.with_borrow_mut(|c| {
+        if let Some(m) = c.as_mut() {
+            m.insert(key, result.clone());
+        }
+    });
+    result
+}
+
+fn check_contains_git_root_uncached(target: &Path, limits: ScanLimits) -> Result<(), String> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if !meta.file_type().is_dir() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect `{}` to check for Git repositories: {e}",
+                crate::raw::os_string(target)
             ));
         }
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((target.to_path_buf(), 0usize));
+    let mut dirs = 0usize;
+    let mut entries = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        dirs += 1;
+        if dirs > limits.max_dirs {
+            return Err(
+                "directory is too large to verify it contains no Git repository \
+                 (exceeded directory limit); remove smaller subdirectories instead"
+                    .into(),
+            );
+        }
+        let rd = std::fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "cannot read directory `{}` to check for Git repositories: {e}",
+                crate::raw::os_string(&dir)
+            )
+        })?;
+        for entry in rd {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "cannot read entry in `{}` to check for Git repositories: {e}",
+                    crate::raw::os_string(&dir)
+                )
+            })?;
+            entries += 1;
+            if entries > limits.max_entries {
+                return Err(
+                    "directory is too large to verify it contains no Git repository \
+                     (exceeded entry limit); remove smaller subdirectories instead"
+                        .into(),
+                );
+            }
+            let ft = entry.file_type().map_err(|e| {
+                format!(
+                    "cannot inspect `{}` to check for Git repositories: {e}",
+                    crate::raw::os_string(entry.path())
+                )
+            })?;
+            if is_git_entry_name(&entry.file_name()) {
+                let is_git_root = if ft.is_dir() || ft.is_symlink() {
+                    true
+                } else if ft.is_file() {
+                    is_gitdir_file(&entry.path())?
+                } else {
+                    true
+                };
+                if is_git_root {
+                    let msg = if depth == 0 {
+                        format!(
+                            "is a Git root `{}'; if it has to be removed, ask the user to delete it",
+                            crate::raw::os_string(&dir)
+                        )
+                    } else {
+                        format!(
+                            "contains Git root `{}'; if it has to be removed, ask the user to delete it",
+                            crate::raw::os_string(&dir)
+                        )
+                    };
+                    return Err(msg);
+                }
+            } else if ft.is_dir() {
+                if depth + 1 > limits.max_depth {
+                    return Err(
+                        "directory is too deep to verify it contains no Git repository; \
+                         remove smaller subdirectories instead"
+                            .into(),
+                    );
+                }
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolved protected locations and their file identities, computed once per delete command.
+struct ProtectedSet<'a> {
+    rules: ProtectedRules<'a>,
+    root_ids: Vec<FileId>,
+    current_workspace: Option<(PathBuf, Option<FileId>)>,
+    git_roots: Vec<(PathBuf, Option<FileId>)>,
+    git_root_ancestor_ids: Vec<FileId>,
+    home: Option<(PathBuf, Option<FileId>)>,
+    home_ancestor_ids: Vec<FileId>,
+    trash: Option<(PathBuf, PathBuf, Vec<FileId>)>,
+    prefix_ids: Vec<FileId>,
+    exact_ids: Vec<FileId>,
+}
+
+impl<'a> ProtectedSet<'a> {
+    fn new(
+        current_workspace: Option<&Path>,
+        git_roots: &[&Path],
+        home: Option<&Path>,
+        rules: ProtectedRules<'a>,
+    ) -> Result<Self, String> {
+        let mut root_ids = Vec::new();
+        collect_path_ids(&mut root_ids, Path::new("/"));
+
+        let current_workspace =
+            current_workspace.map(|root| (root.to_path_buf(), file_id_follow(root)));
+        let git_roots: Vec<(PathBuf, Option<FileId>)> = git_roots
+            .iter()
+            .map(|root| (root.to_path_buf(), file_id_follow(root)))
+            .collect();
+        let mut git_root_ancestor_ids = Vec::new();
+        for (root, _) in &git_roots {
+            collect_strict_ancestor_ids(&mut git_root_ancestor_ids, root);
+        }
+
+        let mut home_ancestor_ids = Vec::new();
+        let (home_entry, trash_entry) =
+            if let Some(home_p) = home.filter(|h| !h.to_string_lossy().trim().is_empty()) {
+                let home_entry = match resolve_path(home_p, true) {
+                    Ok(h) => {
+                        collect_strict_ancestor_ids(&mut home_ancestor_ids, &h.path);
+                        Some((h.path, h.target_id))
+                    }
+                    Err(e) if e.contains("too many levels of symbolic links") => {
+                        return Err(format!("cannot verify home directory ({e})"));
+                    }
+                    Err(_) if home_p.is_absolute() => {
+                        let lex = lexical_normalize(home_p);
+                        collect_strict_ancestor_ids(&mut home_ancestor_ids, &lex);
+                        Some((lex, None))
+                    }
+                    Err(_) => None,
+                };
+                let trash_p = home_p.join(".Trash");
+                let trash_canon = resolve_path(&trash_p, true).ok();
+                let trash_link = resolve_path(&trash_p, false).ok();
+                let trash_entry = match (trash_canon, trash_link) {
+                    (Some(canon), Some(link)) => {
+                        let mut trash_ids = Vec::new();
+                        if let Some(id) = canon.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        if let Some(id) = link.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        Some((canon.path, link.path, trash_ids))
+                    }
+                    (Some(canon), None) => {
+                        let mut trash_ids = Vec::new();
+                        if let Some(id) = canon.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        let link_path = lexical_normalize(&trash_p);
+                        Some((canon.path, link_path, trash_ids))
+                    }
+                    (None, Some(link)) => {
+                        let mut trash_ids = Vec::new();
+                        if let Some(id) = link.target_id {
+                            push_unique_id(&mut trash_ids, id);
+                        }
+                        let canon_path = link.path.clone();
+                        Some((canon_path, link.path, trash_ids))
+                    }
+                    (None, None) => home_entry
+                        .as_ref()
+                        .map(|(h, _)| h.join(".Trash"))
+                        .or_else(|| trash_p.is_absolute().then(|| lexical_normalize(&trash_p)))
+                        .map(|p| (p.clone(), p, Vec::new())),
+                };
+                (home_entry, trash_entry)
+            } else {
+                (None, None)
+            };
+
+        let mut prefix_ids = Vec::new();
+        for prefix in rules.prefixes {
+            collect_path_ids(&mut prefix_ids, Path::new(prefix));
+        }
+        let mut exact_ids = Vec::new();
+        for exact in rules.exact {
+            collect_path_ids(&mut exact_ids, Path::new(exact));
+        }
+
+        Ok(Self {
+            rules,
+            root_ids,
+            current_workspace,
+            git_roots,
+            git_root_ancestor_ids,
+            home: home_entry,
+            home_ancestor_ids,
+            trash: trash_entry,
+            prefix_ids,
+            exact_ids,
+        })
+    }
+
+    fn is_strictly_inside_workspace(&self, resolved: &ResolvedPath) -> bool {
+        let Some((ref root, root_id)) = self.current_workspace else {
+            return false;
+        };
+        if resolved.path == *root || !resolved.path.starts_with(root) {
+            return false;
+        }
+        match root_id {
+            Some(rid) => resolved.target_id != Some(rid) && resolved.ids.contains(&rid),
+            None => true,
+        }
+    }
+
+    /// Recursive `rm` containment checks (Issue #330 / docs/issues/039):
+    /// 1. Deny targets containing `$HOME` (O(depth) ancestor check).
+    /// 2. Deny targets containing any active Git root (O(depth) fast path).
+    /// 3. Allow subdirectories strictly inside the current Git workspace (even if they
+    ///    contain submodules or downloaded Git clones).
+    /// 4. Otherwise perform a bounded BFS scan to deny targets containing any Git root.
+    fn check_contains(
+        &self,
+        program: &str,
+        raw_op: &str,
+        resolved: &ResolvedPath,
+        limits: ScanLimits,
+    ) -> Option<String> {
+        let target = &resolved.path;
+        let target_id = resolved.target_id;
+        if let Some((ref home_canon, _)) = self.home {
+            if (home_canon.starts_with(target) && target != home_canon)
+                || target_id.is_some_and(|id| self.home_ancestor_ids.contains(&id))
+            {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' contains the home directory; if it has to be removed, ask the user to delete it"
+                ));
+            }
+        }
+        for (root, _) in &self.git_roots {
+            if root.starts_with(target) && target != root {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' contains Git root `{}'; if it has to be removed, ask the user to delete it",
+                    crate::raw::os_string(root)
+                ));
+            }
+        }
+        if target_id.is_some_and(|id| self.git_root_ancestor_ids.contains(&id)) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' contains a Git root; if it has to be removed, ask the user to delete it"
+            ));
+        }
+        if self.is_strictly_inside_workspace(resolved) {
+            return None;
+        }
+        if let Err(reason) = check_contains_git_root(target, limits) {
+            return Some(format!("`{program}' target `{raw_op}' {reason}"));
+        }
+        None
+    }
+
+    fn check(&self, program: &str, raw_op: &str, resolved: &ResolvedPath) -> Option<String> {
+        let target = &resolved.path;
+        let target_id = resolved.target_id;
+        if target == Path::new("/") || target_id.is_some_and(|id| self.root_ids.contains(&id)) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is the root directory"
+            ));
+        }
+        for (root, root_id) in &self.git_roots {
+            if target == root || target_id.is_some_and(|id| root_id.is_some_and(|rid| id == rid)) {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is the Git root `{}'",
+                    crate::raw::os_string(root)
+                ));
+            }
+        }
+        if let Some((ref home_canon, ref home_id)) = self.home {
+            if target == home_canon
+                || target_id.is_some_and(|id| home_id.is_some_and(|hid| id == hid))
+            {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is the home directory"
+                ));
+            }
+        }
+        if let Some((ref trash_canon, ref trash_link, ref trash_ids)) = self.trash {
+            if target == trash_canon
+                || target.starts_with(trash_canon)
+                || target == trash_link
+                || target.starts_with(trash_link)
+                || resolved.ids.iter().any(|id| trash_ids.contains(id))
+            {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is inside Trash `{}'",
+                    crate::raw::os_string(trash_canon)
+                ));
+            }
+        }
+        for prefix in self.rules.prefixes {
+            let p = Path::new(prefix);
+            if target == p || target.starts_with(p) {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is in protected system path `{prefix}'"
+                ));
+            }
+        }
+        if resolved.ids.iter().any(|id| self.prefix_ids.contains(id)) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is in a protected system path"
+            ));
+        }
+        for exact in self.rules.exact {
+            if target == Path::new(exact) {
+                return Some(format!(
+                    "`{program}' target `{raw_op}' is protected system directory `{exact}'"
+                ));
+            }
+        }
+        if target_id.is_some_and(|id| self.exact_ids.contains(&id)) {
+            return Some(format!(
+                "`{program}' target `{raw_op}' is a protected system directory"
+            ));
+        }
+        None
+    }
+}
+
+/// Targets that are always blocked by syntactic form alone (before stat).
+fn protected_reference_reason(program: &str, raw_op: &str) -> Option<String> {
+    let trimmed = raw_op.trim_end_matches('/');
+    if raw_op.is_empty()
+        || raw_op == "/"
+        || trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with("/.")
+        || trimmed.ends_with("/..")
+    {
+        return Some(format!(
+            "`{program}' target `{raw_op}' is a protected directory reference"
+        ));
     }
     None
 }
@@ -4539,16 +5245,15 @@ pub fn check_argv(argv: &[String]) -> ArgvAction {
     if !looks_at(first_arg) {
         return ArgvAction::Allow;
     }
-    let first = base(first_arg);
     let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.clone())).collect();
     let _judgement = work::Judgement::start();
+    let _scan_cache = ScanCacheGuard::start();
     let verdict = Guard::at_run().words(&words, false);
     if work::over() {
         return ArgvAction::Deny(work::TOO_LARGE.into());
     }
     match verdict {
         Verdict::Deny(reason) => ArgvAction::Deny(reason),
-        Verdict::Runtime(_) if is_remove(first) => ArgvAction::Trash,
         _ => ArgvAction::Allow,
     }
 }
@@ -4925,17 +5630,47 @@ mod tests {
             leaves: false,
             input: RefCell::default(),
             depth: 0,
-            direct: true,
             trap: false,
             unrun: true,
             unverified: Cell::new(None),
             files: RefCell::new(None),
             files_stay: false,
+            wrapper_dir: RefCell::new(None),
             sources: None,
             values: Values::default(),
         };
         let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
         g.words(&words, false)
+    }
+
+    fn remove_verdict_with_home(cwd: &Path, home: &Path, argv: &[&str]) -> Verdict {
+        remove_verdict_with_rules(cwd, home, DEFAULT_PROTECTED_RULES, argv)
+    }
+
+    fn remove_verdict_with_rules(
+        cwd: &Path,
+        home: &Path,
+        rules: ProtectedRules<'_>,
+        argv: &[&str],
+    ) -> Verdict {
+        let g = Guard {
+            cwd: Some(cwd.to_path_buf()),
+            runtime: true,
+            moves: Cell::new(false),
+            leaves: false,
+            input: RefCell::default(),
+            depth: 0,
+            trap: false,
+            unrun: true,
+            unverified: Cell::new(None),
+            files: RefCell::new(None),
+            files_stay: false,
+            wrapper_dir: RefCell::new(None),
+            sources: None,
+            values: Values::default(),
+        };
+        let words: Vec<Option<String>> = argv.iter().map(|a| Some(a.to_string())).collect();
+        g.remove_with_rules(argv[0], &words[1..], Some(home), rules)
     }
 
     #[test]
@@ -4946,22 +5681,242 @@ mod tests {
         std::os::unix::fs::symlink(repo.join("file"), tmp.join("outside/link")).unwrap();
         // a link inside the repository that points outside
         std::os::unix::fs::symlink(tmp.join("outside"), repo.join("out")).unwrap();
+        // a link inside the repository that points at the Git root itself
+        std::os::unix::fs::symlink(&repo, repo.join("rootlink")).unwrap();
         let outside_link = tmp.join("outside/link");
         let outside_link = outside_link.to_str().unwrap();
+        // Issue #330: non-protected outside targets are allowed (no Trash redirect).
         for prog in ["rm", "unlink", "rmdir"] {
             let v = remove_verdict(&repo, &[prog, outside_link]);
-            assert!(!matches!(v, Verdict::Allow), "{prog} {outside_link}: {v:?}");
+            assert!(matches!(v, Verdict::Allow), "{prog} {outside_link}: {v:?}");
         }
         let v = remove_verdict(&repo, &["rm", "../outside/link"]);
-        assert!(!matches!(v, Verdict::Allow), "rm ../outside/link: {v:?}");
+        assert!(matches!(v, Verdict::Allow), "rm ../outside/link: {v:?}");
         // removing the in-repository link removes only the link
         assert!(matches!(
             remove_verdict(&repo, &["rm", "out"]),
             Verdict::Allow
         ));
-        // with a trailing slash the path goes through the link
+        assert!(matches!(
+            remove_verdict(&repo, &["rm", "rootlink"]),
+            Verdict::Allow
+        ));
+        // with a trailing slash the path goes through the link to the protected Git root
+        let v = remove_verdict(&repo, &["rm", "-r", "rootlink/"]);
+        assert!(matches!(v, Verdict::Deny(_)), "rm -r rootlink/: {v:?}");
+        // with a trailing slash pointing at a non-protected outside dir it is allowed
         let v = remove_verdict(&repo, &["rm", "-r", "out/"]);
-        assert!(!matches!(v, Verdict::Allow), "rm -r out/: {v:?}");
+        assert!(matches!(v, Verdict::Allow), "rm -r out/: {v:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_resolves_symlinks_before_dotdot_and_denies_unresolvable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = remove_layout("sym-dotdot");
+        let repo = tmp.join("repo");
+        let outside_deep = tmp.join("outside/a/b");
+        let unreadable = tmp.join("unreadable");
+        std::fs::create_dir_all(&outside_deep).unwrap();
+        std::fs::create_dir_all(&unreadable).unwrap();
+        std::fs::write(unreadable.join("inner"), "keep").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        std::os::unix::fs::symlink(&outside_deep, repo.join("deep")).unwrap();
+        std::os::unix::fs::symlink(repo.join("loop_b"), repo.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink(repo.join("loop_a"), repo.join("loop_b")).unwrap();
+        std::os::unix::fs::symlink(&unreadable, repo.join("unreadable_link")).unwrap();
+
+        // Actual resolution: deep -> outside/a/b, ../../../repo -> Git root (Deny).
+        let v = remove_verdict(&repo, &["rm", "-r", "deep/../../../repo"]);
+        assert!(matches!(v, Verdict::Deny(_)), "deep/../../../repo: {v:?}");
+
+        // Symlink loop followed by slash, child, or `..` must be denied.
+        for target in ["loop_a/", "loop_a/foo", "loop_a/../foo"] {
+            let v = remove_verdict(&repo, &["rm", "-r", target]);
+            assert!(matches!(v, Verdict::Deny(_)), "{target}: {v:?}");
+        }
+        // Unfollowed loop link itself removes only the link.
+        assert!(matches!(
+            remove_verdict(&repo, &["rm", "loop_a"]),
+            Verdict::Allow
+        ));
+
+        // Unreadable directory (or symlink to it) must be denied.
+        for target in [
+            unreadable.join("inner").to_string_lossy().into_owned(),
+            "unreadable_link/inner".to_string(),
+            "unreadable_link/../foo".to_string(),
+        ] {
+            let v = remove_verdict(&repo, &["rm", "-r", &target]);
+            assert!(matches!(v, Verdict::Deny(_)), "{target}: {v:?}");
+        }
+
+        let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protected_locations_match_by_file_identity() {
+        let tmp = remove_layout("file-id");
+        let repo = tmp.join("repo");
+        let home = tmp.join("home");
+        let trash = home.join(".Trash");
+        let sys_prefix = tmp.join("sys_prefix");
+        let sys_exact = tmp.join("sys_exact");
+        let sys_prefix_link = tmp.join("sys_prefix_link");
+        let sys_exact_link = tmp.join("sys_exact_link");
+        let nfc_exact = tmp.join("caf\u{00e9}");
+        let nfd_exact = tmp.join("cafe\u{0301}");
+        let nfc_prefix = tmp.join("pr\u{00e9}fix");
+        let nfd_prefix = tmp.join("pre\u{0301}fix");
+        let outside = tmp.join("outside");
+
+        for d in [
+            &trash,
+            &sys_prefix,
+            &sys_exact,
+            &nfc_exact,
+            &nfc_prefix,
+            &outside,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(trash.join("saved"), "keep").unwrap();
+        std::fs::write(sys_prefix.join("item"), "keep").unwrap();
+        std::fs::write(nfc_prefix.join("item"), "keep").unwrap();
+        std::fs::write(outside.join("ok"), "ok").unwrap();
+        std::os::unix::fs::symlink(&sys_prefix, &sys_prefix_link).unwrap();
+        std::os::unix::fs::symlink(&sys_exact, &sys_exact_link).unwrap();
+
+        // User-created symlinks pointing at protected dirs.
+        std::os::unix::fs::symlink(&home, repo.join("link_home")).unwrap();
+        std::os::unix::fs::symlink(&repo, repo.join("link_repo")).unwrap();
+        std::os::unix::fs::symlink(&sys_exact, repo.join("link_exact")).unwrap();
+        std::os::unix::fs::symlink(&sys_exact_link, repo.join("link_exact_link")).unwrap();
+        std::os::unix::fs::symlink(&sys_prefix, repo.join("link_prefix")).unwrap();
+        std::os::unix::fs::symlink(&outside, sys_prefix.join("link_out")).unwrap();
+
+        let prefix_s = sys_prefix.to_string_lossy().into_owned();
+        let prefix_link_s = sys_prefix_link.to_string_lossy().into_owned();
+        let exact_s = sys_exact.to_string_lossy().into_owned();
+        let exact_link_s = sys_exact_link.to_string_lossy().into_owned();
+        let nfc_exact_s = nfc_exact.to_string_lossy().into_owned();
+        let nfc_prefix_s = nfc_prefix.to_string_lossy().into_owned();
+        let rules = ProtectedRules {
+            prefixes: &[&prefix_s, &prefix_link_s, &nfc_prefix_s],
+            exact: &[&exact_s, &exact_link_s, &nfc_exact_s],
+        };
+        let chk = |argv: &[&str]| remove_verdict_with_rules(&repo, &home, rules, argv);
+
+        // Direct protected locations (exact dirs, prefix dirs, files and missing children).
+        for target in [
+            home.to_string_lossy().into_owned(),
+            trash.to_string_lossy().into_owned(),
+            trash.join("saved").to_string_lossy().into_owned(),
+            trash.join("missing").to_string_lossy().into_owned(),
+            repo.to_string_lossy().into_owned(),
+            sys_exact.to_string_lossy().into_owned(),
+            sys_exact_link.to_string_lossy().into_owned(),
+            sys_prefix.to_string_lossy().into_owned(),
+            sys_prefix.join("item").to_string_lossy().into_owned(),
+            sys_prefix.join("missing").to_string_lossy().into_owned(),
+            sys_prefix.join("link_out").to_string_lossy().into_owned(),
+        ] {
+            let v = chk(&["rm", "-r", &target]);
+            assert!(matches!(v, Verdict::Deny(_)), "{target}: {v:?}");
+        }
+
+        // Removing a child of an exact-protected dir is allowed.
+        assert!(matches!(
+            chk(&["rm", &sys_exact.join("child").to_string_lossy()]),
+            Verdict::Allow
+        ));
+
+        // User-created symlinks themselves stay allowed without trailing slash,
+        // and are denied with trailing slash (target identity matches protected dir).
+        for link in [
+            "link_home",
+            "link_repo",
+            "link_exact",
+            "link_exact_link",
+            "link_prefix",
+        ] {
+            let v = chk(&["rm", link]);
+            assert!(matches!(v, Verdict::Allow), "rm {link}: {v:?}");
+            let with_slash = format!("{link}/");
+            let v = chk(&["rm", "-r", &with_slash]);
+            assert!(matches!(v, Verdict::Deny(_)), "rm -r {with_slash}: {v:?}");
+        }
+
+        // Case-variant and NFC/NFD paths: denied iff the filesystem resolves them to the same inode.
+        for (orig, variant, check_parent) in [
+            (home.clone(), tmp.join("HOME"), false),
+            (repo.clone(), tmp.join("REPO"), false),
+            (sys_exact.clone(), tmp.join("SYS_EXACT"), false),
+            (sys_exact_link.clone(), tmp.join("SYS_EXACT_LINK"), false),
+            (sys_prefix.clone(), tmp.join("SYS_PREFIX"), false),
+            (
+                sys_prefix.join("missing"),
+                tmp.join("SYS_PREFIX/missing"),
+                true,
+            ),
+            (trash.join("missing"), tmp.join("HOME/.TRASH/missing"), true),
+            (nfc_exact.clone(), nfd_exact, false),
+            (nfc_prefix.join("missing"), nfd_prefix.join("missing"), true),
+        ] {
+            let same_id = |a: &Path, b: &Path| {
+                file_id_nofollow(a).is_some() && file_id_nofollow(a) == file_id_nofollow(b)
+            };
+            let same_fs = if check_parent {
+                match (orig.parent(), variant.parent()) {
+                    (Some(oa), Some(va)) => same_id(oa, va),
+                    _ => false,
+                }
+            } else {
+                same_id(&orig, &variant)
+            };
+            let target = variant.to_string_lossy().into_owned();
+            let v = chk(&["rm", "-r", &target]);
+            if same_fs {
+                assert!(
+                    matches!(v, Verdict::Deny(_)),
+                    "expected Deny for same-identity {target}: {v:?}"
+                );
+            } else {
+                assert!(
+                    matches!(v, Verdict::Allow),
+                    "expected Allow for distinct-identity {target}: {v:?}"
+                );
+            }
+        }
+
+        // Distinct nonexistent sibling is always allowed.
+        assert!(matches!(
+            chk(&["rm", "-r", &tmp.join("UNRELATED/missing").to_string_lossy()]),
+            Verdict::Allow
+        ));
+
+        // Alternate path to the same inode (symlink to a protected dir's parent).
+        let alias = tmp.join("alias_root");
+        std::os::unix::fs::symlink(&tmp, &alias).unwrap();
+        for target in [
+            alias.join("home").to_string_lossy().into_owned(),
+            alias
+                .join("home/.Trash/missing")
+                .to_string_lossy()
+                .into_owned(),
+            alias.join("repo").to_string_lossy().into_owned(),
+            alias.join("sys_exact").to_string_lossy().into_owned(),
+            alias
+                .join("sys_prefix/missing")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let v = chk(&["rm", "-r", &target]);
+            assert!(matches!(v, Verdict::Deny(_)), "alias {target}: {v:?}");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4971,13 +5926,23 @@ mod tests {
         let repo = tmp.join("repo");
         std::fs::create_dir_all(repo.join("-x")).unwrap();
         std::fs::write(tmp.join("outside/f"), "x").unwrap();
+        // Non-protected target behind `-x/...` is now allowed (Issue #330).
         for argv in [
             &["rm", "file", "-x/../../outside/f"][..],
             &["rm", "-f", "file", "-x/../../outside/f"][..],
             &["unlink", "file", "-x/../../outside/f"][..],
         ] {
             let v = remove_verdict(&repo, argv);
-            assert!(!matches!(v, Verdict::Allow), "{argv:?}: {v:?}");
+            assert!(matches!(v, Verdict::Allow), "{argv:?}: {v:?}");
+        }
+        // Protected target (the Git root) behind `-x/..` is still denied.
+        for argv in [
+            &["rm", "file", "-x/.."][..],
+            &["rm", "-f", "file", "-x/.."][..],
+            &["unlink", "file", "-x/.."][..],
+        ] {
+            let v = remove_verdict(&repo, argv);
+            assert!(matches!(v, Verdict::Deny(_)), "{argv:?}: {v:?}");
         }
         assert!(matches!(
             remove_verdict(&repo, &["rm", "-f", "file"]),
@@ -4987,6 +5952,280 @@ mod tests {
             remove_verdict(&repo, &["rm", "file", "-x"]),
             Verdict::Allow
         ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relative_protected_path_depends_on_cwd_and_extglob_is_runtime() {
+        let tmp = remove_layout("rel-cwd");
+        let repo = tmp.join("repo");
+        let sub = repo.join("sub");
+        let home_trash = tmp.join("home/.Trash");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&home_trash).unwrap();
+        let home = tmp.join("home");
+        // Correct cwd (`repo/sub`): `../../home/.Trash/saved` resolves to fake HOME/.Trash -> Deny
+        assert!(matches!(
+            remove_verdict_with_home(&sub, &home, &["rm", "../../home/.Trash/saved"]),
+            Verdict::Deny(_)
+        ));
+        // Wrong cwd (`repo`): same relative path does NOT resolve to fake HOME/.Trash -> Allow
+        assert!(matches!(
+            remove_verdict_with_home(&repo, &home, &["rm", "../../home/.Trash/saved"]),
+            Verdict::Allow
+        ));
+
+        // Before runtime: extglob / pattern chars produce Runtime (denied on handover)
+        for pat in [
+            "../^zz",
+            "dir/^keep",
+            "a#",
+            "(a|b)",
+            "!(x)",
+            "@(x)",
+            "<1-9>",
+        ] {
+            let p = parser::parse(&format!("rm '{pat}'")).unwrap();
+            let v = Guard::first(List::Program(&p), false).whole(&p);
+            assert!(
+                matches!(v, Verdict::Runtime(_)),
+                "expected Runtime for {pat}, got {v:?}"
+            );
+        }
+        // At runtime: literal names with `#` or `^` are allowed
+        assert!(matches!(
+            remove_verdict(&repo, &["rm", "a#1", "x^y"]),
+            Verdict::Allow
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unresolvable_home_still_allows_normal_targets_and_blocks_protected() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = remove_layout("bad-home");
+        let repo = tmp.join("repo");
+        let regular = tmp.join("not_a_dir");
+        let unreadable_home = tmp.join("unreadable_home");
+        std::fs::write(&regular, "x").unwrap();
+        std::fs::create_dir_all(&unreadable_home).unwrap();
+        std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let bad_homes = [
+            PathBuf::from("/dev/null"),
+            regular.join("sub"),
+            unreadable_home.clone(),
+        ];
+        for home in &bad_homes {
+            let v = remove_verdict_with_home(&repo, home, &["rm", "file"]);
+            assert!(
+                matches!(v, Verdict::Allow),
+                "HOME={}: rm file should be Allow, got {v:?}",
+                home.display()
+            );
+            let outside = tmp.join("outside/ok");
+            let v = remove_verdict_with_home(&repo, home, &["rm", &outside.to_string_lossy()]);
+            assert!(
+                matches!(v, Verdict::Allow),
+                "HOME={}: rm outside/ok should be Allow, got {v:?}",
+                home.display()
+            );
+            for denied in [
+                "~",
+                "~/foo",
+                &repo.to_string_lossy(),
+                "/etc/hosts",
+                &home.to_string_lossy(),
+                &home.join(".Trash/saved").to_string_lossy(),
+            ] {
+                let v = remove_verdict_with_home(&repo, home, &["rm", "-rf", denied]);
+                assert!(
+                    matches!(v, Verdict::Deny(_)),
+                    "HOME={}: rm -rf {denied} should be Deny, got {v:?}",
+                    home.display()
+                );
+            }
+        }
+
+        let _ = std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recursive_rm_checks_home_and_git_root_containment() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = remove_layout("contains");
+        let repo = tmp.join("repo");
+        let home_parent = tmp.join("users");
+        let home = home_parent.join("alice");
+        let repos = tmp.join("repos");
+        let proj = repos.join("proj");
+        let wt = tmp.join("wt_parent/wt1");
+        let unreadable_git = tmp.join("locked_git/.git");
+        let symlink_git_dir = tmp.join("sym_git");
+        let benign_dot_git = tmp.join("benign_dot_git");
+        let clean_with_sym = tmp.join("clean_with_sym");
+        let in_ws_nested = repo.join("target/checkout");
+
+        for d in [
+            &home,
+            &proj.join(".git"),
+            &wt,
+            &tmp.join("locked_git"),
+            &symlink_git_dir,
+            &benign_dot_git,
+            &clean_with_sym,
+            &in_ws_nested.join(".git"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", proj.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(&unreadable_git, "gitdir: /somewhere\n").unwrap();
+        std::fs::set_permissions(&unreadable_git, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(proj.join(".git"), symlink_git_dir.join(".git")).unwrap();
+        std::fs::write(benign_dot_git.join(".git"), "not a gitdir pointer\n").unwrap();
+        // Internal symlinks (to a repo and a loop) inside a clean directory are not followed by `rm -rf`.
+        std::os::unix::fs::symlink(&proj, clean_with_sym.join("link_proj")).unwrap();
+        std::os::unix::fs::symlink(clean_with_sym.join("lb"), clean_with_sym.join("la")).unwrap();
+        std::os::unix::fs::symlink(clean_with_sym.join("la"), clean_with_sym.join("lb")).unwrap();
+
+        let chk = |cwd: &Path, argv: &[&str]| remove_verdict_with_home(cwd, &home, argv);
+
+        // Denied: parent of HOME, parent of repos, repo outside cwd, worktree parent & root,
+        // unreadable `.git` file, symlink `.git`, and GNU-style trailing `-rf`.
+        for (cwd, argv) in [
+            (&repo, vec!["rm", "-rf", &home_parent.to_string_lossy()]),
+            (&repo, vec!["rm", "-rf", &repos.to_string_lossy()]),
+            (&repo, vec!["rm", "-R", &proj.to_string_lossy()]),
+            (
+                &repo,
+                vec![
+                    "rm",
+                    "--recursive",
+                    &tmp.join("wt_parent").to_string_lossy(),
+                ],
+            ),
+            (&repo, vec!["rm", "-rf", &wt.to_string_lossy()]),
+            (
+                &repo,
+                vec!["rm", "-rf", &tmp.join("locked_git").to_string_lossy()],
+            ),
+            (&repo, vec!["rm", "-rf", &symlink_git_dir.to_string_lossy()]),
+            (&repo, vec!["rm", &repos.to_string_lossy(), "-rf"]),
+            (
+                &tmp.join("outside"),
+                vec!["rm", "-rf", &repos.to_string_lossy()],
+            ),
+        ] {
+            let v = chk(cwd, &argv);
+            assert!(
+                matches!(v, Verdict::Deny(_)),
+                "expected Deny for {argv:?} in {}, got {v:?}",
+                cwd.display()
+            );
+        }
+
+        // Allowed: strictly inside current Git workspace (even with nested `.git`),
+        // clean directory with internal symlinks/loops, benign non-gitdir `.git` file,
+        // nonexistent directory, and non-recursive rm/rmdir/unlink.
+        for (cwd, argv) in [
+            (
+                &repo,
+                vec!["rm", "-rf", &repo.join("target").to_string_lossy()],
+            ),
+            (&repo, vec!["rm", "-rf", &clean_with_sym.to_string_lossy()]),
+            (&repo, vec!["rm", "-rf", &benign_dot_git.to_string_lossy()]),
+            (
+                &repo,
+                vec!["rm", "-rf", &tmp.join("no_such_dir").to_string_lossy()],
+            ),
+            (&repo, vec!["rm", &repos.to_string_lossy()]),
+            (&repo, vec!["rmdir", &repos.to_string_lossy()]),
+            (&repo, vec!["unlink", &repos.to_string_lossy()]),
+        ] {
+            let v = chk(cwd, &argv);
+            assert!(
+                matches!(v, Verdict::Allow),
+                "expected Allow for {argv:?} in {}, got {v:?}",
+                cwd.display()
+            );
+        }
+
+        let _ = std::fs::set_permissions(&unreadable_git, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recursive_rm_enforces_scan_limits_fail_closed() {
+        let tmp = remove_layout("scan-limits");
+        let repo = tmp.join("repo");
+        let home = tmp.join("home");
+        let target = tmp.join("outside/tree");
+        std::fs::create_dir_all(&home).unwrap();
+        // 5 dirs across depth 4, ~12 entries total, no `.git`.
+        std::fs::create_dir_all(target.join("a/b/c/d")).unwrap();
+        for i in 0..8 {
+            std::fs::write(target.join(format!("f{i}.txt")), "x").unwrap();
+        }
+
+        let run = |limits: ScanLimits| {
+            let g = Guard {
+                cwd: Some(repo.clone()),
+                runtime: true,
+                moves: Cell::new(false),
+                leaves: false,
+                input: RefCell::default(),
+                depth: 0,
+                trap: false,
+                unrun: true,
+                unverified: Cell::new(None),
+                files: RefCell::new(None),
+                files_stay: false,
+                wrapper_dir: RefCell::new(None),
+                sources: None,
+                values: Values::default(),
+            };
+            let words = [
+                Some("-rf".to_string()),
+                Some(target.to_string_lossy().into_owned()),
+            ];
+            g.remove_with_limits("rm", &words, Some(&home), DEFAULT_PROTECTED_RULES, limits)
+        };
+
+        // Generous limits -> clean tree allowed.
+        assert!(matches!(run(DEFAULT_SCAN_LIMITS), Verdict::Allow));
+        // Directory limit exceeded -> fail closed (Deny).
+        assert!(matches!(
+            run(ScanLimits {
+                max_dirs: 2,
+                max_entries: 1000,
+                max_depth: 64,
+            }),
+            Verdict::Deny(_)
+        ));
+        // Entry limit exceeded -> fail closed (Deny).
+        assert!(matches!(
+            run(ScanLimits {
+                max_dirs: 1000,
+                max_entries: 5,
+                max_depth: 64,
+            }),
+            Verdict::Deny(_)
+        ));
+        // Depth limit exceeded -> fail closed (Deny).
+        assert!(matches!(
+            run(ScanLimits {
+                max_dirs: 1000,
+                max_entries: 1000,
+                max_depth: 2,
+            }),
+            Verdict::Deny(_)
+        ));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

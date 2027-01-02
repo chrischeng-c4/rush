@@ -427,16 +427,17 @@ fn agent_command_text_keeps_its_bytes() {
 fn the_guard_sees_the_real_path() {
     let d = Dir::new("guard");
     let sandbox = common::Sandbox::new(&d.0);
+    // Point the symlink at the protected Git root so guard denies it (Issue #330).
     std::os::unix::fs::symlink(
-        std::path::Path::new(&sandbox.victim).parent().unwrap(),
+        sandbox.work.clone(),
         sandbox.work.join(format!("l{INNER_CHAR}")),
     )
     .unwrap();
     let snapshot = snapshot(&d, sandbox.stand_ins.path().as_bytes());
     for script in [
-        "rm 'l@/victim'",
-        "typeset -i q=1; rm 'l@/victim'",
-        "rm $'l\\xf4\\x8f\\xbb\\xa9/victim'",
+        "rm 'l@/.'",
+        "typeset -i q=1; rm 'l@/.'",
+        "rm $'l\\xf4\\x8f\\xbb\\xa9/.'",
     ] {
         let text = fill(script, INNER);
         for name in ["sh", "bash", "zsh"] {
@@ -487,13 +488,13 @@ fn the_guard_reads_text_that_is_not_utf8() {
     let file = |name: &str, text: &str, a: &[u8]| {
         std::fs::write(sandbox.work.join(name), fill(text, a)).unwrap();
     };
-    file("inner.sh", "env rm 'l@/victim'\n", INNER);
-    file("latin.sh", "# @\nenv rm 'plain/victim'\n", LATIN);
+    file("inner.sh", "env rm 'l@/.'\n", INNER);
+    file("latin.sh", "# @\nenv rm 'plain/..'\n", LATIN);
     let snapshot = snapshot(&d, sandbox.stand_ins.path().as_bytes());
     for script in [
         "git reset --hard # @",
-        "echo '@'; env rm plain/victim",
-        "typeset -i q=1; echo '@'; rm plain/victim",
+        "echo '@'; env rm plain/..",
+        "typeset -i q=1; echo '@'; rm plain/..",
         ". ./inner.sh; typeset -i q=1",
         ". ./latin.sh; typeset -i q=1",
         ". ./latin.sh",
@@ -613,7 +614,7 @@ fn the_trash_gets_the_file_and_the_message_names_it() {
     let trash = d.0.join("trash");
     std::fs::create_dir_all(d.0.join("w/.git")).unwrap();
     let name = format!("f{INNER_CHAR}");
-    // outside the workspace `w`: only there `rm` moves to the trash
+    // Issue #330: outside the workspace `w`, `rm` deletes directly without Trash.
     std::fs::write(d.0.join(&name), "x").unwrap();
     let mut c = base(common::RUSH, &d);
     c.current_dir(d.0.join("w"))
@@ -621,12 +622,9 @@ fn the_trash_gets_the_file_and_the_message_names_it() {
         .env("RUSH_TRASH_DIR", &trash);
     let out = run(c, br#"rm "../$1""#, &[name.as_bytes()]);
     assert_eq!(out.status.code(), Some(0), "{}", out.stderr.escape_ascii());
-    assert!(
-        has(&out.stderr, format!("trash/{name}'").as_bytes()),
-        "{}",
-        out.stderr.escape_ascii()
-    );
-    assert_eq!(std::fs::read_to_string(trash.join(&name)).unwrap(), "x");
+    assert!(!has(&out.stderr, b"trash"), "{}", out.stderr.escape_ascii());
+    assert!(!d.0.join(&name).exists());
+    assert!(!trash.join(&name).exists());
 }
 
 /// The `PATH` of the snapshot is part of the environment of the programs.

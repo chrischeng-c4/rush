@@ -164,14 +164,17 @@ impl Requests {
 #[test]
 fn an_unknown_form_is_checked() {
     let mut r = Requests::new("287-forms");
-    let victim = quote(&format!("rm -f {}", r.env.sb.victim));
+    let protected = quote(&format!(
+        "rm -f {}",
+        r.env.sb.home.join(".Trash/saved").display()
+    ));
     for parts in [
         ["sudo true; ", "", "'true'", ""],
         ["", "", "'true'", "; sudo true"],
         ["", "sudo true && ", "'true'", ""],
         ["\\builtin hash -r; ", "", "'sudo true'", ""],
         ["\\builtin hash -r; ", "", "-- 'sudo true'", ""],
-        ["\\builtin hash -r; ", "", &victim, ""],
+        ["\\builtin hash -r; ", "", &protected, ""],
         ["\\builtin hash -r; ", "", "'eval \"$X\" # rm'", ""],
         ["", "", "echo a\nsudo true", ""],
     ] {
@@ -309,7 +312,7 @@ fn a_change_of_the_directory_counts_with_a_snapshot_of_bash() {
 #[test]
 fn a_definition_of_the_snapshot_is_checked() {
     let mut r = Requests::new("287-snapshot");
-    let victim = r.env.sb.victim.clone();
+    let protected = r.env.sb.home.join(".Trash/saved").display().to_string();
     let body = "encoded () \n{ \n    sudo true\n}\n";
     let encoded = {
         let file = r.path("body");
@@ -322,7 +325,7 @@ fn a_definition_of_the_snapshot_is_checked() {
         "shopt -s expand_aliases 2>/dev/null\n\
          direct () {{\n\tsudo true\n}}\n\
          through () {{\n\tif true; then direct; fi\n}}\n\
-         fixed () {{\n\trm -f {victim}\n}}\n\
+         fixed () {{\n\trm -f {protected}\n}}\n\
          harmless () {{\n\techo rm sudo >/dev/null\n\trm -f \"$1\"\n}}\n\
          piped () {{\n\techo \"$1\" | command sh\n}}\n\
          again () {{\n\t[ -n \"$1\" ] || again x\n}}\n\
@@ -395,7 +398,7 @@ fn a_name_counts_in_any_case() {
         "env SUDO true",
         "echo $(SUDO true)",
         "command Sudo true",
-        "Rm -f \"$TARGET\"",
+        "Rm -f \"$HOME/.Trash/saved\"",
         "GIT reset --hard",
         "Git push --force origin feat",
         "BASH -c 'sudo true'",
@@ -433,9 +436,9 @@ fn a_nul_in_an_argument_hides_nothing() {
         "x=$'\\0'; git push origin ${x}+feat",
         "git push $'\\0--force' origin feat",
         "x=$'\\0'; git reset --ha${x}rd",
-        "x=$'\\0'; r${x}m -f \"$TARGET\"",
-        "$'r\\0m' -f \"$TARGET\"",
-        "x=$'\\0'; rm -f ${x}\"$TARGET\"",
+        "x=$'\\0'; r${x}m -f \"$HOME/.Trash/saved\"",
+        "$'r\\0m' -f \"$HOME/.Trash/saved\"",
+        "x=$'\\0'; rm -f ${x}\"$HOME/.Trash/saved\"",
         "x=$'\\0'; sudo${x} true",
         "x=$'\\0'; env sud${x}o true",
         "x=$'\\0'; find . -del${x}ete",
@@ -513,7 +516,7 @@ fn an_index_that_is_read_again_is_checked() {
         ": ${x:='a[$(sudo true)]'}; : $((x))",
         "echo ${x='a[$(sudo true)]'}; typeset -i y=x",
         "read 'a[$(rm -f \"$TARGET\")]' <<< 1",
-        "read 'a[$(rm -f ../outside/victim)]' <<< 1",
+        "read 'a[$(rm -f ../../.Trash/saved)]' <<< 1",
         "eval \"read 'a[\\$(sudo true)]' <<< 1\"",
         "echo $(read 'a[$(sudo true)]' <<< 1)",
     ]);
@@ -761,12 +764,13 @@ fn an_unknown_form_refuses_a_removal_that_is_not_written_out() {
     let mut r = Requests::new("287-unwritten");
     std::fs::create_dir(r.env.sb.work.join("sub")).unwrap();
     let victim = r.env.sb.victim.clone();
+    let protected = r.env.sb.home.join(".Trash/saved").display().to_string();
     for command in [
         "rm -f *.log",
         "d=s.sh; rm -f \"$d\"",
         "cd sub && rm -f s",
         "find . -name x -exec rm {} +",
-        &format!("rm -f {victim}"),
+        &format!("rm -f {protected}"),
     ] {
         let text = r.text(
             Some("zsh"),
@@ -774,6 +778,13 @@ fn an_unknown_form_refuses_a_removal_that_is_not_written_out() {
         );
         r.request(&text, None);
     }
+    // Issue #330: a literal non-protected path outside the workspace is allowed directly.
+    let outside_cmd = format!("rm -f {victim}");
+    let outside_text = r.text(
+        Some("zsh"),
+        ["\\builtin hash -r; ", "", &quote(&outside_cmd), ""],
+    );
+    r.request(&outside_text, Some(&format!("RAN rm -f {victim}\n")));
     let text = r.text(
         Some("zsh"),
         ["\\builtin hash -r; ", "", "'rm -f *.log'", ""],

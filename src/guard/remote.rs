@@ -760,33 +760,71 @@ fn command_texts(c: &Command, dir: Option<&Path>, feeds: bool, texts: &mut Vec<S
     }
 }
 
-/// The directory that `env -C`/`--chdir` among the words gives to the command:
-/// `Some(None)` if it is not literal.
-pub(super) fn env_chdir(words: Words) -> Option<Option<String>> {
-    let env = words
-        .iter()
-        .position(|w| w.as_deref().is_some_and(|w| super::base(w) == "env"))?;
-    let mut found = None;
-    let mut rest = words[env + 1..].iter();
-    while let Some(word) = rest.next() {
-        let Some(a) = word.as_deref() else { continue };
-        if a == "--chdir" {
-            found = Some(rest.next().cloned().flatten());
-        } else if let Some(dir) = a.strip_prefix("--chdir=") {
-            found = Some(Some(dir.to_string()));
-        } else if let Some(short) = a.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-            // `-u`, `-P` and `-S` take the rest of the word
-            if let Some(at) = short.find(['C', 'u', 'P', 'S']) {
-                if short[at..].starts_with('C') {
-                    let dir = &short[at + 1..];
-                    found = Some(if dir.is_empty() {
-                        rest.next().cloned().flatten()
-                    } else {
-                        Some(dir.to_string())
-                    });
+/// The sequence of directories that each `env -C`/`--chdir` among `words` changes to.
+/// Each item is one `env` invocation's effective `-C` target (`None` if not literal).
+/// Empty if no `env` in `words` changes the directory.
+pub(super) fn env_chdirs(words: Words) -> Vec<Option<String>> {
+    let mut dirs = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let Some(w) = words[i].as_deref() else {
+            i += 1;
+            continue;
+        };
+        if super::base(w) != "env" {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut found: Option<Option<String>> = None;
+        while let Some(word) = words.get(i) {
+            let Some(a) = word.as_deref() else {
+                // Unknown word before the wrapped program could be `-C` or `--chdir=...`.
+                found = Some(None);
+                i += 1;
+                continue;
+            };
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            if !a.starts_with('-') || a == "-" {
+                if super::is_assignment(a) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            i += 1;
+            if a == "--chdir" {
+                found = Some(words.get(i).cloned().flatten());
+                i += 1;
+            } else if let Some(dir) = a.strip_prefix("--chdir=") {
+                found = Some(Some(dir.to_string()));
+            } else if matches!(a, "--unset" | "--argv0" | "--split-string") {
+                i += 1;
+            } else if !a.starts_with("--") {
+                let short = &a[1..];
+                // `-C`, `-u`, `-P`, `-S`, `-a` take the rest of the word or the next word.
+                if let Some(at) = short.find(['C', 'u', 'P', 'S', 'a']) {
+                    let rest = &short[at + 1..];
+                    if short.as_bytes()[at] == b'C' {
+                        found = Some(if rest.is_empty() {
+                            let val = words.get(i).cloned().flatten();
+                            i += 1;
+                            val
+                        } else {
+                            Some(rest.to_string())
+                        });
+                    } else if rest.is_empty() {
+                        i += 1;
+                    }
                 }
             }
         }
+        if let Some(dir) = found {
+            dirs.push(dir);
+        }
     }
-    found
+    dirs
 }

@@ -319,7 +319,7 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 ### 和 zsh 的結果
 
-預設比對 stdout、stderr、結束狀態、工作目錄和副作用。唯一刻意改變刪除效果的例外是 [agent guard 的垃圾桶規則](#guard)。若無法確認相容，先確認 guard 允許回退，再把呼叫交給原 shell。詳見 [011](docs/issues/011-agent-mode-differs-from-zsh.md)。
+預設比對 stdout、stderr、結束狀態、工作目錄和副作用。維護者於 2026-12-31 決定移除 [agent guard 的垃圾桶規則](#guard)（[#330](https://github.com/chrischeng-c4/rush/issues/330)），`rm`、`rmdir`、`unlink` 與 zsh 一樣直接刪除。若無法確認相容，先確認 guard 允許回退，再把呼叫交給原 shell。詳見 [011](docs/issues/011-agent-mode-differs-from-zsh.md)。
 
 - glob 沒有符合：外部指令只有那一個指令失敗（狀態 1），後面照常執行；builtin、function 與 `exec` 停掉整串。
 - 預設由 Rush 產生的 zsh 錯誤保留 `(eval):N:` 等原始位置資訊。
@@ -346,16 +346,17 @@ Rush 支援 Claude 透過 `shopt` 或 `setopt` 設定選項的常見包裝，範
 
 ### Guard
 
-**垃圾桶保護有適用範圍。** Rush 在 agent guard 下直接執行 `rm` 時，若目標在目前 Git 工作區外，或目前目錄不屬於 Git 工作區，預設移到 `$HOME/.Trash`。同一規則也涵蓋 `rmdir` 和 `unlink`。判斷位置時，最後一層若是 symlink，看的是連結本身所在的位置（結尾有 `/` 時才看連結指向的位置）；第一個運算元之後以 `-` 開頭的字，和 BSD `rm` 一樣當成路徑。移動成功會在 stderr 顯示去向。同名檔案會另取名稱。可用 `RUSH_TRASH_DIR` 指定垃圾桶，`RUSH_GUARD_TRASH=0` 則改為拒絕這類操作。
+**直接刪除（已移除垃圾桶規則）。** 維護者於 2026-12-31 決定（[#330](https://github.com/chrischeng-c4/rush/issues/330)），agent guard 下的 `rm`、`rmdir`、`unlink` 不再移到垃圾桶，也不再輸出 `rush: trash: moved …`，效果、stdout、stderr 與結束狀態都和 zsh 執行系統工具相同。原因：垃圾桶不釋放磁碟空間且持續造成困擾。已知代價：agent 刪錯的檔案無法從垃圾桶救回。環境變數 `RUSH_TRASH_DIR` 與 `RUSH_GUARD_TRASH` 已移除、不再有作用。維護者於 2027-01-01 另決定拒絕遞迴刪除包含家目錄或 Git 專案根目錄的資料夾（例如 `rm -rf ~/Repos`；放有 clone 的暫存資料夾也會被擋），而目前工作區「裡面」的子資料夾即使含有其他 Git 根目錄（如建置工具下載的原始碼、submodule）仍維持放行，已知代價是工作區內未推送的獨立 clone 會直接刪除而無法救回；詳見 [039](docs/issues/039-guard-delete-contains-protected.md)。
 
 | 執行範圍 | 目前行為 |
 |---|---|
-| agent 直接刪除，所有目標都在 Git 工作區內且允許刪除 | 沿用一般刪除語意，檔案可能永久移除。 |
-| agent 直接刪除，同一條指令混合工作區內外的可移動目標 | 一次判斷整組參數，整組走垃圾桶處理。 |
-| agent 嘗試刪除受保護的目標，例如 Git 根目錄本身、家目錄本身或垃圾桶內容 | guard 拒絕，狀態 126。 |
-| `git rm` 和 `git rm --cached` | 原生 Git 處理 index。通常 `git rm` 也移除工作區檔案，`--cached` 只取消追蹤。兩者均不經 Rush 垃圾桶。 |
-| 用 `source` 或 `.` 執行的檔案，路徑直接寫出 | 和直接輸入相同，工作區外的檔案移到垃圾桶。命令必須由其他 shell 執行時，guard 拒絕，狀態 126。例外見 [030](docs/issues/030-guard-sourced-files.md)。 |
-| 一般 `rush -c`、互動 REPL 或已交由其他 shell 執行 | 不能依賴 Rush 的垃圾桶保護。 |
+| agent 直接刪除，目標不在拒絕清單內（含工作區外或非 Git 目錄，以及目前工作區內含其他 Git 根目錄的子資料夾） | 與 zsh 執行系統 `/bin/rm`、`/bin/rmdir`、`/bin/unlink` 相同，直接刪除，檔案永久移除。 |
+| agent 嘗試刪除受保護的目標，例如 Git 專案根目錄本身、家目錄本身、包含家目錄或 Git 專案根目錄的資料夾（如 `~/Repos`）、系統路徑、`.` 與 `..` 或 `~/.Trash` 內容 | guard 拒絕，狀態 126。 |
+| 交給其他 shell 執行，目標直接寫出且不在拒絕清單內 | 允許交給該 shell 執行。 |
+| 交給其他 shell 執行，目標要到執行時才知道（變數、命令替換、glob 等） | guard 拒絕，狀態 126，因為無法檢查是否為受保護的目標。 |
+| `git rm` 和 `git rm --cached` | 原生 Git 處理 index。通常 `git rm` 也移除工作區檔案，`--cached` 只取消追蹤。 |
+| 用 `source` 或 `.` 執行的檔案，路徑直接寫出 | 和直接輸入相同，受保護目標拒絕，其餘直接刪除。命令必須由其他 shell 執行且目標執行時才知道時，guard 拒絕，狀態 126。例外見 [030](docs/issues/030-guard-sourced-files.md)。 |
+| 一般 `rush -c` 或互動 REPL | 不啟用 guard，直接刪除。 |
 
 [Guard](src/guard.rs) 會在執行前檢查語法樹和字面參數。Rush 接手執行時，還會檢查展開後的參數，例如 `rm "$file"`。受限制的間接刪除、`find -delete`、`sudo`、`git reset --hard` 等操作會被拒絕。`coproc`、`repeat N`、`time` 等保留字後面的命令用同樣的規則判斷，見 [032](docs/issues/032-guard-reserved-words.md)。`trap` 的動作、`emulate -c` 的字串與管線後面區塊裡的 shell 也會檢查，`trap 'rm -rf "$tmp"' EXIT` 不受影響。用 here-document 或 `<<<` 交給 shell 的內容和 `sh -c` 的字串相同，見 [033](docs/issues/033-guard-later-commands.md)。命令名稱或參數來自 `${NAME:-…}` 的預設值，或同一段命令裡指派的變數時，也會用那個值判斷，見 [035](docs/issues/035-guard-variables.md)。Guard 無法檢查任意腳本或其他程式內部的行為。
 
@@ -393,7 +394,7 @@ guard 無法精確檢查的命令（語法 rush 不支援，或命令名稱執�
 
 比對文字時會一併考慮 shell 對引號與跳脫的處理。命令名稱是萬用字元或大括號樣式、而命令要交給原 shell 時，同樣拒絕。這是盡力而為的檢查，不是沙箱。
 
-[Claude Code 2.1.348 的無目標自測](docs/issues/020-claude-prefix-fallbacks.md)與真正的刪除分開執行。已辨識的自測只執行一次。`$(rm ...)` 也會遵守垃圾桶判斷。未知包裝、外部程式與腳本仍須分別確認。
+[Claude Code 2.1.348 的無目標自測](docs/issues/020-claude-prefix-fallbacks.md)與真正的刪除分開執行。已辨識的自測只執行一次。`$(rm ...)` 也會遵守 guard 判斷（已移除垃圾桶，不再改為移到垃圾桶）。未知包裝、外部程式與腳本仍須分別確認。
 
 ### 驗證
 

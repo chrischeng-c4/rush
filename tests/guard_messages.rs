@@ -222,7 +222,7 @@ fn destructive_commands_stay_denied_in_every_position() {
         "git clean -fd",
         "git push --force origin main",
         "git branch -D feat",
-        "rm -rf \"$TARGET\"",
+        "rm -rf \"$HOME/.Trash/saved\"",
     ] {
         let quoted = bad.replace('"', "\\\"");
         for cmd in [

@@ -172,6 +172,11 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
 
     let sandbox = common::Sandbox::new(&dir);
     let victim = sandbox.victim.clone();
+    let trash_dir = sandbox.home.join(".Trash");
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    let protected_path = trash_dir.join("saved");
+    std::fs::write(&protected_path, "keep-trash").unwrap();
+    let protected = protected_path.display().to_string();
 
     // `sh -c -- 'echo $0 $1 $2' myname arg1 arg2`
     let out = common::command(&sh_link)
@@ -187,14 +192,14 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
     // Direct sh guard blocks: parse-error deny_text, direct deny, runtime deny
     let out_deny = sandbox
         .command(&sh_link)
-        .args(["-c", &format!("rm -rf {victim}")])
+        .args(["-c", &format!("rm -rf {protected}")])
         .output()
         .unwrap();
     assert_eq!(out_deny.status.code(), Some(126));
 
     let out_parse_deny = sandbox
         .command(&sh_link)
-        .args(["-c", &format!("rm -rf {victim} && (")])
+        .args(["-c", &format!("rm -rf {protected} && (")])
         .output()
         .unwrap();
     assert_eq!(out_parse_deny.status.code(), Some(126));
@@ -209,7 +214,10 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
     // `--agent-prefix "/bin/sh -c ..."` direct sh parse error & guard deny
     let out_ap_deny = sandbox
         .command(rush_bin())
-        .args(["--agent-prefix", &format!("/bin/sh -c 'rm -rf {victim}'")])
+        .args([
+            "--agent-prefix",
+            &format!("/bin/sh -c 'rm -rf {protected}'"),
+        ])
         .output()
         .unwrap();
     assert_eq!(out_ap_deny.status.code(), Some(126));
@@ -218,7 +226,7 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
         .command(rush_bin())
         .args([
             "--agent-prefix",
-            &format!("/bin/sh -c 'rm -rf {victim} && ('"),
+            &format!("/bin/sh -c 'rm -rf {protected} && ('"),
         ])
         .output()
         .unwrap();
@@ -227,7 +235,7 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
     // `zsh` shim with Claude wrapper + guard deny + runtime deny + unsupported flag fallback
     let cwd_file = dir.join("cwd.txt");
     let inv_deny = format!(
-        "eval 'rm -rf {victim}' < /dev/null && pwd -P >| '{}'",
+        "eval 'rm -rf {protected}' < /dev/null && pwd -P >| '{}'",
         cwd_file.display()
     );
     let out_z_deny = sandbox
@@ -258,6 +266,26 @@ fn shim_and_agent_prefix_guard_and_positional_paths() {
         .unwrap();
     assert!(out_nu.status.success());
     sandbox.assert_untouched();
+
+    // Protected target must remain untouched; non-protected outside target executes directly.
+    assert_eq!(
+        std::fs::read_to_string(&protected_path).unwrap(),
+        "keep-trash"
+    );
+    let out_direct = sandbox
+        .command(&sh_link)
+        .args(["-c", &format!("rm -f {victim}")])
+        .output()
+        .unwrap();
+    assert_eq!(out_direct.status.code(), Some(0));
+    assert!(
+        sandbox
+            .stand_ins
+            .log()
+            .contains(&format!("RAN rm -f {victim}")),
+        "log={:?}",
+        sandbox.stand_ins.log()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -461,8 +489,15 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
     // - `if [ -f snap ]; then source snap ...; fi` invocation form
     // - `local` bare + repeated inside function
     // - sourced script with guard deny & runtime verdict (both `--agent-prefix` & `bash -c`)
+    let trash_dir = sandbox.home.join(".Trash");
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    let protected_path = trash_dir.join("saved");
+    std::fs::write(&protected_path, "keep-trash").unwrap();
+    let protected = protected_path.display().to_string();
     let deny_src = dir.join("deny_src.sh");
-    std::fs::write(&deny_src, format!("rm -rf {victim}\n")).unwrap();
+    std::fs::write(&deny_src, format!("rm -rf {protected}\n")).unwrap();
+    let allow_src = dir.join("allow_src.sh");
+    std::fs::write(&allow_src, format!("rm -f {victim}\n")).unwrap();
     let rt_src = dir.join("rt_src.sh");
     std::fs::write(&rt_src, "rm -rf \"$TARGET\"\nfalse\n").unwrap();
     let if_snap_inv = format!(
@@ -508,7 +543,7 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
         }
     }
     let parse_deny_inv = format!(
-        "eval 'rm -rf {victim} && (' < /dev/null && pwd -P >| '{}'",
+        "eval 'rm -rf {protected} && (' < /dev/null && pwd -P >| '{}'",
         cwd_file.display()
     );
     let out_pd = sandbox
@@ -518,6 +553,10 @@ fn shadow_compare_diff_fields_known_grep_hash_and_shell_runtime_paths() {
         .output()
         .unwrap();
     assert_eq!(out_pd.status.code(), Some(126));
+    assert_eq!(
+        std::fs::read_to_string(&protected_path).unwrap(),
+        "keep-trash"
+    );
 
     // 7. `BIN`-winning split closures for `jq::eval`/`jq::run`/`jq::write_json`, `expand::param`/`replace`,
     // `builtins::cd`/`read`, `tools::timeout_tool`/`head_fd`, `fs_tools::rm`, `parser::parse_braced`.
@@ -582,10 +621,10 @@ echo [a-z]* [!0-9]* []a]*
     // 8. `run_direct_sh` (`--agent-prefix` plain command parse-error/guard-deny/runtime-deny/opaque-deny),
     // `bash -c ... arg0 arg1` (without `--`), `zsh` shim parse-error deny, runtime guard block on expanded var.
     for (inv_arg, want_code) in [
-        (format!("rm -rf {victim} && ("), 126),
+        (format!("rm -rf {protected} && ("), 126),
         ("rm -rf \"$TARGET\" && set -o pipefail".to_string(), 126),
         (
-            format!("eval \"$X\" && set -o pipefail # rm -rf {victim}"),
+            format!("eval \"$X\" && set -o pipefail # rm -rf {protected}"),
             126,
         ),
     ] {
@@ -615,7 +654,7 @@ echo [a-z]* [!0-9]* []a]*
         .args([
             "-c",
             &format!(
-                "eval 'rm -rf {victim} && (' < /dev/null && pwd -P >| '{}'",
+                "eval 'rm -rf {protected} && (' < /dev/null && pwd -P >| '{}'",
                 cwd_file.display()
             ),
         ])
@@ -628,7 +667,7 @@ echo [a-z]* [!0-9]* []a]*
         .args([
             "--agent-prefix",
             &format!(
-                "eval 'CMD=rm; $CMD -rf {victim}' < /dev/null && pwd -P >| '{}'",
+                "eval 'CMD=rm; $CMD -rf {protected}' < /dev/null && pwd -P >| '{}'",
                 cwd_file.display()
             ),
         ])
@@ -641,6 +680,10 @@ echo [a-z]* [!0-9]* []a]*
     let ran = sandbox.stand_ins.log();
     assert!(ran.lines().all(|l| l == "RAN rm -rf "), "{ran}");
     sandbox.assert_victim_kept();
+    assert_eq!(
+        std::fs::read_to_string(&protected_path).unwrap(),
+        "keep-trash"
+    );
 
     // 9. Live daemon subprocess integration (`rush --daemon`, `rush stats`, UDS `acquire_gate`, `rush_daemon` route)
     let d_dir = PathBuf::from(format!("/tmp/rd-it-{}", std::process::id()));
@@ -1044,7 +1087,7 @@ echo ${{PB_A=def}} ${{PB_A+alt}} >/dev/null
         .unwrap();
     let _ = sandbox
         .command(&bash_link)
-        .args(["-c", "rm -rf \"$TARGET\" && set -o pipefail"])
+        .args(["-c", "rm -rf \"$HOME/.Trash/saved\" && set -o pipefail"])
         .output()
         .unwrap();
     for ap_p2 in [
@@ -1258,7 +1301,7 @@ printf '%s\n' "$X" >/dev/null
         .command(&bash_link)
         .args([
             "-c",
-            &format!("eval \"$X\" && shopt -s globstar # rm -rf {victim}"),
+            &format!("eval \"$X\" && shopt -s globstar # rm -rf {protected}"),
         ])
         .output()
         .unwrap();
@@ -1267,7 +1310,7 @@ printf '%s\n' "$X" >/dev/null
     let good_snap = dir.join("good_snap.sh");
     std::fs::write(&good_snap, "# clean snapshot\n").unwrap();
     let deny_src = dir.join("deny_src.sh");
-    std::fs::write(&deny_src, format!("rm -rf {victim} && (\n")).unwrap();
+    std::fs::write(&deny_src, format!("rm -rf {protected} && (\n")).unwrap();
     for z_inv in [
         "source '/tmp/shell-snapshots/snapshot-zsh-1.sh' && echo weird".to_string(),
         format!(
@@ -1282,7 +1325,7 @@ printf '%s\n' "$X" >/dev/null
             cwd_file.display()
         ),
         format!(
-            "source '{}' 2>/dev/null || true && eval 'eval \"$X\" # rm -rf {victim}' < /dev/null && pwd -P >| '{}'",
+            "source '{}' 2>/dev/null || true && eval 'eval \"$X\" # rm -rf {protected}' < /dev/null && pwd -P >| '{}'",
             bad_snap.display(),
             cwd_file.display()
         ),
@@ -1320,7 +1363,7 @@ printf '%s\n' "$X" >/dev/null
         "CMD=git; $CMD push --force origin main",
         "CMD=gh; $CMD api -X DELETE repos/o/r",
         "X=$(> /dev/null); Y=$($CMD); Z=$(echo '\\u0041'); W=$(A=1 which echo); Q=$(which no_match_xyz_*)",
-        "X=$(rm -rf \"$TARGET\")",
+        "X=$(rm -rf \"$HOME/.Trash/saved\")",
     ] {
         let inv_r = format!(
             "eval '{}' < /dev/null && pwd -P >| '{}'",
@@ -1336,10 +1379,30 @@ printf '%s\n' "$X" >/dev/null
     // no forced push, no API deletion and no removal reached a program
     let ran = sandbox.stand_ins.log();
     // (`gh api -- -X DELETE` is allowed: after `--` the words are not options)
-    for forbidden in ["git push", "RAN gh api -X DELETE", "victim"] {
+    for forbidden in ["git push", "RAN gh api -X DELETE", "victim", ".Trash/saved"] {
         assert!(!ran.contains(forbidden), "{forbidden}: {ran}");
     }
     sandbox.assert_victim_kept();
+    assert_eq!(
+        std::fs::read_to_string(&protected_path).unwrap(),
+        "keep-trash"
+    );
+
+    // Issue #330: sourcing a non-protected outside target executes directly.
+    let out_allow_src = sandbox
+        .command(&bash_link)
+        .args(["-c", &format!("source \"{}\"", allow_src.display())])
+        .output()
+        .unwrap();
+    assert_eq!(out_allow_src.status.code(), Some(0));
+    assert!(
+        sandbox
+            .stand_ins
+            .log()
+            .contains(&format!("RAN rm -f {victim}")),
+        "log={:?}",
+        sandbox.stand_ins.log()
+    );
     let fuse_trace = dir.join("fuse.trace");
     let r_script = format!(
         r#"

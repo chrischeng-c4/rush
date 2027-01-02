@@ -178,7 +178,7 @@ fn the_other_rules_are_the_same() {
         "diskutil list; sudo true",
         "diskutil list && dd if=/dev/zero of=rush-no-such-disk",
         "diskutil list; mkfs.ext4 rush-no-such-disk",
-        "diskutil list; rm -rf ../../outside",
+        "diskutil list; rm -rf ../../.Trash/saved",
         "diskutil list; git reset --hard",
     ]);
     // where only the text can be judged, `diskutil` in it is enough

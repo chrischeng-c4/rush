@@ -123,16 +123,16 @@ fn removal_after_a_reserved_word() {
     env.denied(&[
         "repeat 1 rm -f \"$TARGET\"",
         "repeat 1 { rm -f \"$TARGET\" }",
-        "coproc rm -f ../outside/victim",
-        "time { rm -f ../outside/victim }",
-        "{ true } always { rm -f ../outside/victim; }",
+        "coproc rm -f ../../.Trash/saved",
+        "time { rm -f ../../.Trash/saved }",
+        "{ true } always { rm -f ../../.Trash/saved; }",
         "repeat 1 cd ../outside; rm -f victim; autoload x",
         "{ true } always { cd ../outside; }; rm -f victim; autoload x",
     ]);
-    // the Trash is only for what rush runs itself: zsh runs these
+    // Variable targets handed over to zsh stay denied (Issue #330).
     for entry in ["agent", "zsh"] {
         let mut c = env.sb.command(RUSH);
-        let script = format!("repeat 1 rm -f {}", env.sb.victim);
+        let script = "repeat 1 rm -f \"$TARGET\"".to_string();
         if entry == "agent" {
             let snapshot = env.fx.dir.join("shell-snapshots/snapshot-zsh-1-r.sh");
             let cwd = env.fx.dir.join("cwd-out");
@@ -141,9 +141,7 @@ fn removal_after_a_reserved_word() {
         } else {
             c.arg0(entry).args(["-c", &script]);
         }
-        c.env("SHELL", "/bin/zsh")
-            .env("RUSH_GUARD_TRASH", "1")
-            .env("RUSH_TRASH_DIR", env.fx.dir.join("trash"));
+        c.env("SHELL", "/bin/zsh");
         let seen = Env::output(c);
         assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
         env.sb.assert_untouched();

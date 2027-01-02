@@ -2924,23 +2924,8 @@ impl Shell {
         // Issue 003b: Always enforce guard on the expanded argv before executing any
         // builtin, wrapper, in-process tool, or external program.
         if self.opts.guard {
-            match crate::guard::check_argv(&argv) {
-                crate::guard::ArgvAction::Deny(reason) => {
-                    crate::agent::blocked_at_run(&reason);
-                }
-                crate::guard::ArgvAction::Trash => {
-                    let save = mode != Mode::Exec;
-                    let saved = match self.apply_redirs(&sc.redirs, save)? {
-                        Some(s) => s,
-                        None => return Ok(Launch::Done(1)),
-                    };
-                    let mut io = crate::sys::Io::fd();
-                    let st = crate::fs_tools::trash_rm(&argv, &mut io);
-                    io.flush();
-                    self.restore(saved);
-                    return Ok(Launch::Done(st));
-                }
-                crate::guard::ArgvAction::Allow => {}
+            if let crate::guard::ArgvAction::Deny(reason) = crate::guard::check_argv(&argv) {
+                crate::agent::blocked_at_run(&reason);
             }
         }
         let save = mode != Mode::Exec;

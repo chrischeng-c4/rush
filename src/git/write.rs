@@ -2872,13 +2872,12 @@ mod tests {
         let tmp = OwnedTempDir::new("rush-paused-hooks");
         let home = tmp.0.join("h");
         let xdg = tmp.0.join("x");
-        let trash = tmp.0.join("t");
         let daemon = tmp.0.join("d");
         let tmpdir = tmp.0.join("tmp");
         let repo_dir = tmp.0.join("repo");
         let wt_dir = tmp.0.join("wt");
         let no_hooks = tmp.0.join("no-hooks");
-        for d in [&home, &xdg, &trash, &daemon, &tmpdir, &repo_dir] {
+        for d in [&home, &xdg, &daemon, &tmpdir, &repo_dir] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2894,7 +2893,6 @@ mod tests {
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", &xdg)
                 .env("TMPDIR", &tmpdir)
-                .env("RUSH_TRASH_DIR", &trash)
                 .env("RUSH_DAEMON_DIR", &daemon)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")

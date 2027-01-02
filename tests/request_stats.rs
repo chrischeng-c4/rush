@@ -41,9 +41,17 @@ impl Fixture {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(format!("/tmp/rrs-{}-{n}", std::process::id()));
-        for dir in ["d", "state", "shims", "work/.git", "outside/empty"] {
+        for dir in [
+            "d",
+            "state",
+            "shims",
+            "work/.git",
+            "outside/empty",
+            ".Trash/empty",
+        ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
+        fs::write(root.join(".Trash/saved"), "keep-trash").unwrap();
         for dir in ["d", "state"] {
             fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -82,7 +90,7 @@ impl Fixture {
             // the guard denies a target outside the workspace
             .env("RUSH_GUARD_TRASH", "0")
             .env("RUSH_TRASH_DIR", self.path("trash"))
-            .env("TARGET", self.path("outside/empty"))
+            .env("TARGET", self.path(".Trash/empty"))
             .envs(more.iter().copied())
             .stdin(Stdio::null())
             .output()
@@ -137,6 +145,11 @@ impl Fixture {
     fn assert_untouched(&self) {
         self.stand_ins.assert_not_run();
         assert!(self.root.join("outside/empty").is_dir());
+        assert!(self.root.join(".Trash/empty").is_dir());
+        assert_eq!(
+            fs::read_to_string(self.root.join(".Trash/saved")).unwrap(),
+            "keep-trash"
+        );
     }
 }
 
@@ -397,8 +410,8 @@ fn a_request_is_counted_once_and_kept() {
 fn a_blocked_command_is_one_request() {
     let f = Fixture::new();
     let daemon = f.start();
-    // denied before it runs
-    let out = f.prefix(&format!("rmdir {}", f.path("outside/empty")));
+    // denied before it runs (protected directory inside fake HOME/.Trash)
+    let out = f.prefix(&format!("rmdir {}", f.path(".Trash/empty")));
     assert_eq!(out.status.code(), Some(126), "{out:?}");
     wait_requests(&f, "total=1 blocked=1");
     // denied when it runs
@@ -411,7 +424,23 @@ fn a_blocked_command_is_one_request() {
     assert_eq!(out.stdout, b"a\n", "{out:?}");
     wait_requests(&f, "total=3 rush_inproc=1 blocked=2");
     assert_eq!(field(&f.stats(&["--json"]), "blocked_calls"), before + 1.0);
+    // unlink on a protected target is also denied
+    let out = f.prefix(&format!("unlink {}", f.path(".Trash/saved")));
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    wait_requests(&f, "total=4 rush_inproc=1 blocked=3");
     f.assert_untouched();
+
+    // Issue #330: non-protected directory outside the workspace executes directly.
+    let outside_empty = f.path("outside/empty");
+    let out = f.prefix(&format!("rmdir {outside_empty}"));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        f.stand_ins
+            .log()
+            .contains(&format!("RAN rmdir {outside_empty}")),
+        "log={:?}",
+        f.stand_ins.log()
+    );
     daemon.stop();
 }
 

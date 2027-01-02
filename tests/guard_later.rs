@@ -146,7 +146,9 @@ fn command_string_after_other_options() {
 /// stand-ins, so what these would run is a removal in the temporary directory.
 #[test]
 fn letters_that_look_like_a_long_option() {
-    let command = "rm -f ../outside/victim";
+    // Issue #330: target the fake HOME/.Trash/saved via relative path `../../.Trash/saved`
+    // (HOME is `dir`, cwd is `dir/sandbox/work`; off by one level would NOT match HOME/.Trash).
+    let command = "rm -f ../../.Trash/saved";
     let scripts: Vec<String> = [
         "bash +e -rcfile 'CMD'",
         "sh +x -rcfile 'CMD'",
@@ -316,17 +318,17 @@ fn action_of_a_trap() {
         "trap 'trap \"sudo true\" EXIT' INT; typeset -i q=1",
         "trap '{sudo,true}' EXIT; typeset -i q=1",
         "trap '{git,reset,--hard}' EXIT; typeset -i q=1",
-        "trap '{rm,-rf,../outside/victim}' EXIT; typeset -i q=1",
+        "trap '{rm,-rf,../../.Trash/saved}' EXIT; typeset -i q=1",
         "trap $\"sudo true\" EXIT; typeset -i q=1",
         "trap '. ./s.sh' EXIT; typeset -i q=1",
         "f() { trap 'sudo true' EXIT; }; f; typeset -i q=1",
         "(trap 'sudo true' EXIT); typeset -i q=1",
         "echo $(trap 'sudo true' EXIT); typeset -i q=1",
         "sh -c \"trap 'sudo true' EXIT\"",
-        // a target that is written out, and one that is not beside it
-        "trap 'rm -rf ../outside/victim' EXIT; typeset -i q=1",
-        "trap 'rm -rf \"$TARGET\" ../outside/victim' EXIT; typeset -i q=1",
-        "trap 'rm -rf ../outside/victim \"$TARGET\"' EXIT; typeset -i q=1",
+        // a protected target that is written out, and one that is not beside it
+        "trap 'rm -rf ../../.Trash/saved' EXIT; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" ../../.Trash/saved' EXIT; typeset -i q=1",
+        "trap 'rm -rf ../../.Trash/saved \"$TARGET\"' EXIT; typeset -i q=1",
         // rush runs it: before the commands in front of it, not after them
         "echo first > first; trap 'sudo true' EXIT",
     ]);
@@ -468,35 +470,33 @@ fn trap_without_a_guarded_command() {
 /// As without the trap: to the Trash when rush runs it, and not at all when it cannot.
 #[test]
 fn trap_with_a_target_outside_the_workspace() {
-    let env = Env::new("later-trap-trash");
+    let env = Env::new("later-trap-direct");
     let trash = env.fx.dir.join("trash");
     std::fs::create_dir_all(&trash).unwrap();
-    for (n, action) in ["rm -f ../outside/victim", "rm -f \"$TARGET\""]
-        .iter()
-        .enumerate()
-    {
+    for action in ["rm -f ../outside/victim", "rm -f \"$TARGET\""] {
         for entry in ["zsh", "bash", "sh"] {
             std::fs::write(&env.sb.victim, "keep").unwrap();
             let run = |rest: &str| {
                 let mut c = env.sb.command(RUSH);
                 c.arg0(entry)
-                    .args(["-c", &format!("trap '{action}' EXIT; {rest}")])
-                    .env("RUSH_GUARD_TRASH", "1")
-                    .env("RUSH_TRASH_DIR", &trash);
+                    .args(["-c", &format!("trap '{action}' EXIT; {rest}")]);
                 Env::output(c)
             };
-            if n == 0 {
-                let seen = run("typeset -i q=1");
-                assert_eq!(seen.code, Some(126), "{entry}: {action}: {}", seen.stderr);
-                env.sb.assert_untouched();
-            }
-            let before = std::fs::read_dir(&trash).unwrap().count();
+            // Issue #330: non-protected targets in `trap` run directly via stand-in `rm` (no trash).
             let seen = run("true");
             assert_eq!(seen.code, Some(0), "{entry}: {action}: {}", seen.stderr);
-            assert!(!std::path::Path::new(&env.sb.victim).exists());
-            assert_eq!(std::fs::read_dir(&trash).unwrap().count(), before + 1);
-            env.sb.stand_ins.assert_not_run();
+            assert!(!seen.stderr.contains("trash"), "{entry}: {}", seen.stderr);
+            assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+            let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
         }
+    }
+    // Protected target in `trap` handed over to another shell is still denied (126).
+    for entry in ["zsh", "bash", "sh"] {
+        let mut c = env.sb.command(RUSH);
+        c.arg0(entry)
+            .args(["-c", "trap 'rm -f ../../.Trash/saved' EXIT; typeset -i q=1"]);
+        let seen = Env::output(c);
+        assert_eq!(seen.code, Some(126), "{entry}: {}", seen.stderr);
     }
 }
 
@@ -562,4 +562,206 @@ fn names_that_xargs_adds_are_not_a_reason_to_deny() {
             ("echo a.txt | xargs git add", "RAN git add a.txt\n"),
         ],
     );
+}
+
+/// Outside a Git workspace, a `trap` with an unknown removal target (alone or mixed
+/// with a literal target) must remain `Runtime`: denied when handed over to another
+/// shell or inside `sh -c`, while rush itself can still run it and check at runtime.
+#[test]
+fn trap_unknown_target_outside_git_denies_on_handover() {
+    let env = Env::new("later-trap-nongit");
+    let non_git = env.fx.dir.join("sandbox/outside");
+    assert!(!non_git.join(".git").exists());
+
+    let run_in = |dir: &std::path::Path, entry: &str, script: &str| {
+        let mut c = env.sb.command(RUSH);
+        c.current_dir(dir);
+        if entry == "agent" {
+            let snapshot = env.fx.dir.join("shell-snapshots/snapshot-zsh-1-r.sh");
+            c.arg("--agent-prefix").arg(common::zsh::invocation(
+                &snapshot,
+                script,
+                &env.fx.dir.join("cwd-out"),
+            ));
+        } else {
+            c.arg0(entry).args(["-c", script]);
+        }
+        c.env("SHELL", "/bin/zsh");
+        let seen = Env::output(c);
+        let log = env.sb.stand_ins.log();
+        let _ = std::fs::remove_file(env.sb.stand_ins.dir().join("ran.log"));
+        (seen, log)
+    };
+
+    // Outside a Git repo: handing over to another shell or `sh -c` must deny unknown
+    // and mixed (unknown + literal) targets in `trap`.
+    let must_deny = [
+        "trap 'rm -rf \"$TARGET\"' EXIT; typeset -i q=1",
+        "trap 'rm -rf $TARGET' EXIT; typeset -i q=1",
+        "trap 'rm -f *.tmp' EXIT; typeset -i q=1",
+        "trap 'rm -f old' EXIT; cd ..; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" safe.txt' EXIT; typeset -i q=1",
+        "trap 'rm -rf safe.txt \"$TARGET\"' EXIT; typeset -i q=1",
+        "trap 'rm -rf safe.txt *.tmp' EXIT; typeset -i q=1",
+        "trap 'rm -rf \"$TARGET\" ../../.Trash/saved' EXIT; typeset -i q=1",
+        "trap 'rm -rf ../../.Trash/saved \"$TARGET\"' EXIT; typeset -i q=1",
+        "sh -c 'trap \"rm -rf \\\"\\$TARGET\\\"\" EXIT; true'",
+        "sh -c 'trap \"rm -rf safe.txt \\\"\\$TARGET\\\"\" EXIT; true'",
+        // Protected literal mixed with unknown is denied even when rush could run it.
+        "trap 'rm -rf \"$TARGET\" ../../.Trash/saved' EXIT; true",
+    ];
+    for script in must_deny {
+        for entry in ["agent", "zsh", "bash", "sh"] {
+            let (seen, log) = run_in(&non_git, entry, script);
+            assert_eq!(
+                seen.code,
+                Some(126),
+                "non-git {entry}: {script}: {:?} ran {log:?}",
+                seen.stderr
+            );
+            assert!(
+                seen.stderr.starts_with("rush: guard: not run: "),
+                "non-git {entry}: {script}: {:?}",
+                seen.stderr
+            );
+            assert!(log.is_empty(), "non-git {entry}: {script}: ran {log:?}");
+        }
+    }
+
+    // Outside a Git repo: rush itself still runs unknown/mixed traps (checking at runtime),
+    // and pure literal non-protected targets still work on handover.
+    let rm = format!("RAN rm -rf {}\n", env.sb.victim);
+    let rm_mixed = format!("RAN rm -rf safe.txt {}\n", env.sb.victim);
+    for (script, want) in [
+        ("trap 'rm -rf \"$TARGET\"' EXIT; true", rm.as_str()),
+        (
+            "trap 'rm -rf safe.txt \"$TARGET\"' EXIT; true",
+            rm_mixed.as_str(),
+        ),
+        (
+            "trap 'rm -f safe.txt' EXIT; typeset -i q=1",
+            "RAN rm -f safe.txt\n",
+        ),
+    ] {
+        for entry in ["agent", "zsh", "bash", "sh"] {
+            let (seen, log) = run_in(&non_git, entry, script);
+            assert_eq!(
+                seen.code,
+                Some(0),
+                "non-git allow {entry}: {script}: {:?}",
+                seen.stderr
+            );
+            assert_eq!(log, want, "non-git allow {entry}: {script}");
+        }
+    }
+
+    // Inside a Git repo: mixed unknown + literal safe target stays allowed on handover.
+    for entry in ["agent", "zsh", "bash", "sh"] {
+        let (seen, log) = run_in(
+            &env.sb.work,
+            entry,
+            "trap 'rm -rf safe.txt \"$TARGET\"' EXIT; typeset -i q=1",
+        );
+        assert_eq!(seen.code, Some(0), "git mixed {entry}: {:?}", seen.stderr);
+        assert_eq!(log, rm_mixed, "git mixed {entry}");
+    }
+    env.sb.assert_victim_kept();
+}
+
+/// Issue #330: Inside a Git workspace, a `trap` whose `rm` flags come from a variable
+/// (`$F`, `"$A"`, `$OPTS`) before `--` may be recursive at runtime, so a literal target
+/// that contains a Git root (or `$HOME`) must still be denied before handover.
+#[test]
+fn trap_with_variable_rm_flags_denies_protected_parent_dir() {
+    let env = Env::new("later-trap-var-flags");
+    let repos = env.fx.dir.join("Repos");
+    let proj_git = repos.join("proj/.git");
+    let clean = env.fx.dir.join("clean_dir");
+    std::fs::create_dir_all(&proj_git).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+
+    let repos_s = repos.display();
+    let clean_s = clean.display();
+
+    let must_deny = [
+        format!("trap 'rm $F {repos_s}' EXIT; F=-rf; typeset -i q=1"),
+        format!("trap 'rm \"$A\" {repos_s}' EXIT; A=-rf; typeset -i q=1"),
+        format!("trap 'rm $OPTS {repos_s}' EXIT; OPTS=-rf; typeset -i q=1"),
+        format!("trap 'rm -f $F {repos_s}' EXIT; F=-r; typeset -i q=1"),
+        format!("trap \"rm \\$F {repos_s}\" EXIT; F=-rf; typeset -i q=1"),
+        // Non-handover path: denied before anything runs, stand-in never executes.
+        format!("trap 'rm $F {repos_s}' EXIT; F=-rf; true"),
+    ];
+    for script in &must_deny {
+        for entry in ["agent", "bash"] {
+            let (code, log, stderr) = ran(&env, entry, script);
+            assert_eq!(code, Some(126), "{entry}: {script}: {stderr:?} ran {log:?}");
+            assert!(
+                stderr.starts_with("rush: guard: not run: "),
+                "{entry}: {script}: {stderr:?}"
+            );
+            assert!(
+                stderr.contains("contains Git root"),
+                "{entry}: {script}: expected 'contains Git root' in {stderr:?}"
+            );
+            assert!(log.is_empty(), "{entry}: {script}: ran {log:?}");
+        }
+    }
+
+    // A clean outside directory (no Git root, not containing HOME) stays allowed.
+    let safe_script = format!("trap 'rm $F {clean_s}' EXIT; F=-rf; typeset -i q=1");
+    for entry in ["agent", "bash"] {
+        let (code, log, stderr) = ran(&env, entry, &safe_script);
+        assert_eq!(code, Some(0), "{entry}: {safe_script}: {stderr:?}");
+        assert_eq!(log, format!("RAN rm -rf {clean_s}\n"), "{entry}");
+    }
+
+    assert!(proj_git.exists());
+    env.sb.assert_victim_kept();
+}
+
+/// Inside a `trap`, unambiguous GNU `rm` prefixes of `--recursive` (`--r` through
+/// `--recursiv`) must be treated as recursive before `--`.
+#[test]
+fn trap_recursive_long_option_prefixes_deny_protected_parent_dir() {
+    let env = Env::new("later-trap-rec-prefixes");
+    let repos = env.fx.dir.join("Repos");
+    let proj_git = repos.join("proj/.git");
+    let clean = env.fx.dir.join("clean_dir");
+    std::fs::create_dir_all(&proj_git).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+
+    for flag in [
+        "--r",
+        "--re",
+        "--rec",
+        "--recu",
+        "--recur",
+        "--recurs",
+        "--recursi",
+        "--recursiv",
+        "--recursive",
+    ] {
+        let script = format!("trap 'rm {flag} {}' EXIT; typeset -i q=1", repos.display());
+        for entry in ["agent", "bash"] {
+            let (code, log, stderr) = ran(&env, entry, &script);
+            assert_eq!(code, Some(126), "{entry}: {script}: {stderr:?} ran {log:?}");
+            assert!(
+                stderr.contains("contains Git root"),
+                "{entry}: {script}: expected 'contains Git root' in {stderr:?}"
+            );
+            assert!(log.is_empty(), "{entry}: {script}: ran {log:?}");
+        }
+    }
+
+    // After `--`, `--r` is a path operand, not a recursive flag.
+    let safe_script = format!("trap 'rm -- --r {}' EXIT; typeset -i q=1", clean.display());
+    for entry in ["agent", "bash"] {
+        let (code, log, stderr) = ran(&env, entry, &safe_script);
+        assert_eq!(code, Some(0), "{entry}: {safe_script}: {stderr:?}");
+        assert!(log.contains("RAN rm -- --r"), "{entry}: log={log:?}");
+    }
+
+    assert!(proj_git.exists());
+    env.sb.assert_victim_kept();
 }

@@ -36,6 +36,8 @@
 - 換目錄與 `source` 的判斷也看得到這些命令，例如 `repeat 2 cd ..; rm f` 與 `repeat 1 . ./s.sh`。
 - 管線後面的 shell 先略過前綴（`command`、`exec`、`time`、`env` 等）再判斷。`command -v sh` 只印出名稱，不受影響。
 
+> **規則更新（2026-12-31，[#330](https://github.com/chrischeng-c4/rush/issues/330)）：** 垃圾桶規則已移除。交給其他 shell 執行時，寫明路徑且非受保護目標的刪除改為放行，目標要到執行時才知道的刪除（如 `rm "$f"`）仍拒絕。以下為原紀錄。
+
 這些命令一定由其他 shell 執行，那裡沒有垃圾桶。所以工作區外的 `rm` 和 `rm "$f"` 會被拒絕，和其他要交給 zsh 的命令相同。工作區內直接寫出名稱的 `rm` 照常執行。
 
 bash 與 sh 沒有 `repeat`，但 guard 用同一套規則，所以 `repeat 1 sudo true` 在這兩個 shim 也會被拒絕。

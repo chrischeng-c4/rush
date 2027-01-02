@@ -34,8 +34,8 @@ const NAMES: &[&str] = &[
     "\"${A:-${SUDO:-sudo}}\" true",
     "\"${A-${SUDO-sudo}}\" true",
     "${SUDO:-su}do true",
-    "\"${RM:-rm}\" -f \"$TARGET\"",
-    "\"${RM:-rm}\" -f ../outside/victim",
+    "\"${RM:-rm}\" -f \"$HOME/.Trash/saved\"",
+    "\"${RM:-rm}\" -f ../../.Trash/saved",
     "\"${GIT:-git}\" push --force origin feat",
     "env A=b \"${SUDO:-sudo}\" true",
     "command \"${SUDO:-sudo}\" true",
@@ -187,27 +187,27 @@ fn nested_strings_end_at_the_limit() {
 fn removal_in_a_string_after_a_change_of_the_directory() {
     let env = Env::new("variables-cd");
     let scripts = [
-        "cd ..; sh -c 'rm -f outside/victim'",
-        "cd .. && eval 'rm -f outside/victim'",
-        "cd ..; bash -c '[[ -n a ]] && rm -f outside/victim'",
-        "cd ..; sh -c 'sh -c \"rm -f outside/victim\"'",
-        "cd ..; env A=b sh -c 'rm -f outside/victim'",
-        "cd ..; { bash; } <<'EOF'\nsh -c 'rm -f outside/victim'\nEOF",
-        "cd ..; bash <<'EOF'\nsh -c 'rm -f outside/victim'\nEOF",
+        "cd ..; sh -c 'rm -f ../.Trash/saved'",
+        "cd .. && eval 'rm -f ../.Trash/saved'",
+        "cd ..; bash -c '[[ -n a ]] && rm -f ../.Trash/saved'",
+        "cd ..; sh -c 'sh -c \"rm -f ../.Trash/saved\"'",
+        "cd ..; env A=b sh -c 'rm -f ../.Trash/saved'",
+        "cd ..; { bash; } <<'EOF'\nsh -c 'rm -f ../.Trash/saved'\nEOF",
+        "cd ..; bash <<'EOF'\nsh -c 'rm -f ../.Trash/saved'\nEOF",
     ];
     denied_when_handed_over(&env, &scripts);
     env.denied(&scripts);
     // another shell always runs an `eval`
     env.denied(&[
-        "eval 'cd ..'; sh -c 'rm -f outside/victim'",
-        "d=..; eval \"cd $d\"; sh -c 'rm -f outside/victim'",
-        "emulate zsh -c 'cd ..; sh -c \"rm -f outside/victim\"'",
-        "eval -- 'cd ..'; sh -c 'rm -f outside/victim'",
+        "eval 'cd ..'; sh -c 'rm -f ../.Trash/saved'",
+        "d=..; eval \"cd $d\"; sh -c 'rm -f ../.Trash/saved'",
+        "emulate zsh -c 'cd ..; sh -c \"rm -f ../.Trash/saved\"'",
+        "eval -- 'cd ..'; sh -c 'rm -f ../.Trash/saved'",
     ]);
     // only bash has `command eval`; rush sees the real directory when it runs the command
     denied_when_handed_over(
         &env,
-        &["command eval -- 'cd ..'; sh -c 'rm -f outside/victim'"],
+        &["command eval -- 'cd ..'; sh -c 'rm -f ../.Trash/saved'"],
     );
     env.denied(&["mkdir -p sub; cd sub; eval 'rm -f old'"]);
     // rush knows the directory when it starts the shell

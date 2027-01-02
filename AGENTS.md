@@ -21,7 +21,7 @@ Rush 優先服務高併發的 coding agent，也供人直接操作。修改共�
 - 量測涉及 [daemon](docs/daemon.md) 時，計入服務端 CPU，分開記錄遙測與實際執行工作的位置。
 - 維持原有的呼叫方式。對照目標 shell 或工具，檢查 stdout、stderr、結束狀態、工作目錄和副作用。保留 guard 與必要的 fallback。寫入、刪除或對外送出的操作不得為比對而重跑。
 - **錯誤訊息先保留可用的資訊。** 預設比對原始 stderr。可為 Rush 產生的錯誤另測[結構化格式](docs/issues/022-agent-diagnostics.md)，保留控制流程、狀態、重導、工具訊息與 guard。用首次修正成功率和額外呼叫數評估，不假定 JSON 一定比較好。
-- **唯一刻意改變刪除效果的例外是 [`rm` 移到垃圾桶](README.md#guard)。** 保留 agent guard 對工作區外直接刪除的既有規則（含 `rmdir`、`unlink`）。用暫存目錄、獨立的 `RUSH_TRASH_DIR` 與假程式驗證可還原性和執行次數。勿為了與系統 `rm` 一致而永久刪除。改 prefix 或 shim 時，分開測 [Claude 的無目標自測與真正的刪除請求](docs/issues/020-claude-prefix-fallbacks.md)。
+- **刪除已改為與 zsh 一致，不再移到垃圾桶（維護者 2026-12-31 決定，[#330](https://github.com/chrischeng-c4/rush/issues/330)）。** 理由：垃圾桶不釋放磁碟空間且持續造成困擾；代價：刪錯無法從垃圾桶救回。保留 agent guard 對受保護目標（家目錄本身、Git 專案根目錄、包含家目錄或 Git 專案根目錄的資料夾如 `~/Repos`、系統路徑、`~/.Trash` 內容、`.` 與 `..` 等）的拒絕規則，以及 `find -delete`、`sudo`、`git reset --hard`、`git clean -f` 等限制。維護者 2027-01-01 另決定：目前工作區「裡面」的子資料夾若含有其他 Git 根目錄（如建置工具下載的原始碼、submodule）維持放行，已知代價是工作區內未推送的獨立 clone 會直接刪除而救不回來；設計見 [039](docs/issues/039-guard-delete-contains-protected.md)。測試刪除時只能在測試自建的暫存目錄內執行，並將 `HOME` 指向暫存目錄，用假程式驗證執行次數。`RUSH_TRASH_DIR` 與 `RUSH_GUARD_TRASH` 已移除。改 prefix 或 shim 時，分開測 [Claude 的無目標自測與真正的刪除請求](docs/issues/020-claude-prefix-fallbacks.md)。
 - **Agent 每次呼叫的 REPL 工作量應為零。** 在[入口](src/main.rs)與 [agent 路由](src/agent.rs)維持分流。`-c`、`rush-agent` / `--agent-prefix`、shell shim 和非互動腳本即使繼承 TTY 或 `RUSH_UI=compact`，也不要為介面讀歷史、查分支、掃補全候選或輸出控制序列。
 - 檢查初始化、記憶體配置、檔案查詢、子程序、回退與遙測的成本。以**同一期間受影響的呼叫次數 × 每次平均可省的 CPU 時間**估算收益，扣掉其他路徑增加的成本。新增內建工具前，先和直接執行原程式比較，評估開發、相容性測試與長期維護的投入。
 - 比較相同工作量的 release 版，分開報告 CPU time、實際經過時間和吞吐量。註明實際執行檔、負載和樣本數。把估算與實測分開，別用命中率代替 CPU 節省量。

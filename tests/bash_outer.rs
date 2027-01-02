@@ -239,26 +239,39 @@ fn the_result_is_that_of_bash() {
 /// `rush-agent` checks the request, as behind the zsh shim.
 #[test]
 fn the_guard_checks_the_request() {
-    for (command, code, moved) in [
+    for (command, code, deleted) in [
         ("rm ../marker", 0, true),
         ("../bin/sudo true", 126, false),
-        ("rm ../trash/saved", 126, false),
+        ("rm \"$HOME/.Trash/saved\"", 126, false),
         ("typeset -u v=a; rm \"$HOME/marker\"", 126, false),
         ("eval \"$X\" # rm", 126, false),
     ] {
         let mut results = Vec::new();
         for shell in ["zsh", "bash", "sh"] {
             let c = Case::new("guard");
-            fs::write(c.path("trash/saved"), "saved").unwrap();
+            let home_trash = c.fx.dir.join("home/.Trash");
+            fs::create_dir_all(&home_trash).unwrap();
+            fs::write(home_trash.join("saved"), "saved").unwrap();
             let seen = c.run(shell, &["-c", &c.outer(RESTORE[0], &c.inner(command))]);
             assert_eq!(seen.code, Some(code), "{shell}: {command}: {}", seen.stderr);
-            // only the probe can run, and only when the request does
-            let ran = if code == 0 { PROBE } else { "" };
-            assert_eq!(c.take("ran.log"), ran, "{shell}: {command}");
-            assert_eq!(c.fx.dir.join("marker").exists(), !moved, "{shell}");
-            let at = if moved { "trash/marker" } else { "marker" };
-            assert_eq!(c.take(at), "keep", "{shell}: {command}");
-            assert_eq!(c.take("trash/saved"), "saved", "{shell}: {command}");
+            // Issue #330: non-protected `rm ../marker` deletes directly via the real `rm` stand-in
+            // (after the probe). Denied commands run nothing.
+            let ran = c.take("ran.log");
+            if deleted {
+                assert!(ran.contains(PROBE), "{shell}: {command}: {ran:?}");
+            } else {
+                // `$HOME/.Trash/saved` is checked at runtime after the no-target probe may run.
+                assert!(!ran.contains("saved"), "{shell}: {command}: {ran:?}");
+            }
+            if !deleted {
+                assert!(c.fx.dir.join("marker").exists(), "{shell}");
+                assert_eq!(c.take("marker"), "keep", "{shell}: {command}");
+            }
+            assert_eq!(
+                fs::read_to_string(home_trash.join("saved")).unwrap(),
+                "saved",
+                "{shell}: {command}"
+            );
             let trace = c.take("trace");
             let (first, rest) = trace.split_once('\n').unwrap();
             assert_eq!(first, format!("{shell}\t{OUTER}"), "{command}");
@@ -274,10 +287,10 @@ fn the_guard_checks_the_request() {
     }
 }
 
-/// rush has no rules of bash, so it cannot move the file while bash runs the request.
+/// Protected targets and unknown deletion targets handed to bash stay denied (Issue #330).
 #[test]
 fn a_deletion_that_bash_would_run_is_denied() {
-    for command in ["rm ../marker", "rmdir ../start", "../bin/sudo true"] {
+    for command in ["rm \"$HOME/.Trash/saved\"", "rmdir ..", "../bin/sudo true"] {
         let c = Case::new("snapshot");
         let inner = c.with_snapshot("bash", command);
         let seen = c.run("bash", &["-c", &c.outer(RESTORE[0], &inner)]);

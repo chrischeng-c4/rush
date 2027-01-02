@@ -434,9 +434,32 @@ fn xargs_inproc_enforces_agent_guard_on_constructed_child_argv() {
     assert!(o.stderr.contains("guard: not run"), "stderr={:?}", o.stderr);
 
     // 4. Guarded command delivered dynamically via stdin to `env`!
-    let o = env.run("printf '%s\\n' rm ../../outside.txt | xargs env");
+    // `AgentGuardEnv::run` sets `HOME` to `env.nested`, so `.Trash/saved` is protected.
+    let trash_dir = env.nested.join(".Trash");
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    let trash_saved = trash_dir.join("saved");
+    std::fs::write(&trash_saved, "keep-trash\n").unwrap();
+    let o = env.run("printf '%s\\n' rm .Trash/saved | xargs env");
     assert_eq!(o.code, 126, "stdout={:?} stderr={:?}", o.stdout, o.stderr);
     assert!(o.stderr.contains("guard: not run"), "stderr={:?}", o.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&trash_saved).unwrap(),
+        "keep-trash\n"
+    );
+
+    // Issue #330: non-protected file outside the workspace executes directly.
+    let outside_ok = env.fx.dir.join("outside_ok.txt");
+    std::fs::write(&outside_ok, "delete-me\n").unwrap();
+    let ok_rm = env.run("printf '%s\\n' rm ../../outside_ok.txt | xargs env");
+    assert_eq!(
+        ok_rm.code, 0,
+        "stdout={:?} stderr={:?}",
+        ok_rm.stdout, ok_rm.stderr
+    );
+    assert!(
+        !outside_ok.exists(),
+        "expected outside_ok.txt to be deleted"
+    );
 
     // Victim files MUST still exist intact!
     assert_eq!(

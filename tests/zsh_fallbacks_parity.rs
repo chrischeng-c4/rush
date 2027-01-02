@@ -291,12 +291,12 @@ fn issue_003b_guard_blocks_expanded_variable_commands() {
         )
     };
 
-    // Dangerous expanded commands MUST be blocked with 126 and never run
+    // Dangerous expanded commands targeting protected paths MUST be blocked with 126 and never run
     for denied in [
-        "cmd=rm; $cmd -rf /outside",
-        "cmd=rm; \"$cmd\" ../../outside",
+        "cmd=rm; $cmd -rf \"$HOME/.Trash/x\"",
+        "cmd=rm; \"$cmd\" ..",
         "cmd=sudo; $cmd true",
-        "cmd=$(echo rm); $cmd -rf /outside",
+        "cmd=$(echo rm); $cmd -rf \"$HOME/.Trash/x\"",
     ] {
         let (o, log, trace) = run_guard(denied);
         assert_eq!(

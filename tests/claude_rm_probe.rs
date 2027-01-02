@@ -127,21 +127,14 @@ exit 93
 fn probe_does_not_replace_the_trash_policy() {
     for route in ["outer", "prefix", "shim"] {
         for status in ["0", "7"] {
-            let c = Case::new(&format!("probe-trash-{route}-{status}"));
+            let c = Case::new(&format!("probe-direct-{route}-{status}"));
             let out = c.run(route, &c.inv("rm ../marker"), status);
-            assert!(
-                out.status.success(),
-                "{route}: {out:?}, trace={}",
-                c.read("trace")
-            );
-            assert_eq!(c.read("trash/marker"), "keep");
-            assert!(!c.fx.dir.join("marker").exists());
+            // Issue #330: deletes directly (invokes the stand-in `rm`, which returns 93 and logs `unexpected`), no trash redirect.
+            assert_eq!(out.status.code(), Some(93), "{route}: {out:?}");
+            assert!(!c.fx.dir.join("trash/marker").exists());
             assert_eq!(c.read("probes").lines().count(), 1);
-            assert_eq!(c.read("handoffs"), "");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("rush: trash: moved"));
-            // The invocation records pwd -P, even when TMPDIR starts with a symlink.
-            let physical = fs::canonicalize(c.fx.dir.join("repo")).unwrap();
-            assert_eq!(c.read("cwd"), format!("{}\n", physical.display()));
+            assert_eq!(c.read("handoffs"), "unexpected\n");
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("rush: trash:"));
         }
     }
 }
@@ -155,8 +148,7 @@ fn command_substitution_honors_trash_even_with_a_builtin_rm() {
         fs::create_dir_all(repo.join(".git")).unwrap();
         let trash = d.join("isolated-trash");
         let cmd = if invalid {
-            // A failed Trash setup must still be reported for a missing
-            // target. No deletable operand is needed to expose a bypass.
+            // Issue #330: RUSH_TRASH_DIR is ignored; missing target with -f succeeds like zsh.
             fs::write(&trash, "not a directory").unwrap();
             "out=$(rm -f ../missing)"
         } else {
@@ -180,14 +172,12 @@ fn command_substitution_honors_trash_even_with_a_builtin_rm() {
             .unwrap();
         let stderr = String::from_utf8(result.stderr).unwrap();
         assert!(result.stdout.is_empty());
+        assert_eq!(result.status.code(), Some(0), "{stderr}");
+        assert!(!stderr.contains("trash"), "{stderr}");
         if invalid {
-            assert_eq!(result.status.code(), Some(1), "{stderr}");
-            assert!(stderr.contains("cannot create Trash directory"));
             assert_eq!(fs::read(&trash).unwrap(), b"not a directory");
         } else {
-            assert_eq!(result.status.code(), Some(0), "{stderr}");
-            assert_eq!(stderr.matches("rush: trash: moved").count(), 1);
-            assert_eq!(fs::read(trash.join("marker")).unwrap(), b"recoverable");
+            assert!(!trash.join("marker").exists());
             assert!(!d.join("marker").exists());
         }
     }
@@ -196,9 +186,13 @@ fn command_substitution_honors_trash_even_with_a_builtin_rm() {
 #[test]
 fn recognized_invocation_preserves_the_protected_target() {
     let c = Case::new("probe-deny");
-    let o = c.run("outer", &c.inv("rm ../trash/existing"), "0");
+    let home_trash = c.fx.dir.join(".Trash");
+    fs::create_dir_all(&home_trash).unwrap();
+    let existing = home_trash.join("existing");
+    fs::write(&existing, "saved").unwrap();
+    let o = c.run("outer", &c.inv(&format!("rm {}", existing.display())), "0");
     assert_eq!(o.status.code(), Some(126));
-    assert_eq!(c.read("trash/existing"), "saved");
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "saved");
     assert_eq!(c.read("handoffs"), "");
     assert_eq!(c.read("probes"), "");
 }
