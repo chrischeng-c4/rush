@@ -543,17 +543,28 @@ fn resolve_client(env: &Env<'_>, args: &LoginArgs) -> Result<OAuthClient, String
             raw_token_uri: DEFAULT_TOKEN_URI.to_string(),
         });
     }
-    Err(concat!(
-        "No Rush OAuth client ID is configured in this build yet (GCP project: Rustation).\n",
-        "\n",
-        "To authenticate now, use one of:\n",
-        "  1. Pass your own Desktop app client JSON: --client-id-file=/path/to/client_secret.json\n",
-        "  2. Use a service account key: gcloud auth activate-service-account --key-file=KEY.json\n",
-        "  3. Provide an existing token: CLOUDSDK_AUTH_ACCESS_TOKEN=<token>\n",
-        "\n",
-        "Maintainers: see docs/gcloud-oauth-setup.md to register the Rustation OAuth client.\n"
-    )
-    .to_string())
+    let msg = match args.target {
+        Target::Cli => concat!(
+            "No Rush OAuth client ID is configured in this build yet (GCP project: Rustation).\n",
+            "\n",
+            "To authenticate now, use one of:\n",
+            "  1. Pass your own Desktop app client JSON: --client-id-file=/path/to/client_secret.json\n",
+            "  2. Use a service account key: gcloud auth activate-service-account --key-file=KEY.json\n",
+            "  3. Provide an existing token: CLOUDSDK_AUTH_ACCESS_TOKEN=<token>\n",
+            "\n",
+            "Maintainers: see docs/gcloud-oauth-setup.md to register the Rustation OAuth client.\n"
+        ),
+        Target::Adc => concat!(
+            "No Rush OAuth client ID is configured in this build yet (GCP project: Rustation).\n",
+            "\n",
+            "To provide Application Default Credentials now, use one of:\n",
+            "  1. Pass your own Desktop app client JSON: --client-id-file=/path/to/client_secret.json\n",
+            "  2. Point GOOGLE_APPLICATION_CREDENTIALS to a service account key JSON file\n",
+            "\n",
+            "Maintainers: see docs/gcloud-oauth-setup.md to register the Rustation OAuth client.\n"
+        ),
+    };
+    Err(msg.to_string())
 }
 
 fn scopes_for(args: &LoginArgs) -> Vec<String> {
@@ -874,13 +885,51 @@ fn build_user_credential_json(
 
 fn build_adc_json(client: &OAuthClient, account: &str, refresh_token: &str) -> Json {
     let mut entries = Vec::new();
-    field(&mut entries, "account", account);
+    if !account.is_empty() {
+        field(&mut entries, "account", account);
+    }
     field(&mut entries, "client_id", &client.client_id);
     field(&mut entries, "client_secret", &client.client_secret);
     field(&mut entries, "refresh_token", refresh_token);
     field(&mut entries, "type", "authorized_user");
     field(&mut entries, "universe_domain", DEFAULT_UNIVERSE_DOMAIN);
     Json::Object(entries)
+}
+
+fn is_usable_credential(cred: &Json) -> bool {
+    match cred.get_str("type") {
+        Some("authorized_user") => {
+            cred.get_str("client_id").is_some_and(|s| !s.is_empty())
+                && cred.get_str("client_secret").is_some()
+                && cred.get_str("refresh_token").is_some_and(|s| !s.is_empty())
+        }
+        Some("service_account") => {
+            cred.get_str("client_email").is_some_and(|s| !s.is_empty())
+                && cred.get_str("private_key").is_some_and(|s| !s.is_empty())
+                && cred.get_str("token_uri").is_some_and(|s| !s.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn prompt_if_adc_env_var_set(env: &Env<'_>, store: &Store, quiet: bool) -> Result<(), LoginError> {
+    let Some(override_file) = env.nonempty("GOOGLE_APPLICATION_CREDENTIALS") else {
+        return Ok(());
+    };
+    let msg = format!(
+        "\nThe environment variable [GOOGLE_APPLICATION_CREDENTIALS] is set to:\n  [{override_file}]\nCredentials will still be generated to the default location:\n  [{}]\nTo use these credentials, unset this environment variable before\nrunning your application.\n",
+        store.adc_path().display()
+    );
+    if quiet {
+        oauth::say_stderr(&format!("WARNING: {msg}\n"));
+        return Ok(());
+    }
+    let prompt = format!("{msg}\nDo you want to continue (Y/n)? ");
+    let answer = oauth::read_line_stderr(&prompt).map_err(wait_error_to_login)?;
+    match answer.as_deref().map(str::trim) {
+        Some("") | Some("y") | Some("Y") | Some("yes") | Some("YES") | Some("Yes") => Ok(()),
+        _ => Err(LoginError::Cancelled("Login cancelled.".into())),
+    }
 }
 
 fn now_epoch() -> i64 {
@@ -1132,7 +1181,17 @@ fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOut
     // Reuse locally stored credentials for CLI login when account is specified and not --force.
     if args.target == Target::Cli && !args.force {
         if let Some(account) = &args.account {
-            if let Ok(Some(_)) = store.credential(account) {
+            let stored = store
+                .credential(account)
+                .map_err(|e| LoginError::Storage(token::scrub_secrets(&e.to_string(), &[])))?;
+            if let Some(cred) = stored.filter(is_usable_credential) {
+                if args.update_adc {
+                    prompt_if_adc_env_var_set(env, &store, args.quiet)?;
+                    store.write_adc(&cred).map_err(|e| {
+                        LoginError::Storage(token::scrub_secrets(&e.to_string(), &[]))
+                    })?;
+                    invalidate_daemon_cache(config_dir, env);
+                }
                 if args.activate {
                     let mut props: Vec<(&str, &str, &str)> = vec![("core", "account", account)];
                     if let Some(ref project) = args.project {
@@ -1141,14 +1200,48 @@ fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOut
                     config_write::set_properties(config_dir, target_cfg, &props)
                         .map_err(|e| LoginError::Storage(e.to_string()))?;
                 }
-                let stderr = if args.brief {
-                    String::new()
-                } else {
-                    format!(
-                        "WARNING: Re-using locally stored credentials for [{account}]. To fetch new credentials, re-run the command with the `--force` flag.\nYou are now logged in as [{account}].\n"
-                    )
-                };
+                let mut stderr = String::new();
+                if !args.brief {
+                    stderr.push_str(&format!(
+                        "WARNING: Re-using locally stored credentials for [{account}]. To fetch new credentials, re-run the command with the `--force` flag.\n"
+                    ));
+                    if args.update_adc {
+                        stderr.push_str(&format!(
+                            "Credentials saved to file: [{}]\n",
+                            store.adc_path().display()
+                        ));
+                    }
+                    if args.activate {
+                        stderr.push_str(&format!("You are now logged in as [{account}].\n"));
+                    }
+                }
                 return Ok(local(0, String::new(), stderr));
+            }
+        }
+    }
+
+    // Warn when GOOGLE_APPLICATION_CREDENTIALS overrides default ADC before browser login.
+    if args.target == Target::Adc || args.update_adc {
+        prompt_if_adc_env_var_set(env, &store, args.quiet)?;
+    }
+
+    // Reuse existing valid ADC when [ACCOUNT] is specified and --scopes is omitted.
+    if args.target == Target::Adc && args.scopes.is_none() {
+        if let Some(account) = &args.account {
+            let existing = store
+                .read_adc()
+                .map_err(|e| LoginError::Storage(token::scrub_secrets(&e.to_string(), &[])))?;
+            if let Some(adc) = existing.filter(is_usable_credential) {
+                if adc.get_str("type") == Some("authorized_user")
+                    && adc
+                        .get_str("account")
+                        .is_some_and(|a| a.eq_ignore_ascii_case(account))
+                {
+                    let stderr = format!(
+                        "WARNING: \nValid credentials already exist for {account}. To force refresh the existing credentials, omit the \"ACCOUNT_NAME\" positional field.\n"
+                    );
+                    return Ok(local(0, String::new(), stderr));
+                }
             }
         }
     }
@@ -1250,17 +1343,21 @@ fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOut
         }
     }
 
-    let email = token
+    let detected_email = token
         .id_token
         .as_deref()
         .and_then(email_from_id_token)
-        .or_else(|| email_from_userinfo(env, &token.access_token))
-        .ok_or_else(|| {
-            LoginError::Exchange(
+        .or_else(|| email_from_userinfo(env, &token.access_token));
+    let email = match (args.target, &args.account, detected_email) {
+        (_, _, Some(e)) => e,
+        (Target::Adc, None, None) => String::new(),
+        (_, _, None) => {
+            return Err(LoginError::Exchange(
                 "Could not determine the authenticated account email from the OAuth response."
                     .into(),
-            )
-        })?;
+            ));
+        }
+    };
 
     if let Some(expected) = &args.account {
         if !expected.eq_ignore_ascii_case(&email) {
