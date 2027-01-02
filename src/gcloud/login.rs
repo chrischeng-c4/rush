@@ -18,6 +18,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use super::auth::invalidate_daemon_cache;
+use super::config_write;
+use super::store::{
+    check_parent_dir_writable, ActivateWriteError, ActivateWriteRequest, CachedToken, Store,
+};
+use super::token;
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::oauth::{self, WaitError, WaitOutcome};
 use crate::google::{field, local, read_text, CliOutput, Env};
@@ -63,73 +69,22 @@ const ADC_DEFAULT_SCOPES: &[&str] = &[
 
 const LANDING_OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Authentication Successful</title></head><body><h1>You are now authenticated.</h1><p>You may close this window and return to your terminal.</p></body></html>";
 
-/// Storage and config write abstraction isolating Work C from Work B's
-/// `store::Store` and Work A's `config_write::set_property` until integration.
-pub(crate) trait LoginBackend {
-    fn credential(&self, config_dir: &Path, account: &str) -> Result<Option<Json>, String>;
-    fn save_credential(&self, config_dir: &Path, account: &str, cred: &Json) -> Result<(), String>;
-    fn save_access_token(
-        &self,
-        config_dir: &Path,
-        account: &str,
-        token: &str,
-        expiry: i64,
-    ) -> Result<(), String>;
-    fn write_adc(&self, config_dir: &Path, adc: &Json) -> Result<PathBuf, String>;
-    fn set_property(
-        &self,
-        config_dir: &Path,
-        configuration: Option<&str>,
-        section: &str,
-        property: &str,
-        value: &str,
-    ) -> Result<(), String>;
-}
-
-struct RealBackend;
-
-impl LoginBackend for RealBackend {
-    fn credential(&self, config_dir: &Path, account: &str) -> Result<Option<Json>, String> {
-        super::store::Store::open(config_dir)
-            .and_then(|s| s.credential(account))
-            .map_err(|e| e.to_string())
+/// Step 0 read-only check for `application-default login` only (does not inspect
+/// `credentials.db`, `access_tokens.db`, or active configuration so CLI errors
+/// never block ADC login).
+fn check_adc_write_target(store: &Store) -> Result<(), String> {
+    let adc = store.adc_path();
+    match std::fs::symlink_metadata(&adc) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("ADC path {} is a directory", adc.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("cannot inspect {}: {e}", adc.display()));
+        }
     }
-
-    fn save_credential(&self, config_dir: &Path, account: &str, cred: &Json) -> Result<(), String> {
-        super::store::Store::open(config_dir)
-            .and_then(|s| s.save_credential(account, cred))
-            .map_err(|e| e.to_string())
-    }
-
-    fn save_access_token(
-        &self,
-        config_dir: &Path,
-        account: &str,
-        token: &str,
-        expiry: i64,
-    ) -> Result<(), String> {
-        super::store::Store::open(config_dir)
-            .and_then(|s| s.save_access_token(account, token, expiry))
-            .map_err(|e| e.to_string())
-    }
-
-    fn write_adc(&self, config_dir: &Path, adc: &Json) -> Result<PathBuf, String> {
-        super::store::Store::open(config_dir)
-            .and_then(|s| s.write_adc(adc))
-            .map_err(|e| e.to_string())
-    }
-
-    fn set_property(
-        &self,
-        config_dir: &Path,
-        configuration: Option<&str>,
-        section: &str,
-        property: &str,
-        value: &str,
-    ) -> Result<(), String> {
-        super::config_write::set_property(config_dir, configuration, section, property, value)
-            .map_err(|e| e.to_string())
-    }
+    check_parent_dir_writable(&adc).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1029,43 +984,63 @@ fn run_remote_bootstrap(
     Ok(local(0, format!("{callback_url}\n"), stderr))
 }
 
-fn run_flow(
-    env: &Env<'_>,
-    config_dir: &Path,
-    args: &LoginArgs,
-    backend: &dyn LoginBackend,
-) -> Result<CliOutput, LoginError> {
+fn run_flow(env: &Env<'_>, config_dir: &Path, args: &LoginArgs) -> Result<CliOutput, LoginError> {
     if let Some(partial) = &args.remote_bootstrap {
         return run_remote_bootstrap(env, args, partial);
     }
 
     let client = resolve_client(env, args).map_err(LoginError::Client)?;
+    let store = Store::open(config_dir).map_err(|e| LoginError::Storage(e.to_string()))?;
+    let target_cfg = args
+        .configuration
+        .as_deref()
+        .or_else(|| env.nonempty("CLOUDSDK_ACTIVE_CONFIG_NAME"));
+    let cfg_flag = target_cfg
+        .map(|c| format!(" --configuration {c}"))
+        .unwrap_or_default();
+
+    // Step 0: inspect all known write targets BEFORE opening a browser or
+    // contacting Google. Only `NotFound` counts as absent; nothing is created
+    // or modified on failure.
+    match args.target {
+        Target::Cli => {
+            store
+                .check_common_write_targets(args.update_adc)
+                .map_err(|e| LoginError::Storage(e.to_string()))?;
+            if args.activate {
+                let mut cfg_props: Vec<(&str, &str, &str)> = vec![(
+                    "core",
+                    "account",
+                    args.account.as_deref().unwrap_or("account@example.invalid"),
+                )];
+                if let Some(ref project) = args.project {
+                    cfg_props.push(("core", "project", project.as_str()));
+                }
+                config_write::check_target_config_writable(config_dir, target_cfg, &cfg_props)
+                    .map_err(|e| LoginError::Storage(e.to_string()))?;
+            }
+            if let Some(ref acct) = args.account {
+                store
+                    .check_legacy_write_targets(acct)
+                    .map_err(|e| LoginError::Storage(e.to_string()))?;
+            }
+        }
+        Target::Adc => {
+            check_adc_write_target(&store).map_err(LoginError::Storage)?;
+        }
+    }
 
     // Reuse locally stored credentials for CLI login when account is specified and not --force.
     if args.target == Target::Cli && !args.force {
         if let Some(account) = &args.account {
-            if let Ok(Some(_)) = backend.credential(config_dir, account) {
+            if let Ok(Some(_)) = store.credential(account) {
                 if args.activate {
-                    backend
-                        .set_property(
-                            config_dir,
-                            args.configuration.as_deref(),
-                            "core",
-                            "account",
-                            account,
-                        )
-                        .map_err(LoginError::Storage)?;
-                    if let Some(project) = &args.project {
-                        backend
-                            .set_property(
-                                config_dir,
-                                args.configuration.as_deref(),
-                                "core",
-                                "project",
-                                project,
-                            )
-                            .map_err(LoginError::Storage)?;
+                    let mut props: Vec<(&str, &str, &str)> = vec![("core", "account", account)];
+                    if let Some(ref project) = args.project {
+                        props.push(("core", "project", project.as_str()));
                     }
+                    config_write::set_properties(config_dir, target_cfg, &props)
+                        .map_err(|e| LoginError::Storage(e.to_string()))?;
                 }
                 let stderr = if args.brief {
                     String::new()
@@ -1198,62 +1173,116 @@ fn run_flow(
 
     match args.target {
         Target::Cli => {
+            // When the account email was unknown in Step 0, check its
+            // legacy_credentials directory now, BEFORE Step 1 deletes old tokens.
+            if args.account.is_none() {
+                store
+                    .check_legacy_write_targets(&email)
+                    .map_err(|e| LoginError::Storage(e.to_string()))?;
+            }
+
             let effective_scopes = token.granted_scopes.as_deref().unwrap_or(&scopes);
             let cred_json =
                 build_user_credential_json(&client, &token.refresh_token, effective_scopes);
-            backend
-                .save_credential(config_dir, &email, &cred_json)
-                .map_err(LoginError::Storage)?;
-            if let Some(ttl) = token.expires_in {
-                let expiry = now_epoch().saturating_add(ttl);
-                backend
-                    .save_access_token(config_dir, &email, &token.access_token, expiry)
-                    .map_err(LoginError::Storage)?;
-            }
-            if args.update_adc {
-                let adc_json = build_adc_json(&client, &email, &token.refresh_token);
-                backend
-                    .write_adc(config_dir, &adc_json)
-                    .map_err(LoginError::Storage)?;
-            }
-            if args.activate {
-                backend
-                    .set_property(
-                        config_dir,
-                        args.configuration.as_deref(),
-                        "core",
-                        "account",
-                        &email,
-                    )
-                    .map_err(LoginError::Storage)?;
-                if let Some(project) = &args.project {
-                    backend
-                        .set_property(
-                            config_dir,
-                            args.configuration.as_deref(),
-                            "core",
-                            "project",
-                            project,
-                        )
-                        .map_err(LoginError::Storage)?;
+            let cached_token = token.expires_in.map(|ttl| CachedToken {
+                token: token.access_token.clone(),
+                expiry: Some(now_epoch().saturating_add(ttl)),
+                id_token: token.id_token.clone(),
+                rapt_token: None,
+            });
+            let proj_hint = args
+                .project
+                .as_deref()
+                .map(|p| format!(" and `gcloud config set project {p}{cfg_flag}`"))
+                .unwrap_or_default();
+            let secrets = [
+                code.as_str(),
+                verifier.as_str(),
+                client.client_secret.as_str(),
+                token.access_token.as_str(),
+                token.refresh_token.as_str(),
+                token.id_token.as_deref().unwrap_or(""),
+            ];
+
+            // Steps 1–6 via the shared write helper (fixed order, no automatic rollback).
+            let outcome = match store.store_activated_credential(&ActivateWriteRequest {
+                account: &email,
+                cred: &cred_json,
+                token: cached_token.as_ref(),
+                update_adc: args.update_adc,
+                configuration: target_cfg,
+                project: args.project.as_deref(),
+                activate: args.activate,
+            }) {
+                Ok(o) => o,
+                Err(ActivateWriteError::Step1TokenClear(e)) => {
+                    return Err(LoginError::Storage(redact_login_text(
+                        &format!(
+                            "Failed to clear old token cache for [{email}]: {e}. Existing credentials and configuration are unchanged. Fix the issue and rerun the same command."
+                        ),
+                        &secrets,
+                    )));
                 }
-            }
-            let stderr = if args.brief {
-                String::new()
-            } else {
-                let mut msg = format!("\nYou are now logged in as [{email}].\n");
-                if args.update_adc {
-                    msg.push_str("\nApplication Default Credentials (ADC) were updated.\n");
+                Err(ActivateWriteError::Step2Credential(e)) => {
+                    invalidate_daemon_cache(config_dir, env);
+                    return Err(LoginError::Storage(redact_login_text(
+                        &format!(
+                            "Old token cache was cleared, but writing credentials.db for [{email}] failed: {e}. Existing credentials remain usable (next use will re-fetch a token). Fix the issue and rerun the same command."
+                        ),
+                        &secrets,
+                    )));
                 }
-                msg
+                Err(ActivateWriteError::Step3Legacy(e)) => {
+                    invalidate_daemon_cache(config_dir, env);
+                    return Err(LoginError::Storage(redact_login_text(
+                        &format!(
+                            "Credentials for [{email}] were saved to credentials.db, but updating legacy_credentials failed: {e}. Active account is unchanged. Run `gcloud config set account {email}{cfg_flag}` to use it, or fix the issue and rerun the same command with `--force` to finish writing legacy files."
+                        ),
+                        &secrets,
+                    )));
+                }
+                Err(ActivateWriteError::Step4Adc(e)) => {
+                    invalidate_daemon_cache(config_dir, env);
+                    return Err(LoginError::Storage(redact_login_text(
+                        &format!(
+                            "Credentials for [{email}] were saved, but updating ADC failed: {e}. Old ADC and active account are unchanged. Run `gcloud config set account {email}{cfg_flag}` to use it, or fix the issue and rerun the same command with `--force` to finish updating ADC."
+                        ),
+                        &secrets,
+                    )));
+                }
+                Err(ActivateWriteError::Step5Config(e)) => {
+                    invalidate_daemon_cache(config_dir, env);
+                    return Err(LoginError::Storage(redact_login_text(
+                        &format!(
+                            "Credentials for [{email}] were saved, but updating configuration failed: {e}. Both core/account and core/project are unchanged. Run `gcloud config set account {email}{cfg_flag}`{proj_hint} (no re-authentication needed)."
+                        ),
+                        &secrets,
+                    )));
+                }
             };
+
+            invalidate_daemon_cache(config_dir, env);
+
+            let mut stderr = String::new();
+            if let Some(w) = outcome.cache_warning {
+                let clean = redact_login_text(&token::scrub_secrets(&w, &secrets), &secrets);
+                stderr.push_str(&format!(
+                    "WARNING: Could not cache access token for [{email}]: {clean}. Next command will fetch a new token.\n"
+                ));
+            }
+            if !args.brief {
+                stderr.push_str(&format!("\nYou are now logged in as [{email}].\n"));
+                if args.update_adc {
+                    stderr.push_str("\nApplication Default Credentials (ADC) were updated.\n");
+                }
+            }
             Ok(local(0, String::new(), stderr))
         }
         Target::Adc => {
             let adc_json = build_adc_json(&client, &email, &token.refresh_token);
-            let path = backend
-                .write_adc(config_dir, &adc_json)
-                .map_err(LoginError::Storage)?;
+            let path = store
+                .write_adc(&adc_json)
+                .map_err(|e| LoginError::Storage(e.to_string()))?;
             let mut stderr = format!(
                 "\nCredentials saved to file: [{}]\n\nThese credentials will be used by any library that requests Application Default Credentials (ADC).\n",
                 path.display()
@@ -1291,8 +1320,7 @@ pub(crate) fn try_run(arg0: &str, args: &[String], env: &Env<'_>) -> Option<CliO
                 .into(),
         ));
     };
-    let backend = RealBackend;
-    match run_flow(env, &config_dir, &parsed, &backend) {
+    match run_flow(env, &config_dir, &parsed) {
         Ok(out) => Some(out),
         Err(err) => Some(local(
             1,
@@ -1305,64 +1333,15 @@ pub(crate) fn try_run(arg0: &str, args: &[String], env: &Env<'_>) -> Option<CliO
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Read as _};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
-    type PropKey = (Option<String>, String, String);
-
-    #[derive(Default)]
-    struct MockBackend {
-        creds: RefCell<BTreeMap<String, Json>>,
-        tokens: RefCell<BTreeMap<String, (String, i64)>>,
-        adc: RefCell<Option<Json>>,
-        props: RefCell<BTreeMap<PropKey, String>>,
-    }
-
-    impl LoginBackend for MockBackend {
-        fn credential(&self, _dir: &Path, account: &str) -> Result<Option<Json>, String> {
-            Ok(self.creds.borrow().get(account).cloned())
-        }
-        fn save_credential(&self, _dir: &Path, account: &str, cred: &Json) -> Result<(), String> {
-            self.creds.borrow_mut().insert(account.into(), cred.clone());
-            Ok(())
-        }
-        fn save_access_token(
-            &self,
-            _dir: &Path,
-            account: &str,
-            token: &str,
-            expiry: i64,
-        ) -> Result<(), String> {
-            self.tokens
-                .borrow_mut()
-                .insert(account.into(), (token.into(), expiry));
-            Ok(())
-        }
-        fn write_adc(&self, dir: &Path, adc: &Json) -> Result<PathBuf, String> {
-            *self.adc.borrow_mut() = Some(adc.clone());
-            Ok(dir.join("application_default_credentials.json"))
-        }
-        fn set_property(
-            &self,
-            _dir: &Path,
-            configuration: Option<&str>,
-            section: &str,
-            property: &str,
-            value: &str,
-        ) -> Result<(), String> {
-            self.props.borrow_mut().insert(
-                (
-                    configuration.map(String::from),
-                    section.into(),
-                    property.into(),
-                ),
-                value.into(),
-            );
-            Ok(())
-        }
+    fn unit_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rgl-unit-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     fn fake_token_server(email: &'static str) -> String {
@@ -1403,7 +1382,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_login_saves_credential_token_and_sets_core_account_via_backend() {
+    fn cli_login_saves_credential_token_and_sets_core_account_via_shared_store() {
+        let dir = unit_dir("shared-store");
         let base = fake_token_server("alice@example.invalid");
         let vars = Default::default();
         let temp = [
@@ -1418,7 +1398,8 @@ mod tests {
             vars: &vars,
             temp: &temp,
         };
-        let backend = MockBackend::default();
+        config_write::create_configuration(&dir, "work", false).unwrap();
+        let store = Store::open(&dir).unwrap();
         let mut args = LoginArgs::new(Target::Cli);
         args.project = Some("demo-proj".into());
         args.configuration = Some("work".into());
@@ -1426,7 +1407,6 @@ mod tests {
         args.update_adc = true;
         args.browser = false;
 
-        // Exercise credential JSON builder and exchange directly without blocking stdin.
         let client = resolve_client(&env, &args).unwrap();
         assert_eq!(client.client_secret, "");
         let token = exchange_code(&client, "unit-code", "http://localhost:9999/", "unit-ver")
@@ -1443,69 +1423,42 @@ mod tests {
             cred.get_str("universe_domain"),
             Some(DEFAULT_UNIVERSE_DOMAIN)
         );
-        backend
-            .save_credential(Path::new("/tmp"), &email, &cred)
-            .unwrap();
-        backend
-            .save_access_token(
-                Path::new("/tmp"),
-                &email,
-                &token.access_token,
-                now_epoch() + 3600,
-            )
-            .unwrap();
-        backend
-            .set_property(Path::new("/tmp"), Some("work"), "core", "account", &email)
-            .unwrap();
-        backend
-            .set_property(
-                Path::new("/tmp"),
-                Some("work"),
-                "core",
-                "project",
-                "demo-proj",
-            )
-            .unwrap();
-        backend
-            .write_adc(
-                Path::new("/tmp"),
-                &build_adc_json(&client, &email, &token.refresh_token),
-            )
-            .unwrap();
-
-        assert!(backend.creds.borrow().contains_key("alice@example.invalid"));
-        assert!(backend
-            .tokens
-            .borrow()
-            .contains_key("alice@example.invalid"));
+        let cached = CachedToken {
+            token: token.access_token.clone(),
+            expiry: Some(now_epoch() + 3600),
+            id_token: token.id_token.clone(),
+            rapt_token: None,
+        };
+        let outcome = store
+            .store_activated_credential(&ActivateWriteRequest {
+                account: &email,
+                cred: &cred,
+                token: Some(&cached),
+                update_adc: true,
+                configuration: Some("work"),
+                project: Some("demo-proj"),
+                activate: true,
+            })
+            .unwrap_or_else(|_| panic!("store_activated_credential failed"));
+        assert!(outcome.cache_warning.is_none());
+        assert!(store.credential("alice@example.invalid").unwrap().is_some());
         assert_eq!(
-            backend
-                .props
-                .borrow()
-                .get(&(Some("work".into()), "core".into(), "account".into()))
-                .map(String::as_str),
-            Some("alice@example.invalid")
+            store
+                .access_token("alice@example.invalid")
+                .unwrap()
+                .map(|c| c.token),
+            Some("ya29.unit-tok".into())
         );
-        assert_eq!(
-            backend
-                .props
-                .borrow()
-                .get(&(Some("work".into()), "core".into(), "project".into()))
-                .map(String::as_str),
-            Some("demo-proj")
-        );
-        assert_eq!(
-            backend
-                .adc
-                .borrow()
-                .as_ref()
-                .and_then(|j| j.get_str("account")),
-            Some("alice@example.invalid")
-        );
+        assert!(store.read_adc().unwrap().is_some());
+        let work_ini = std::fs::read_to_string(dir.join("configurations/config_work")).unwrap();
+        assert!(work_ini.contains("account = alice@example.invalid"));
+        assert!(work_ini.contains("project = demo-proj"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cli_login_reuses_cached_credential_unless_forced() {
+        let dir = unit_dir("reuse");
         let vars = Default::default();
         let temp = [(
             TEST_CLIENT_ID_ENV.to_string(),
@@ -1515,30 +1468,25 @@ mod tests {
             vars: &vars,
             temp: &temp,
         };
-        let backend = MockBackend::default();
-        backend
-            .save_credential(
-                Path::new("/tmp"),
-                "bob@example.invalid",
-                &Json::Object(vec![]),
-            )
-            .unwrap();
+        let store = Store::open(&dir).unwrap();
+        let cred = Json::Object(vec![
+            ("type".into(), Json::Str("authorized_user".into())),
+            ("client_id".into(), Json::Str("123-unit".into())),
+            ("client_secret".into(), Json::Str(String::new())),
+            ("refresh_token".into(), Json::Str("1//unit".into())),
+        ]);
+        store.save_credential("bob@example.invalid", &cred).unwrap();
         let mut args = LoginArgs::new(Target::Cli);
         args.account = Some("bob@example.invalid".into());
-        let out = run_flow(&env, Path::new("/tmp"), &args, &backend)
-            .unwrap_or_else(|e| panic!("{}", e.message()));
+        let out = run_flow(&env, &dir, &args).unwrap_or_else(|e| panic!("{}", e.message()));
         assert_eq!(out.status, 0);
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("Re-using locally stored credentials")
         );
-        assert_eq!(
-            backend
-                .props
-                .borrow()
-                .get(&(None, "core".into(), "account".into()))
-                .map(String::as_str),
-            Some("bob@example.invalid")
-        );
+        let default_ini =
+            std::fs::read_to_string(dir.join("configurations/config_default")).unwrap();
+        assert!(default_ini.contains("account = bob@example.invalid"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1556,7 +1504,6 @@ mod tests {
             parse_pasted_callback("http://localhost:8085/?state=good&code=abc", "good").ok(),
             Some(("abc".into(), Some(8085)))
         );
-        // Ensure TcpStream import stays used across platforms.
         let _ = std::mem::size_of::<TcpStream>();
     }
 }

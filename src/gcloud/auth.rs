@@ -1437,7 +1437,7 @@ fn token_err_out(cmd: &str, err: &token::TokenError) -> CliOutput {
     }
 }
 
-fn invalidate_daemon_cache(config_dir: &Path, env: &Env<'_>) {
+pub(super) fn invalidate_daemon_cache(config_dir: &Path, env: &Env<'_>) {
     let dir = env.daemon_dir();
     let req = Json::Object(vec![
         ("op".into(), Json::Str("gcloud_read".into())),

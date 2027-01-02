@@ -1301,7 +1301,11 @@ fn seed_account(cfg: &Path, account: &str, refresh: &str, cached_token: Option<&
          REPLACE INTO credentials (account_id, value) VALUES ('{account}', '{cred}');\n"
     );
     sqlite_exec(&cfg.join("credentials.db"), &sql);
-    fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(
+        cfg.join("credentials.db"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
 
     let tok_sql = if let Some(tok) = cached_token {
         format!(
@@ -1327,7 +1331,11 @@ fn login_step0_failures_stop_before_browser_network_or_file_changes() {
         let client_path = home.write_client_json("client.json", false);
         let cfg = home.config_dir();
         seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
-        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(
+            cfg.join("credentials.db"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
         let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
         let before = home.files_snapshot();
         let out = run_with_timeout(
@@ -1512,7 +1520,11 @@ fn login_step0_failures_stop_before_browser_network_or_file_changes() {
         let client_path = home.write_client_json("client.json", false);
         let cfg = home.config_dir();
         seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
-        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(
+            cfg.join("credentials.db"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
         home.write_file(".config/gcloud/active_config", "NONE", 0o600);
         let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
         let login = RunningLogin::start(home.command(
@@ -1575,12 +1587,15 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         let out = login.finish();
         assert_eq!(out.status.code(), Some(1));
         assert_no_secrets("unknown-acct-legacy", &out, None);
-        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            .contains("1//old-ref"));
         assert!(
-            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens")
-                .contains("old-tok")
+            sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+                .contains("1//old-ref")
         );
+        assert!(sqlite_query(
+            &cfg.join("access_tokens.db"),
+            "SELECT access_token FROM access_tokens"
+        )
+        .contains("old-tok"));
     }
 
     // Step 1 fail: trigger blocks DELETE on access_tokens.
@@ -1602,7 +1617,7 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
         let login = RunningLogin::start(home.command(
             &format!(
-                "gcloud auth login --force --client-id-file={}",
+                "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
                 client_path.display()
             ),
             &base,
@@ -1613,15 +1628,20 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         let out = login.finish();
         assert_eq!(out.status.code(), Some(1));
         assert_no_secrets("step1-fail", &out, None);
-        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            .contains("1//old-ref"));
         assert!(
-            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens")
-                .contains("old-tok")
+            sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+                .contains("1//old-ref")
         );
-        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
-            .unwrap()
-            .contains("prev@example.invalid"));
+        assert!(sqlite_query(
+            &cfg.join("access_tokens.db"),
+            "SELECT access_token FROM access_tokens"
+        )
+        .contains("old-tok"));
+        assert!(
+            fs::read_to_string(cfg.join("configurations/config_default"))
+                .unwrap()
+                .contains("prev@example.invalid")
+        );
     }
 
     // Step 2 fail: trigger blocks REPLACE/INSERT on credentials.
@@ -1643,7 +1663,7 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
         let login = RunningLogin::start(home.command(
             &format!(
-                "gcloud auth login --force --client-id-file={}",
+                "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
                 client_path.display()
             ),
             &base,
@@ -1655,15 +1675,22 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         assert_eq!(out.status.code(), Some(1));
         assert_no_secrets("step2-fail", &out, None);
         assert_eq!(
-            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens"),
+            sqlite_query(
+                &cfg.join("access_tokens.db"),
+                "SELECT access_token FROM access_tokens"
+            ),
             "[]",
             "old token cache must already be cleared in step 1"
         );
-        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            .contains("1//old-ref"));
-        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
-            .unwrap()
-            .contains("prev@example.invalid"));
+        assert!(
+            sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+                .contains("1//old-ref")
+        );
+        assert!(
+            fs::read_to_string(cfg.join("configurations/config_default"))
+                .unwrap()
+                .contains("prev@example.invalid")
+        );
     }
 
     // Step 3 fail: legacy dir created after token exchange fails -> cred saved, config unchanged, remediation says --force.
@@ -1680,10 +1707,10 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         );
         let legacy_dir = cfg.join("legacy_credentials").join(FAKE_EMAIL);
         fs::create_dir_all(&legacy_dir).unwrap();
-        let legacy_for_cb = legacy_dir.clone();
+        let legacy_adc_for_cb = legacy_dir.join("adc.json");
         let (base, oauth_log) = fake_oauth(move |req| {
             if req.target == "/token" {
-                let _ = fs::set_permissions(&legacy_for_cb, fs::Permissions::from_mode(0o500));
+                fs::create_dir_all(&legacy_adc_for_cb).unwrap();
                 let id = fake_id_token(FAKE_EMAIL);
                 (
                     200,
@@ -1697,7 +1724,7 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         });
         let login = RunningLogin::start(home.command(
             &format!(
-                "gcloud auth login --force --client-id-file={}",
+                "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
                 client_path.display()
             ),
             &base,
@@ -1706,7 +1733,6 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         let redirect = query_param(&login.url, "redirect_uri").unwrap();
         send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
         let out = login.finish();
-        let _ = fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o700));
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
         assert_no_secrets("step3-fail", &out, None);
@@ -1715,11 +1741,15 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
                 && err.contains("--force"),
             "expected remediation with --force, got:\n{err}"
         );
-        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            .contains(FAKE_REFRESH_TOKEN));
-        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
-            .unwrap()
-            .contains("prev@example.invalid"));
+        assert!(
+            sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+                .contains(FAKE_REFRESH_TOKEN)
+        );
+        assert!(
+            fs::read_to_string(cfg.join("configurations/config_default"))
+                .unwrap()
+                .contains("prev@example.invalid")
+        );
         let token_calls_before = oauth_log.lock().unwrap().len();
         let fix = run_with_timeout(
             home.command(&format!("gcloud config set account {FAKE_EMAIL}"), &base),
@@ -1780,11 +1810,15 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
                 && err.contains("--force"),
             "expected remediation with --force, got:\n{err}"
         );
-        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            .contains(FAKE_REFRESH_TOKEN));
-        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
-            .unwrap()
-            .contains("prev@example.invalid"));
+        assert!(
+            sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+                .contains(FAKE_REFRESH_TOKEN)
+        );
+        assert!(
+            fs::read_to_string(cfg.join("configurations/config_default"))
+                .unwrap()
+                .contains("prev@example.invalid")
+        );
     }
 
     // Step 5 fail: non-default --configuration=work + --project=new-proj fails on config write.
@@ -1829,7 +1863,10 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         let redirect = query_param(&login.url, "redirect_uri").unwrap();
         send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
         let out = login.finish();
-        let _ = fs::set_permissions(cfg.join("configurations"), fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(
+            cfg.join("configurations"),
+            fs::Permissions::from_mode(0o700),
+        );
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
         assert_no_secrets("step5-fail", &out, None);
@@ -1839,8 +1876,10 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
             )) && err.contains("gcloud config set project new-proj --configuration work"),
             "expected remediation with --configuration work, got:\n{err}"
         );
-        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            .contains(FAKE_REFRESH_TOKEN));
+        assert!(
+            sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+                .contains(FAKE_REFRESH_TOKEN)
+        );
         let work_ini = fs::read_to_string(cfg.join("configurations/config_work")).unwrap();
         assert!(work_ini.contains("old-work@example.invalid"), "{work_ini}");
         assert!(work_ini.contains("old-proj"), "{work_ini}");
@@ -1885,7 +1924,7 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
         let login = RunningLogin::start(home.command(
             &format!(
-                "gcloud auth login --force --client-id-file={}",
+                "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
                 client_path.display()
             ),
             &base,
@@ -1898,16 +1937,23 @@ fn login_steps_1_through_6_partial_failures_and_remediation() {
         assert_eq!(out.status.code(), Some(0), "step 6 must exit 0:\n{err}");
         assert!(err.contains("WARNING"), "step 6 must warn:\n{err}");
         assert_no_secrets("step6-fail", &out, None);
-        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            .contains(FAKE_REFRESH_TOKEN));
+        assert!(
+            sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+                .contains(FAKE_REFRESH_TOKEN)
+        );
         assert_eq!(
-            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens"),
+            sqlite_query(
+                &cfg.join("access_tokens.db"),
+                "SELECT access_token FROM access_tokens"
+            ),
             "[]",
             "old token cache must be cleared and failed insert leaves no stale entry"
         );
-        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
-            .unwrap()
-            .contains(FAKE_EMAIL));
+        assert!(
+            fs::read_to_string(cfg.join("configurations/config_default"))
+                .unwrap()
+                .contains(FAKE_EMAIL)
+        );
     }
 }
 
@@ -1920,7 +1966,7 @@ fn login_without_expires_in_clears_old_token_cache_with_and_without_daemon() {
     home.write_file(".config/gcloud/active_config", "default", 0o600);
     home.write_file(
         ".config/gcloud/configurations/config_default",
-        &format!("[core]\naccount = {FAKE_EMAIL}\nproject = demo-proj\n"),
+        format!("[core]\naccount = {FAKE_EMAIL}\nproject = demo-proj\n"),
         0o600,
     );
 
@@ -1955,7 +2001,10 @@ fn login_without_expires_in_clears_old_token_cache_with_and_without_daemon() {
     let (api_base, api_log) = fake_server_with_headers(|req, auth| {
         if req.target.starts_with("/v1/projects") {
             if auth != "Bearer ya29.refreshed-fresh" {
-                return (401, r#"{"error":{"code":401,"message":"stale token"}}"#.into());
+                return (
+                    401,
+                    r#"{"error":{"code":401,"message":"stale token"}}"#.into(),
+                );
             }
             (
                 200,
@@ -2007,7 +2056,10 @@ fn login_without_expires_in_clears_old_token_cache_with_and_without_daemon() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens"),
+        sqlite_query(
+            &cfg.join("access_tokens.db"),
+            "SELECT access_token FROM access_tokens"
+        ),
         "[]",
         "old token cache must be cleared even when login returns no expires_in"
     );
