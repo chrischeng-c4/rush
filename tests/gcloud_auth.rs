@@ -2309,9 +2309,11 @@ finally:
         .collect()
 }
 
+type MockHook = Arc<Mutex<Option<Box<dyn Fn(&str) + Send>>>>;
+
 #[test]
 fn partial_failure_fixed_order_for_activate_revoke_and_adc_revoke() {
-    let hook_slot: Arc<Mutex<Option<Box<dyn Fn(&str) + Send>>>> = Arc::new(Mutex::new(None));
+    let hook_slot: MockHook = Arc::new(Mutex::new(None));
     let hook_bg = Arc::clone(&hook_slot);
     let Some(mock) = MockServer::start(move |req| {
         if let Some(cb) = hook_bg.lock().unwrap().take() {
@@ -2832,7 +2834,7 @@ con.close()
 
 #[test]
 fn fixed_order_step0_and_step_failures_and_remediation() {
-    let hook_slot: Arc<Mutex<Option<Box<dyn Fn(&str) + Send>>>> = Arc::new(Mutex::new(None));
+    let hook_slot: MockHook = Arc::new(Mutex::new(None));
     let hook_bg = Arc::clone(&hook_slot);
     let token_val: Arc<Mutex<String>> = Arc::new(Mutex::new("ya29.NEW_FIXED_ORDER_TOK".into()));
     let tok_bg = Arc::clone(&token_val);
@@ -3323,6 +3325,169 @@ fn fixed_order_step0_and_step_failures_and_remediation() {
         }
     }
 
+    // --- AC5: revoke steps 1, 2, 4 + --all stops on 2nd account ---
+    {
+        // Step 1: Google /revoke returns 500 -> exit 1, local cred/cache/config unchanged
+        {
+            let tmp = TempDir::new("rev-step1");
+            let home = tmp.path().join("home");
+            let cfg = home.join(".config/gcloud");
+            let daemon = tmp.path().join("daemon");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&daemon).unwrap();
+            let email = "rev1@example.com";
+            write_active_config(&cfg, Some(email), Some("demo-proj"));
+            seed_sqlite_credential(
+                &cfg,
+                email,
+                &user_cred_json("c", "csec-secret-val", "1//secret-refresh"),
+            );
+            seed_sqlite_access_token(
+                &cfg,
+                email,
+                "ya29.OLD_CACHED_TOK",
+                "2030-01-01 00:00:00",
+                None,
+            );
+            *revoke_status.lock().unwrap() = 500;
+            let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+            let (rc, _, err) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg,
+                &daemon,
+                "gcloud auth revoke",
+                &env,
+            ));
+            *revoke_status.lock().unwrap() = 200;
+            assert_eq!(rc, 1, "revoke step 1 failure must exit 1: {err}");
+            assert_eq!(
+                sqlite_query(
+                    &cfg.join("credentials.db"),
+                    "SELECT account_id FROM credentials"
+                )
+                .len(),
+                1
+            );
+            assert_eq!(
+                sqlite_query(
+                    &cfg.join("access_tokens.db"),
+                    "SELECT account_id FROM access_tokens"
+                )
+                .len(),
+                1
+            );
+            assert!(
+                fs::read_to_string(cfg.join("configurations/config_default"))
+                    .unwrap()
+                    .contains(email)
+            );
+            assert_no_secrets(&err, &[]);
+        }
+
+        // Step 2: access_tokens.db DELETE fails -> exit 1, cred & config unchanged, Google revoked noted
+        {
+            let tmp = TempDir::new("rev-step2");
+            let home = tmp.path().join("home");
+            let cfg = home.join(".config/gcloud");
+            let daemon = tmp.path().join("daemon");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&daemon).unwrap();
+            let email = "rev2@example.com";
+            write_active_config(&cfg, Some(email), Some("demo-proj"));
+            seed_sqlite_credential(
+                &cfg,
+                email,
+                &user_cred_json("c", "csec-secret-val", "1//secret-refresh"),
+            );
+            seed_sqlite_access_token(
+                &cfg,
+                email,
+                "ya29.OLD_CACHED_TOK",
+                "2030-01-01 00:00:00",
+                None,
+            );
+            sqlite_exec(
+                &cfg.join("access_tokens.db"),
+                "CREATE TRIGGER fail_rev_del BEFORE DELETE ON access_tokens BEGIN SELECT RAISE(ABORT, 'inj_rev_step2'); END;",
+            );
+            let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+            let (rc, _, err) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg,
+                &daemon,
+                "gcloud auth revoke",
+                &env,
+            ));
+            assert_eq!(rc, 1, "revoke step 2 failure must exit 1: {err}");
+            assert_eq!(
+                sqlite_query(
+                    &cfg.join("credentials.db"),
+                    "SELECT account_id FROM credentials"
+                )
+                .len(),
+                1
+            );
+            assert!(
+                fs::read_to_string(cfg.join("configurations/config_default"))
+                    .unwrap()
+                    .contains(email)
+            );
+            assert!(err
+                .to_ascii_lowercase()
+                .contains("already revoked at google"));
+            assert_no_secrets(&err, &[]);
+        }
+
+        // Step 4: legacy dir made 0o500 during /revoke -> exit 1, DB rows removed, leftover path listed
+        {
+            let tmp = TempDir::new("rev-step4");
+            let home = tmp.path().join("home");
+            let cfg = home.join(".config/gcloud");
+            let daemon = tmp.path().join("daemon");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&daemon).unwrap();
+            let email = "rev4@example.com";
+            write_active_config(&cfg, Some(email), Some("demo-proj"));
+            seed_sqlite_credential(
+                &cfg,
+                email,
+                &user_cred_json("c", "csec-secret-val", "1//secret-refresh"),
+            );
+            let leg = cfg.join("legacy_credentials").join(email);
+            fs::create_dir_all(&leg).unwrap();
+            fs::write(leg.join("adc.json"), b"{}").unwrap();
+            let leg_hook = leg.clone();
+            *hook_slot.lock().unwrap() = Some(Box::new(move |path| {
+                if path == "/revoke" {
+                    let _ = fs::set_permissions(&leg_hook, fs::Permissions::from_mode(0o500));
+                }
+            }));
+            let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+            let (rc, _, err) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg,
+                &daemon,
+                "gcloud auth revoke",
+                &env,
+            ));
+            fs::set_permissions(&leg, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(rc, 1, "revoke step 4 failure must exit 1: {err}");
+            assert!(sqlite_query(
+                &cfg.join("credentials.db"),
+                "SELECT account_id FROM credentials"
+            )
+            .is_empty());
+            assert!(
+                err.contains("adc.json"),
+                "must list leftover legacy path: {err}"
+            );
+            assert!(err
+                .to_ascii_lowercase()
+                .contains("already revoked at google"));
+            assert_no_secrets(&err, &[]);
+        }
+    }
+
     // --- AC5: revoke --all stops on 2nd account and lists completed & remaining ---
     {
         let tmp = TempDir::new("revoke-all-stop");
@@ -3374,23 +3539,41 @@ fn fixed_order_step0_and_step_failures_and_remediation() {
     {
         let tmp = TempDir::new("uninspectable-paths");
         let home = tmp.path().join("home");
-        let cfg = home.join("not-a-dir");
+        let cfg = home.join(".config/gcloud");
         let daemon = tmp.path().join("daemon");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&daemon).unwrap();
-        fs::write(&cfg, b"block").unwrap();
+        write_active_config(&cfg, Some("u@example.com"), Some("demo-proj"));
+        // Symlink self-loop triggers ELOOP on fs::metadata (non-NotFound error).
+        let cred_loop = cfg.join("credentials.db");
+        std::os::unix::fs::symlink(&cred_loop, &cred_loop).unwrap();
+        let adc_loop = cfg.join("application_default_credentials.json");
+        std::os::unix::fs::symlink(&adc_loop, &adc_loop).unwrap();
         let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
 
         let (rc_list, _, err_list) =
             out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth list", &env));
-        assert_eq!(rc_list, 1, "auth list on ENOTDIR must exit 1: {err_list}");
+        assert_eq!(rc_list, 1, "auth list on ELOOP must exit 1: {err_list}");
         assert!(
             !err_list.contains("No credentialed accounts"),
             "must not claim no accounts when store cannot be inspected: {err_list}"
         );
         assert!(
             err_list.contains("credentials.db"),
-            "must name path: {err_list}"
+            "must name credentials.db path: {err_list}"
+        );
+
+        let (rc_rev, _, err_rev) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            "gcloud auth revoke",
+            &env,
+        ));
+        assert_eq!(rc_rev, 1, "auth revoke on ELOOP must exit 1: {err_rev}");
+        assert!(
+            err_rev.contains("credentials.db"),
+            "revoke must name credentials.db path: {err_rev}"
         );
 
         let (rc_adc, _, err_adc) = out_tuple(&rush_gcloud(
@@ -3400,7 +3583,7 @@ fn fixed_order_step0_and_step_failures_and_remediation() {
             "gcloud auth application-default revoke --quiet",
             &env,
         ));
-        assert_eq!(rc_adc, 1, "adc revoke on ENOTDIR must exit 1: {err_adc}");
+        assert_eq!(rc_adc, 1, "adc revoke on ELOOP must exit 1: {err_adc}");
         assert!(
             !err_adc.contains("have not been set up"),
             "must not claim ADC not set up when path cannot be inspected: {err_adc}"

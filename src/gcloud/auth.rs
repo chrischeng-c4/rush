@@ -28,7 +28,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::curl_ffi::CurlClient;
-use crate::gcloud::store::Store;
+use crate::gcloud::store::{ActivateWriteError, ActivateWriteRequest, RefreshLock, Store};
 use crate::gcloud::token::{self, RevokeOutcome, TEST_OAUTH_BASE_ENV};
 use crate::gcloud::{write_json_pretty, GlobalFlags, LoadedConfig};
 use crate::google::{http, local, CliOutput, Env};
@@ -579,23 +579,78 @@ fn run_revoke(
         }
     }
 
+    // Step 0: check ALL target accounts and config writability BEFORE any
+    // remote Google revocation or local change.
+    if let Err(e) = store.check_common_write_targets(false) {
+        return err_out("auth.revoke", &e.to_string());
+    }
+    for acct in &targets {
+        if let Err(e) = store.check_legacy_write_targets(acct) {
+            return err_out("auth.revoke", &e.to_string());
+        }
+    }
+    if let Some(ref acct) = active_account {
+        if targets.iter().any(|t| t == acct) {
+            if target_cfg == Some("NONE") {
+                return err_out(
+                    "auth.revoke",
+                    &crate::gcloud::config_write::ConfigError::ReadOnlyConfiguration("NONE".into())
+                        .to_string(),
+                );
+            }
+            if let Err(e) = crate::gcloud::config_write::check_target_config_writable(
+                &cfg.config_dir,
+                target_cfg,
+                &[],
+            ) {
+                return err_out("auth.revoke", &e.to_string());
+            }
+        }
+    }
+
     let mut stderr = String::new();
     let mut revoked_user_cred = false;
+    let mut completed: Vec<&str> = Vec::new();
 
-    for acct in &targets {
+    let progress_note = |done: &[&str], idx: usize| -> String {
+        if targets.len() <= 1 {
+            return String::new();
+        }
+        let rest: Vec<&str> = targets[idx..].iter().map(String::as_str).collect();
+        let done_s = if done.is_empty() {
+            "none".to_string()
+        } else {
+            done.join(", ")
+        };
+        format!(
+            " Completed: [{done_s}]; unprocessed: [{}].",
+            rest.join(", ")
+        )
+    };
+
+    for (idx, acct) in targets.iter().enumerate() {
         let cred = match store.credential(acct) {
             Ok(Some(c)) => c,
             Ok(None) => {
                 return err_out(
                     "auth.revoke",
-                    &format!("No credentials available for account [{acct}]."),
+                    &format!(
+                        "No credentials available for account [{acct}].{}",
+                        progress_note(&completed, idx)
+                    ),
                 );
             }
-            Err(e) => return err_out("auth.revoke", &e.to_string()),
+            Err(e) => {
+                return err_out(
+                    "auth.revoke",
+                    &format!("{e}{}", progress_note(&completed, idx)),
+                );
+            }
         };
 
         let cred_type = cred.get_str("type").unwrap_or("");
         let mut server_revoked = false;
+        // Step 1: remote revocation (only authorized_user; unlocked).
         if cred_type == "authorized_user" {
             match token::revoke_user_credential(&cred, oauth_base) {
                 Ok(RevokeOutcome::Revoked) => {
@@ -609,7 +664,13 @@ fn run_revoke(
                     ));
                 }
                 Err(e) => {
-                    return err_out("auth.revoke", &e.to_string());
+                    return err_out(
+                        "auth.revoke",
+                        &format!(
+                            "Revoking [{acct}] at Google failed (local credentials unchanged): {e}{}",
+                            progress_note(&completed, idx)
+                        ),
+                    );
                 }
             }
         } else if cred_type == "service_account" || acct.ends_with(".gserviceaccount.com") {
@@ -622,52 +683,89 @@ fn run_revoke(
             ));
         }
 
-        // Remove local credential stores FIRST so a SQLite/file failure never
-        // clears `core/account` while the credential is still present.
-        if let Err(e) = store.remove(acct) {
-            if server_revoked {
-                invalidate_daemon_cache(&cfg.config_dir, env);
+        let remote_note = if server_revoked {
+            format!("Token for [{acct}] was already revoked at Google (no longer usable); ")
+        } else {
+            String::new()
+        };
+
+        // Steps 2–5: acquire the shared refresh lock (`RefreshLock` first, then `config_sentinel`).
+        let lock = match RefreshLock::acquire(&cfg.config_dir) {
+            Ok(l) => l,
+            Err(e) => {
                 return err_out(
                     "auth.revoke",
                     &format!(
-                        "Token for [{acct}] was already revoked at Google (no longer usable), but local removal failed: {e}; active configuration [core/account] was left unchanged."
+                        "{remote_note}failed to acquire credential lock for [{acct}]: {e}; local credentials and active configuration [core/account] were left unchanged.{}",
+                        progress_note(&completed, idx)
                     ),
                 );
             }
+        };
+
+        // Step 2: delete token cache.
+        if let Err(e) = store.remove_access_token(acct) {
             return err_out(
                 "auth.revoke",
                 &format!(
-                    "Failed to remove local credentials for [{acct}]: {e}; active configuration [core/account] was left unchanged."
+                    "{remote_note}failed to remove cached token for [{acct}]: {e}; credentials and active configuration [core/account] were left unchanged.{}",
+                    progress_note(&completed, idx)
                 ),
             );
         }
 
+        // Step 3: delete credentials.db row.
+        if let Err(e) = store.remove_credential_row_only(acct) {
+            invalidate_daemon_cache(&cfg.config_dir, env);
+            return err_out(
+                "auth.revoke",
+                &format!(
+                    "{remote_note}failed to remove local credentials for [{acct}]: {e}; active configuration [core/account] was left unchanged.{}",
+                    progress_note(&completed, idx)
+                ),
+            );
+        }
+
+        // Step 4: delete known legacy files (directory removed only if empty).
+        if let Err(e) = store.remove_legacy_known_files(acct) {
+            invalidate_daemon_cache(&cfg.config_dir, env);
+            return err_out(
+                "auth.revoke",
+                &format!(
+                    "{remote_note}credentials for [{acct}] were removed from the database, but removing legacy files failed: {e}.{}",
+                    progress_note(&completed, idx)
+                ),
+            );
+        }
+
+        // Step 5: clear core/account only after credentials are removed.
         if active_account.as_deref() == Some(acct.as_str()) {
-            let target_cfg =
-                if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
-                    None
-                } else {
-                    Some(cfg.active_name.as_str())
-                };
-            if let Err(e) = crate::gcloud::config_write::unset_property(
+            let unset_res = crate::gcloud::config_write::unset_property(
                 &cfg.config_dir,
                 target_cfg,
                 "core",
                 "account",
-            ) {
+            );
+            drop(lock);
+            if let Err(e) = unset_res {
                 invalidate_daemon_cache(&cfg.config_dir, env);
                 let msg = if server_revoked {
                     format!(
-                        "Token for [{acct}] was already revoked at Google (no longer usable); credentials were removed locally, but clearing core/account failed: {e}"
+                        "{remote_note}credentials for [{acct}] were removed locally, but clearing core/account failed: {e}. Run `gcloud config unset account` to clear the active account.{}",
+                        progress_note(&completed, idx)
                     )
                 } else {
                     format!(
-                        "Credentials for [{acct}] were removed locally, but clearing core/account failed: {e}"
+                        "Credentials for [{acct}] were removed locally, but clearing core/account failed: {e}. Run `gcloud config unset account` to clear the active account.{}",
+                        progress_note(&completed, idx)
                     )
                 };
                 return err_out("auth.revoke", &msg);
             }
+        } else {
+            drop(lock);
         }
+        completed.push(acct.as_str());
     }
 
     // Immediately evict daemon RAM token cache for this config_dir so revoked
@@ -785,139 +883,126 @@ fn run_activate_service_account(
         }
     }
 
-    // Validate target configuration and property values BEFORE sending any OAuth
-    // exchange or writing any credential/config files so validation failures
-    // never leave half-written state.
+    // Step 0: check target configuration, property values, database paths, and
+    // legacy directory BEFORE sending any OAuth exchange or writing anything.
     let target_cfg =
         if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
             None
         } else {
             Some(cfg.active_name.as_str())
         };
-    if cfg.active_name == "NONE" {
-        return Some(err_out(
-            "auth.activate-service-account",
-            &crate::gcloud::config_write::ConfigError::ReadOnlyConfiguration("NONE".into())
-                .to_string(),
-        ));
+    let mut cfg_props: Vec<(&str, &str, &str)> = vec![("core", "account", key_email)];
+    if let Some(ref project) = flags.project {
+        cfg_props.push(("core", "project", project.as_str()));
     }
-    if let Some(name) = target_cfg {
-        let cfg_file = cfg
-            .config_dir
-            .join("configurations")
-            .join(format!("config_{name}"));
-        if !cfg_file.exists() && name != "default" {
-            return Some(err_out(
-                "auth.activate-service-account",
-                &format!("Cannot set property in configuration [{name}], it does not exist."),
-            ));
-        }
-    }
-    if let Err(e) =
-        crate::gcloud::config_write::validate_property_value("core", "account", key_email)
-    {
+    if let Err(e) = crate::gcloud::config_write::check_target_config_writable(
+        &cfg.config_dir,
+        target_cfg,
+        &cfg_props,
+    ) {
         return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
-    if let Some(ref project) = flags.project {
-        if let Err(e) =
-            crate::gcloud::config_write::validate_property_value("core", "project", project)
-        {
-            return Some(err_out("auth.activate-service-account", &e.to_string()));
-        }
+    let store = match Store::open(&cfg.config_dir) {
+        Ok(s) => s,
+        Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
+    };
+    if let Err(e) = store.check_common_write_targets(false) {
+        return Some(err_out("auth.activate-service-account", &e.to_string()));
+    }
+    if let Err(e) = store.check_legacy_write_targets(key_email) {
+        return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
 
+    // Exchange with Google (unlocked).
     let (account, normalized_cred, cached_token) =
         match token::validate_and_exchange_service_account(&json, oauth_base) {
             Ok(v) => v,
             Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
         };
 
-    let store = match Store::open(&cfg.config_dir) {
-        Ok(s) => s,
-        Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
-    };
-    let mut prev_snap = match store.snapshot_account(&account) {
-        Ok(s) => s,
-        Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
-    };
-    let prev_account = cfg.property("core", "account").map(str::to_string);
+    // Steps 1–6 via shared write helper (fixed order, no automatic rollback).
+    let cfg_flag = flags
+        .configuration
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map(|n| format!(" --configuration={n}"))
+        .unwrap_or_default();
+    let proj_hint = flags
+        .project
+        .as_deref()
+        .map(|p| format!(" and `gcloud config set project {p}{cfg_flag}`"))
+        .unwrap_or_default();
 
-    let with_rollback = |err_msg: String,
-                         snap: &crate::gcloud::store::AccountSnapshot,
-                         store: &Store|
-     -> CliOutput {
-        match snap.restore_with_report(store) {
-            Ok(preserved) if preserved.is_empty() => {
-                err_out("auth.activate-service-account", &err_msg)
-            }
-            Ok(preserved) => err_out(
+    let outcome = match store.store_activated_credential(&ActivateWriteRequest {
+        account: &account,
+        cred: &normalized_cred,
+        token: Some(&cached_token),
+        update_adc: false,
+        configuration: target_cfg,
+        project: flags.project.as_deref(),
+        activate: true,
+    }) {
+        Ok(o) => o,
+        Err(ActivateWriteError::Step1TokenClear(e)) => {
+            return Some(err_out(
                 "auth.activate-service-account",
                 &format!(
-                    "{err_msg}; preserved newer concurrent update in: {}",
-                    preserved.join(", ")
+                    "Failed to clear old token cache for [{account}]: {e}. Existing credentials and configuration are unchanged. Fix the issue and rerun the same command."
                 ),
-            ),
-            Err(re) => err_out(
+            ));
+        }
+        Err(ActivateWriteError::Step2Credential(e)) => {
+            invalidate_daemon_cache(&cfg.config_dir, env);
+            return Some(err_out(
                 "auth.activate-service-account",
-                &format!("{err_msg}; additionally, {re}"),
-            ),
+                &format!(
+                    "Old token cache was cleared, but writing credentials.db for [{account}] failed: {e}. Existing credentials remain usable (next use will re-fetch a token). Fix the issue and rerun the same command."
+                ),
+            ));
+        }
+        Err(ActivateWriteError::Step3Legacy(e)) => {
+            invalidate_daemon_cache(&cfg.config_dir, env);
+            return Some(err_out(
+                "auth.activate-service-account",
+                &format!(
+                    "Credentials for [{account}] were saved to credentials.db, but updating legacy_credentials failed: {e}. Active account is unchanged. Run `gcloud config set account {account}{cfg_flag}` to use it, or fix the issue and rerun the same command to finish writing legacy files."
+                ),
+            ));
+        }
+        Err(ActivateWriteError::Step4Adc(e)) => {
+            invalidate_daemon_cache(&cfg.config_dir, env);
+            return Some(err_out(
+                "auth.activate-service-account",
+                &format!(
+                    "Credentials for [{account}] were saved, but updating ADC failed: {e}. Old ADC and active account are unchanged. Run `gcloud config set account {account}{cfg_flag}` to use it, or fix the issue and rerun the same command."
+                ),
+            ));
+        }
+        Err(ActivateWriteError::Step5Config(e)) => {
+            invalidate_daemon_cache(&cfg.config_dir, env);
+            return Some(err_out(
+                "auth.activate-service-account",
+                &format!(
+                    "Credentials for [{account}] were saved, but updating configuration failed: {e}. Both core/account and core/project are unchanged. Run `gcloud config set account {account}{cfg_flag}`{proj_hint} (no re-authentication needed)."
+                ),
+            ));
         }
     };
-
-    if let Err(e) = store.save_credential_tracked(&account, &normalized_cred, &mut prev_snap) {
-        return Some(err_out("auth.activate-service-account", &e.to_string()));
-    }
-    if let Err(e) = store.save_cached_token_tracked(&account, &cached_token, &mut prev_snap) {
-        return Some(with_rollback(e.to_string(), &prev_snap, &store));
-    }
-
-    if let Err(e) = crate::gcloud::config_write::set_property(
-        &cfg.config_dir,
-        target_cfg,
-        "core",
-        "account",
-        &account,
-    ) {
-        return Some(with_rollback(e.to_string(), &prev_snap, &store));
-    }
-    if let Some(ref project) = flags.project {
-        if let Err(e) = crate::gcloud::config_write::set_property(
-            &cfg.config_dir,
-            target_cfg,
-            "core",
-            "project",
-            project,
-        ) {
-            let cfg_rb = match prev_account.as_deref() {
-                Some(old) => crate::gcloud::config_write::set_property(
-                    &cfg.config_dir,
-                    target_cfg,
-                    "core",
-                    "account",
-                    old,
-                ),
-                None => crate::gcloud::config_write::unset_property(
-                    &cfg.config_dir,
-                    target_cfg,
-                    "core",
-                    "account",
-                ),
-            };
-            let msg = match cfg_rb {
-                Ok(()) => e.to_string(),
-                Err(ce) => format!("{e}; additionally, restoring core/account failed: {ce}"),
-            };
-            return Some(with_rollback(msg, &prev_snap, &store));
-        }
-    }
 
     invalidate_daemon_cache(&cfg.config_dir, env);
 
-    Some(local(
-        0,
-        String::new(),
-        format!("Activated service account credentials for: [{account}]\n"),
-    ))
+    let mut stderr = String::new();
+    if let Some(w) = outcome.cache_warning {
+        stderr.push_str(&format!(
+            "WARNING: Could not cache access token for [{account}]: {}. Next command will fetch a new token.\n",
+            token::scrub_secrets(&w, &[&cached_token.token])
+        ));
+    }
+    stderr.push_str(&format!(
+        "Activated service account credentials for: [{account}]\n"
+    ));
+
+    Some(local(0, String::new(), stderr))
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,6 +1102,10 @@ fn run_adc_revoke(cfg: &LoadedConfig, flags: &GlobalFlags, oauth_base: Option<&s
             "The given credential file is a service account credential, and cannot be revoked.",
         );
     }
+    // Step 0: check ADC can be removed before prompting or revoking at Google.
+    if let Err(e) = store.check_adc_removable() {
+        return err_out("auth.application-default.revoke", &e.to_string());
+    }
 
     let disable_prompts = flags.quiet
         || cfg
@@ -1114,6 +1203,10 @@ fn run_adc_set_quota_project(
             "auth.application-default.set-quota-project",
             "The application default credentials are not user credentials, quota project cannot be added.",
         );
+    }
+    // Step 0: check ADC directory is writable before token refresh or remote IAM check.
+    if let Err(e) = store.check_common_write_targets(true) {
+        return err_out("auth.application-default.set-quota-project", &e.to_string());
     }
 
     // Refresh the ADC token (specifically from the default ADC file, not
