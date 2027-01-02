@@ -3752,28 +3752,7 @@ fn fixed_order_step0_and_step_failures_and_remediation() {
         let (r2, _, e2) = h2.join().unwrap();
         assert_eq!(r1, 0, "config a activate failed: {e1}");
         assert_eq!(r2, 0, "config b activate failed: {e2}");
-        let cred_val = sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            [0][0]
-            .clone();
-        let adc_val =
-            fs::read_to_string(cfg.join("legacy_credentials").join(email).join("adc.json"))
-                .unwrap();
-        let key_id = if cred_val.contains("fake-key-id-002") {
-            "fake-key-id-002"
-        } else {
-            "fake-key-id-001"
-        };
-        assert!(
-            adc_val.contains(key_id),
-            "credentials.db and legacy adc.json must match the SAME credential ({key_id}): adc={adc_val}"
-        );
-        assert!(
-            cfg.join("legacy_credentials")
-                .join(email)
-                .join(".boto")
-                .is_file(),
-            ".boto must exist"
-        );
+        assert_ac6_store_consistency(&cfg, email, &["fake-key-id-001", "fake-key-id-002"]);
         let _ = env;
     }
 
@@ -3895,6 +3874,7 @@ fn round5_step0_remediation_revoke_and_concurrency() {
         // Case i: CLOUDSDK_CONFIG is a regular file (ENOTDIR) -> revoke & activate also exit 1
         let cfg_file = home.join("cfg-is-file");
         fs::write(&cfg_file, b"block").unwrap();
+        mock.take_requests();
         for cmd in [
             "gcloud auth revoke".to_string(),
             format!(
@@ -3910,10 +3890,15 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             );
             assert_no_secrets(&err);
         }
+        assert!(
+            mock.take_requests().is_empty(),
+            "ENOTDIR cases must send 0 requests"
+        );
 
         // Case ii: active_config is a directory -> all 4 commands exit 1 naming active_config
         let cfg_ac = home.join("cfg-bad-active");
         fs::create_dir_all(cfg_ac.join("active_config")).unwrap();
+        mock.take_requests();
         for cmd in [
             "gcloud auth list".to_string(),
             "gcloud auth revoke".to_string(),
@@ -3934,6 +3919,10 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             );
             assert_no_secrets(&err);
         }
+        assert!(
+            mock.take_requests().is_empty(),
+            "unreadable active_config cases must send 0 requests"
+        );
 
         // Case iii: config_default is malformed INI -> all 4 commands exit 1 naming config_default
         let cfg_ini = home.join("cfg-bad-ini");
@@ -3944,6 +3933,7 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             "[core\nbroken ini\n",
         )
         .unwrap();
+        mock.take_requests();
         for cmd in [
             "gcloud auth list".to_string(),
             "gcloud auth revoke".to_string(),
@@ -3964,6 +3954,10 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             );
             assert_no_secrets(&err);
         }
+        assert!(
+            mock.take_requests().is_empty(),
+            "malformed config_default cases must send 0 requests"
+        );
 
         // Case iv: uninspectable legacy_credentials (ELOOP) on revoke exits 1 naming path
         let cfg_leg = home.join("cfg-leg-eloop");
@@ -3997,6 +3991,106 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             "must name legacy_credentials path: {err}"
         );
         assert_no_secrets(&err);
+
+        // Case v: explicit empty `project =` in config (default and trial) vs unset project
+        for cfg_name in ["default", "trial"] {
+            let cfg_empty = home.join(format!("cfg-empty-proj-{cfg_name}"));
+            fs::create_dir_all(cfg_empty.join("configurations")).unwrap();
+            fs::write(cfg_empty.join("active_config"), cfg_name).unwrap();
+            let ini_path = cfg_empty
+                .join("configurations")
+                .join(format!("config_{cfg_name}"));
+            fs::write(&ini_path, "[core]\naccount = u@example.com\nproject =\n").unwrap();
+            seed_sqlite_credential(
+                &cfg_empty,
+                "u@example.com",
+                &user_cred_json("c", "r5-csec-secret-val", "1//r5-secret-refresh"),
+            );
+            let adc = cfg_empty.join("application_default_credentials.json");
+            fs::write(
+                &adc,
+                user_cred_json("c", "r5-csec-secret-val", "1//r5-secret-refresh"),
+            )
+            .unwrap();
+            fs::set_permissions(&adc, fs::Permissions::from_mode(0o600)).unwrap();
+
+            mock.take_requests();
+            for cmd in [
+                "gcloud auth list",
+                "gcloud auth revoke",
+                "gcloud auth revoke --all",
+                "gcloud auth application-default revoke --quiet",
+            ] {
+                let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg_empty, &daemon, cmd, &env));
+                assert_eq!(
+                    rc, 1,
+                    "empty project= in {cfg_name} for `{cmd}` must exit 1 (not 3): {err}"
+                );
+                assert!(
+                    err.to_ascii_lowercase().contains("project")
+                        && err.to_ascii_lowercase().contains("empty"),
+                    "empty project= error for `{cmd}` must explain empty project: {err}"
+                );
+                assert!(
+                    err.contains(&format!("config_{cfg_name}")),
+                    "empty project= error for `{cmd}` must name config_{cfg_name}: {err}"
+                );
+                assert_no_secrets(&err);
+            }
+            assert!(
+                mock.take_requests().is_empty(),
+                "empty project= in {cfg_name} must send 0 requests"
+            );
+            assert_eq!(
+                sqlite_query(
+                    &cfg_empty.join("credentials.db"),
+                    "SELECT account_id FROM credentials"
+                )
+                .len(),
+                1,
+                "credentials.db must remain untouched on empty project= in {cfg_name}"
+            );
+            assert!(
+                adc.is_file(),
+                "ADC must remain untouched on empty project= in {cfg_name}"
+            );
+
+            // Contrast: UNSET project (key omitted) must succeed normally.
+            fs::write(&ini_path, "[core]\naccount = u@example.com\n").unwrap();
+            let (rc_list, _, err_list) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg_empty,
+                &daemon,
+                "gcloud auth list",
+                &env,
+            ));
+            assert_eq!(
+                rc_list, 0,
+                "unset project auth list must succeed: {err_list}"
+            );
+            let (rc_rev, _, err_rev) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg_empty,
+                &daemon,
+                "gcloud auth revoke",
+                &env,
+            ));
+            assert_eq!(
+                rc_rev, 0,
+                "unset project auth revoke must succeed: {err_rev}"
+            );
+            let (rc_adc, _, err_adc) = out_tuple(&rush_gcloud(
+                &home,
+                &cfg_empty,
+                &daemon,
+                "gcloud auth application-default revoke --quiet",
+                &env,
+            ));
+            assert_eq!(
+                rc_adc, 0,
+                "unset project adc revoke must succeed: {err_adc}"
+            );
+        }
     }
 
     // --- 1c. activate validates EFFECTIVE core/project (existing invalid project stops at step 0) ---
@@ -4456,26 +4550,7 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             e2.contains("--configuration=b"),
             "config b step 5 error must print --configuration=b: {e2}"
         );
-        let cred_val = sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
-            [0][0]
-            .clone();
-        let adc_val =
-            fs::read_to_string(cfg.join("legacy_credentials").join(email).join("adc.json"))
-                .unwrap();
-        let key_id = if cred_val.contains("fake-key-id-002") {
-            "fake-key-id-002"
-        } else {
-            "fake-key-id-001"
-        };
-        assert!(
-            adc_val.contains(key_id),
-            "credentials.db and adc.json must match ({key_id}): {adc_val}"
-        );
-        assert!(cfg
-            .join("legacy_credentials")
-            .join(email)
-            .join(".boto")
-            .is_file());
+        assert_ac6_store_consistency(&cfg, email, &["fake-key-id-001", "fake-key-id-002"]);
         let (rt, ot, et) = out_tuple(&rush_gcloud(
             &home,
             &cfg,
@@ -4617,4 +4692,69 @@ fn round5_step0_remediation_revoke_and_concurrency() {
         drop(lock_file);
         daemon.stop();
     }
+}
+
+fn assert_ac6_store_consistency(cfg: &Path, email: &str, allowed_key_ids: &[&str]) {
+    let db_path = cfg.join("credentials.db");
+    let adc_path = cfg.join("legacy_credentials").join(email).join("adc.json");
+    let boto_path = cfg.join("legacy_credentials").join(email).join(".boto");
+    let out = run_python(
+        r#"
+import json, sqlite3, sys
+db_path, account, adc_path, boto_path = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+rows = conn.execute("SELECT value FROM credentials WHERE account_id = ?", (account,)).fetchall()
+conn.close()
+assert len(rows) == 1, f"expected 1 credential row for {account}, got {len(rows)}"
+db_val = rows[0][0]
+if isinstance(db_val, bytes):
+    db_val = db_val.decode("utf-8")
+db_key_id = json.loads(db_val)["private_key_id"]
+with open(adc_path, encoding="utf-8") as f:
+    adc_key_id = json.load(f)["private_key_id"]
+boto_key_file = None
+with open(boto_path, encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if s.startswith("gs_service_key_file"):
+            boto_key_file = s.split("=", 1)[1].strip()
+print(json.dumps({"db": db_key_id, "adc": adc_key_id, "boto": boto_key_file}))
+"#,
+        &[
+            db_path.to_str().unwrap(),
+            email,
+            adc_path.to_str().unwrap(),
+            boto_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "AC6 consistency python check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = String::from_utf8_lossy(&out.stdout);
+    let info = parsed.trim();
+    let matched_id = allowed_key_ids
+        .iter()
+        .copied()
+        .find(|id| info.contains(&format!(r#""db": "{id}""#)))
+        .unwrap_or_else(|| {
+            panic!("credentials.db row for {email} must have one of {allowed_key_ids:?}: {info}")
+        });
+    assert!(
+        info.contains(&format!(r#""adc": "{matched_id}""#)),
+        "adc.json private_key_id must match credentials.db ({matched_id}): {info}"
+    );
+    let boto_out = fs::read_to_string(&boto_path).unwrap();
+    let boto_target = boto_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gs_service_key_file"))
+        .and_then(|r| r.trim_start().strip_prefix('='))
+        .map(str::trim)
+        .unwrap_or_else(|| panic!(".boto missing gs_service_key_file: {boto_out}"));
+    assert_eq!(
+        boto_target,
+        adc_path.to_str().unwrap(),
+        ".boto gs_service_key_file must point to {adc_path:?}: {boto_out}"
+    );
 }
