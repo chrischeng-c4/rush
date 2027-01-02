@@ -708,7 +708,7 @@ ga	audit-manager enrollments add	unsupported	-		0	19
 ga	audit-manager operations describe	unsupported	-		0	19
 ga	auth activate-refresh-token	unsupported	-		0	16
 ga	auth activate-service-account	partial	in-process	auth activate-service-account --key-file=key.json	5	19
-ga	auth application-default login	partial	in-process	auth application-default login	9	22
+ga	auth application-default login	partial	in-process	auth application-default login	7	22
 ga	auth application-default print-access-token	partial	in-process	auth application-default print-access-token	5	18
 ga	auth application-default revoke	partial	in-process	auth application-default revoke	4	16
 ga	auth application-default set-quota-project	partial	in-process	auth application-default set-quota-project core/project	4	16
@@ -720,7 +720,7 @@ ga	auth enterprise-certificate-config create macos	unsupported	-		0	22
 ga	auth enterprise-certificate-config create windows	unsupported	-		0	23
 ga	auth git-helper	unsupported	-		0	16
 ga	auth list	partial	in-process	auth list	6	21
-ga	auth login	partial	in-process	auth login	12	25
+ga	auth login	partial	in-process	auth login	11	25
 ga	auth print-access-token	partial	daemon	auth print-access-token	4	17
 ga	auth print-identity-token	partial	in-process	auth print-identity-token	5	20
 ga	auth print-refresh-token	unsupported	-		0	16
