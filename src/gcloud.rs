@@ -840,6 +840,14 @@ impl LoadedConfig {
             .map(String::as_str)
     }
 
+    #[cfg(target_os = "macos")]
+    fn has_empty_core_project(&self) -> bool {
+        self.props
+            .get("core")
+            .and_then(|s| s.get("project"))
+            .is_some_and(String::is_empty)
+    }
+
     fn nonstandard_auth_reason(&self) -> Option<&'static str> {
         let set = |s, k| {
             self.property(s, k)
@@ -982,15 +990,13 @@ fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput
             auth::AuthAction::PrintAccessToken { format: None, .. }
         );
         if !is_plain_print_token {
-            let allow_empty_ini_project =
-                matches!(auth_action, auth::AuthAction::ActivateServiceAccount { .. });
             let cmd_name = auth_action.cmd_name();
             let cfg = match load_effective_config_with(
                 prog,
                 &auth_flags,
                 env.vars,
                 env.temp,
-                allow_empty_ini_project,
+                true,
                 |failure| match failure {
                     None => None,
                     Some((path, reason, true)) => {
@@ -1021,6 +1027,21 @@ fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput
                 Ok(c) => c,
                 Err(out) => return out,
             };
+            if !matches!(auth_action, auth::AuthAction::ActivateServiceAccount { .. })
+                && cfg.has_empty_core_project()
+            {
+                let cfg_file = cfg
+                    .config_dir
+                    .join("configurations")
+                    .join(format!("config_{}", cfg.active_name));
+                return Some(auth::err_out(
+                    cmd_name,
+                    &format!(
+                        "The project property in [{}] is set to the empty string, which is invalid.",
+                        cfg_file.display()
+                    ),
+                ));
+            }
             return auth::run(&auth_action, &cfg, &auth_flags, env.vars, env.temp);
         }
     }
