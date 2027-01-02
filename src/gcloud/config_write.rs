@@ -1847,6 +1847,7 @@ pub(crate) fn set_property(
 
 /// Read-only check verifying that `entries` can be written to the target
 /// configuration without creating or modifying any file.
+#[cfg(target_os = "macos")]
 pub(crate) fn check_target_config_writable(
     config_dir: &Path,
     configuration: Option<&str>,
