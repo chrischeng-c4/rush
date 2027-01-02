@@ -1203,7 +1203,6 @@ pub fn try_run_gcloud(
     let Some(cfg) = load_effective_config(prog, &flags, vars, temp) else {
         return hand_over(prog, &env, "configuration override or invalid config file");
     };
-    let external_gcloud = has_external_gcloud(prog, vars, temp);
     let is_token_only = matches!(op, Read::Token(_));
     let mut fields = Vec::new();
     match op {
@@ -1328,6 +1327,7 @@ pub fn try_run_gcloud(
             }
             #[cfg(target_os = "macos")]
             {
+                let external_gcloud = has_external_gcloud(prog, vars, temp);
                 match run_gcloud_read_inproc(&fields, &env, external_gcloud) {
                     Some(res) => res,
                     None => {

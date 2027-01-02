@@ -656,12 +656,16 @@ fn run_revoke(
                 "account",
             ) {
                 invalidate_daemon_cache(&cfg.config_dir, env);
-                return err_out(
-                    "auth.revoke",
-                    &format!(
+                let msg = if server_revoked {
+                    format!(
+                        "Token for [{acct}] was already revoked at Google (no longer usable); credentials were removed locally, but clearing core/account failed: {e}"
+                    )
+                } else {
+                    format!(
                         "Credentials for [{acct}] were removed locally, but clearing core/account failed: {e}"
-                    ),
-                );
+                    )
+                };
+                return err_out("auth.revoke", &msg);
             }
         }
     }
@@ -832,15 +836,27 @@ fn run_activate_service_account(
         Ok(s) => s,
         Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
     };
-    let prev_snap = match store.snapshot_account(&account) {
+    let mut prev_snap = match store.snapshot_account(&account) {
         Ok(s) => s,
         Err(e) => return Some(err_out("auth.activate-service-account", &e.to_string())),
     };
     let prev_account = cfg.property("core", "account").map(str::to_string);
 
-    let with_rollback = |err_msg: String, store: &Store| -> CliOutput {
-        match prev_snap.restore(store) {
-            Ok(()) => err_out("auth.activate-service-account", &err_msg),
+    let with_rollback = |err_msg: String,
+                         snap: &crate::gcloud::store::AccountSnapshot,
+                         store: &Store|
+     -> CliOutput {
+        match snap.restore_with_report(store) {
+            Ok(preserved) if preserved.is_empty() => {
+                err_out("auth.activate-service-account", &err_msg)
+            }
+            Ok(preserved) => err_out(
+                "auth.activate-service-account",
+                &format!(
+                    "{err_msg}; preserved newer concurrent update in: {}",
+                    preserved.join(", ")
+                ),
+            ),
             Err(re) => err_out(
                 "auth.activate-service-account",
                 &format!("{err_msg}; additionally, {re}"),
@@ -848,11 +864,11 @@ fn run_activate_service_account(
         }
     };
 
-    if let Err(e) = store.save_credential(&account, &normalized_cred) {
+    if let Err(e) = store.save_credential_tracked(&account, &normalized_cred, &mut prev_snap) {
         return Some(err_out("auth.activate-service-account", &e.to_string()));
     }
-    if let Err(e) = store.save_cached_token(&account, &cached_token) {
-        return Some(with_rollback(e.to_string(), &store));
+    if let Err(e) = store.save_cached_token_tracked(&account, &cached_token, &mut prev_snap) {
+        return Some(with_rollback(e.to_string(), &prev_snap, &store));
     }
 
     if let Err(e) = crate::gcloud::config_write::set_property(
@@ -862,7 +878,7 @@ fn run_activate_service_account(
         "account",
         &account,
     ) {
-        return Some(with_rollback(e.to_string(), &store));
+        return Some(with_rollback(e.to_string(), &prev_snap, &store));
     }
     if let Some(ref project) = flags.project {
         if let Err(e) = crate::gcloud::config_write::set_property(
@@ -891,7 +907,7 @@ fn run_activate_service_account(
                 Ok(()) => e.to_string(),
                 Err(ce) => format!("{e}; additionally, restoring core/account failed: {ce}"),
             };
-            return Some(with_rollback(msg, &store));
+            return Some(with_rollback(msg, &prev_snap, &store));
         }
     }
 
