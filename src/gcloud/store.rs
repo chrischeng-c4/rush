@@ -1678,4 +1678,102 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn restore_preserves_concurrent_update_from_another_process() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        if let Ok(child_dir) = std::env::var("RUSH_TEST_STORE_CAS_CHILD_DIR") {
+            let store = Store::open(Path::new(&child_dir)).unwrap();
+            let mut stdin = BufReader::new(std::io::stdin());
+            let mut line = String::new();
+            stdin.read_line(&mut line).unwrap();
+            let newer_cred = Json::Object(vec![
+                ("type".into(), Json::Str("authorized_user".into())),
+                ("client_id".into(), Json::Str("proc-b-cid".into())),
+                ("client_secret".into(), Json::Str("proc-b-csec".into())),
+                ("refresh_token".into(), Json::Str("1//proc-b".into())),
+            ]);
+            store
+                .save_credential("race@example.com", &newer_cred)
+                .unwrap();
+            store
+                .save_access_token("race@example.com", "ya29.proc-b-new", 1_900_000_999)
+                .unwrap();
+            println!("done");
+            std::io::stdout().flush().unwrap();
+            return;
+        }
+
+        let (dir, store) = temp_store("cas-two-proc");
+        let old_cred = Json::Object(vec![
+            ("type".into(), Json::Str("authorized_user".into())),
+            ("client_id".into(), Json::Str("old-cid".into())),
+            ("client_secret".into(), Json::Str("old-csec".into())),
+            ("refresh_token".into(), Json::Str("1//old".into())),
+        ]);
+        store.save_credential("race@example.com", &old_cred).unwrap();
+        let snap = store.snapshot_account("race@example.com").unwrap();
+
+        // Process A writes a new credential and token before failing.
+        let proc_a_cred = Json::Object(vec![
+            ("type".into(), Json::Str("service_account".into())),
+            ("client_email".into(), Json::Str("race@example.com".into())),
+        ]);
+        store
+            .save_credential("race@example.com", &proc_a_cred)
+            .unwrap();
+        store
+            .save_access_token("race@example.com", "ya29.proc-a", 1_900_000_111)
+            .unwrap();
+
+        // Spawn Process B synchronized strictly via pipes (no sleep).
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "--nocapture",
+                "gcloud::store::tests::restore_preserves_concurrent_update_from_another_process",
+            ])
+            .env("RUSH_TEST_STORE_CAS_CHILD_DIR", &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut c_in = child.stdin.take().unwrap();
+        let mut c_out = BufReader::new(child.stdout.take().unwrap());
+        writeln!(c_in, "go").unwrap();
+        c_in.flush().unwrap();
+        let mut ack = String::new();
+        while !ack.trim().eq_ignore_ascii_case("done") {
+            ack.clear();
+            let n = c_out.read_line(&mut ack).unwrap();
+            assert!(n > 0, "child exited before acknowledging update");
+        }
+        assert!(child.wait().unwrap().success());
+
+        // Process A's rollback MUST NOT overwrite Process B's newer credential or token!
+        snap.restore(&store).unwrap();
+        assert_eq!(
+            store
+                .credential("race@example.com")
+                .unwrap()
+                .unwrap()
+                .get_str("client_id"),
+            Some("proc-b-cid"),
+            "concurrent credential update from Process B MUST be preserved"
+        );
+        assert_eq!(
+            store
+                .access_token("race@example.com")
+                .unwrap()
+                .unwrap()
+                .token,
+            "ya29.proc-b-new",
+            "concurrent token update from Process B MUST be preserved"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

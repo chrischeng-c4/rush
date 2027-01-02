@@ -2607,4 +2607,151 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
             "error must explain ADC was already revoked at Google: {err}"
         );
     }
+
+    // Case G: revoke authorized_user when Google /revoke returns 200 and local removal succeeds,
+    // but final unset_property(core/account) fails -> stderr must explain BOTH remote revocation
+    // and local removal + config clear failure.
+    {
+        let tmp = TempDir::new("rollback-revoke-unset-fail");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let email = "unset-fail@example.com";
+        write_active_config(&cfg, Some(email), Some("demo-proj"));
+        seed_sqlite_credential(
+            &cfg,
+            email,
+            &user_cred_json("cid", "csec", "1//revoke-unset-fail"),
+        );
+        let cfgs_dir = cfg.join("configurations");
+        fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
+        fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            rc, 1,
+            "must fail when clearing core/account fails: {err}"
+        );
+        let err_lower = err.to_ascii_lowercase();
+        assert!(
+            err_lower.contains("already revoked at google")
+                && err_lower.contains("removed locally")
+                && err_lower.contains("core/account"),
+            "error must state Google revoked, local removed, and core/account clear failed: {err}"
+        );
+        assert!(
+            sqlite_query(&cfg.join("credentials.db"), "SELECT account_id FROM credentials")
+                .is_empty(),
+            "local credential should already be removed"
+        );
+    }
+
+    // Case H: activate-service-account rollback MUST preserve unrecorded files, subdirectories,
+    // and symlinks inside existing legacy_credentials/<account>/ (never remove_dir_all).
+    {
+        let tmp = TempDir::new("rollback-preserve-extra");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let email = "extra-sa@demo-proj.iam.gserviceaccount.com";
+        let old_cred = r#"{"type":"authorized_user","client_id":"keep-cid","client_secret":"keep-csec","refresh_token":"1//keep"}"#;
+        write_active_config(&cfg, Some("old@example.com"), Some("old-proj"));
+        seed_sqlite_credential(&cfg, email, old_cred);
+        let leg = cfg.join("legacy_credentials").join(email);
+        fs::create_dir_all(leg.join("sub")).unwrap();
+        fs::write(leg.join("adc.json"), old_cred).unwrap();
+        fs::write(leg.join("sub/data"), b"user-data-must-survive").unwrap();
+        fs::write(leg.join("notes.txt"), b"user-notes-must-survive").unwrap();
+        std::os::unix::fs::symlink(leg.join("notes.txt"), leg.join("notes-link")).unwrap();
+
+        let cfgs_dir = cfg.join("configurations");
+        fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (sa_json, _) =
+            make_service_account_key(tmp.path(), email, "https://oauth2.googleapis.com/token");
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            &format!(
+                "gcloud auth activate-service-account --key-file={}",
+                sa_json.display()
+            ),
+            &env,
+        ));
+        fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(rc, 1, "must fail when configurations dir is read-only: {err}");
+        assert_eq!(
+            fs::read(leg.join("sub/data")).ok().as_deref(),
+            Some(&b"user-data-must-survive"[..]),
+            "unrecorded subdirectory data MUST NOT be deleted on rollback"
+        );
+        assert_eq!(
+            fs::read(leg.join("notes.txt")).ok().as_deref(),
+            Some(&b"user-notes-must-survive"[..]),
+            "unrecorded file MUST NOT be deleted on rollback"
+        );
+        assert!(
+            fs::symlink_metadata(leg.join("notes-link"))
+                .is_ok_and(|m| m.file_type().is_symlink()),
+            "unrecorded symlink MUST NOT be deleted on rollback"
+        );
+        assert!(
+            fs::read_to_string(leg.join("adc.json"))
+                .unwrap()
+                .contains("keep-cid"),
+            "old adc.json must be restored"
+        );
+    }
+
+    // Case I: revoke MUST only remove known legacy files and leave extra files, subdirectories,
+    // and symlinks untouched (never remove_dir_all).
+    {
+        let tmp = TempDir::new("revoke-preserve-extra");
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/gcloud");
+        let daemon = tmp.path().join("daemon");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&daemon).unwrap();
+        let email = "keep-extra-rev@demo-proj.iam.gserviceaccount.com";
+        let sa_cred = format!(
+            r#"{{"type":"service_account","client_email":"{email}","private_key":"k","token_uri":"https://oauth2.googleapis.com/token"}}"#
+        );
+        write_active_config(&cfg, Some(email), Some("demo-proj"));
+        seed_sqlite_credential(&cfg, email, &sa_cred);
+        let leg = cfg.join("legacy_credentials").join(email);
+        fs::create_dir_all(leg.join("sub")).unwrap();
+        fs::write(leg.join("adc.json"), &sa_cred).unwrap();
+        fs::write(leg.join(".boto"), b"[Credentials]\n").unwrap();
+        fs::write(leg.join("sub/data"), b"user-data-must-survive").unwrap();
+        fs::write(leg.join("notes.txt"), b"user-notes-must-survive").unwrap();
+        std::os::unix::fs::symlink(leg.join("notes.txt"), leg.join("notes-link")).unwrap();
+
+        let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
+        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
+        assert_eq!(rc, 0, "revoke should succeed leaving user files intact: {err}");
+        assert!(!leg.join("adc.json").exists(), "known adc.json must be removed");
+        assert!(!leg.join(".boto").exists(), "known .boto must be removed");
+        assert_eq!(
+            fs::read(leg.join("sub/data")).ok().as_deref(),
+            Some(&b"user-data-must-survive"[..]),
+            "unrecorded subdirectory data MUST NOT be deleted by revoke"
+        );
+        assert_eq!(
+            fs::read(leg.join("notes.txt")).ok().as_deref(),
+            Some(&b"user-notes-must-survive"[..]),
+            "unrecorded file MUST NOT be deleted by revoke"
+        );
+        assert!(
+            fs::symlink_metadata(leg.join("notes-link"))
+                .is_ok_and(|m| m.file_type().is_symlink()),
+            "unrecorded symlink MUST NOT be deleted by revoke"
+        );
+    }
 }
