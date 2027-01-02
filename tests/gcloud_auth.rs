@@ -2629,12 +2629,15 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
         fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
         let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
-        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            "gcloud auth revoke",
+            &env,
+        ));
         fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            rc, 1,
-            "must fail when clearing core/account fails: {err}"
-        );
+        assert_eq!(rc, 1, "must fail when clearing core/account fails: {err}");
         let err_lower = err.to_ascii_lowercase();
         assert!(
             err_lower.contains("already revoked at google")
@@ -2643,8 +2646,11 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
             "error must state Google revoked, local removed, and core/account clear failed: {err}"
         );
         assert!(
-            sqlite_query(&cfg.join("credentials.db"), "SELECT account_id FROM credentials")
-                .is_empty(),
+            sqlite_query(
+                &cfg.join("credentials.db"),
+                "SELECT account_id FROM credentials"
+            )
+            .is_empty(),
             "local credential should already be removed"
         );
     }
@@ -2686,7 +2692,10 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
             &env,
         ));
         fs::set_permissions(&cfgs_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(rc, 1, "must fail when configurations dir is read-only: {err}");
+        assert_eq!(
+            rc, 1,
+            "must fail when configurations dir is read-only: {err}"
+        );
         assert_eq!(
             fs::read(leg.join("sub/data")).ok().as_deref(),
             Some(&b"user-data-must-survive"[..]),
@@ -2698,8 +2707,7 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
             "unrecorded file MUST NOT be deleted on rollback"
         );
         assert!(
-            fs::symlink_metadata(leg.join("notes-link"))
-                .is_ok_and(|m| m.file_type().is_symlink()),
+            fs::symlink_metadata(leg.join("notes-link")).is_ok_and(|m| m.file_type().is_symlink()),
             "unrecorded symlink MUST NOT be deleted on rollback"
         );
         assert!(
@@ -2734,9 +2742,21 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
         std::os::unix::fs::symlink(leg.join("notes.txt"), leg.join("notes-link")).unwrap();
 
         let env = [("RUSH_GCLOUD_OAUTH_BASE", mock.base.as_str())];
-        let (rc, _, err) = out_tuple(&rush_gcloud(&home, &cfg, &daemon, "gcloud auth revoke", &env));
-        assert_eq!(rc, 0, "revoke should succeed leaving user files intact: {err}");
-        assert!(!leg.join("adc.json").exists(), "known adc.json must be removed");
+        let (rc, _, err) = out_tuple(&rush_gcloud(
+            &home,
+            &cfg,
+            &daemon,
+            "gcloud auth revoke",
+            &env,
+        ));
+        assert_eq!(
+            rc, 0,
+            "revoke should succeed leaving user files intact: {err}"
+        );
+        assert!(
+            !leg.join("adc.json").exists(),
+            "known adc.json must be removed"
+        );
         assert!(!leg.join(".boto").exists(), "known .boto must be removed");
         assert_eq!(
             fs::read(leg.join("sub/data")).ok().as_deref(),
@@ -2749,8 +2769,7 @@ fn partial_failure_rollback_for_activate_revoke_and_adc_revoke() {
             "unrecorded file MUST NOT be deleted by revoke"
         );
         assert!(
-            fs::symlink_metadata(leg.join("notes-link"))
-                .is_ok_and(|m| m.file_type().is_symlink()),
+            fs::symlink_metadata(leg.join("notes-link")).is_ok_and(|m| m.file_type().is_symlink()),
             "unrecorded symlink MUST NOT be deleted by revoke"
         );
     }
