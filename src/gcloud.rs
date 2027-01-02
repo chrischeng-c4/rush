@@ -103,34 +103,56 @@ fn is_valid_config_name(name: &str) -> bool {
 
 /// A missing profile is valid. An unreadable, malformed or non-regular
 /// profile must never silently select another account or stall the shell.
-fn optional_config(path: &Path, limit: u64) -> Option<String> {
-    crate::google::read_text(path, limit).or_else(|| (!path.try_exists().ok()?).then(String::new))
+fn optional_config_checked(path: &Path, limit: u64) -> Result<String, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    crate::google::read_text(path, limit).ok_or_else(|| "unable to read file".into())
 }
 
 /// Resolve active configuration name using exact `gcloud` precedence:
 /// `--configuration` > `CLOUDSDK_ACTIVE_CONFIG_NAME` > `$CLOUDSDK_CONFIG/active_config` > `"default"`.
-/// Returns `None` to fall back if `active_config` has corrupt/unusual content.
-fn resolve_active_config_name(
+fn resolve_active_config_name_checked(
     flag_configuration: Option<&str>,
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
     config_dir: &Path,
-) -> Option<String> {
+) -> Result<(String, bool), (Option<PathBuf>, String)> {
     if let Some(c) = flag_configuration {
         if !c.is_empty() {
-            return is_valid_config_name(c).then(|| c.to_string());
+            return if is_valid_config_name(c) {
+                Ok((c.to_string(), false))
+            } else {
+                Err((None, format!("invalid configuration name '{c}'")))
+            };
         }
     }
     if let Some(c) = env_lookup(vars, temp, "CLOUDSDK_ACTIVE_CONFIG_NAME") {
         if !c.is_empty() {
-            return is_valid_config_name(&c).then_some(c);
+            return if is_valid_config_name(&c) {
+                Ok((c, false))
+            } else {
+                Err((None, format!("invalid configuration name '{c}'")))
+            };
         }
     }
-    let content = optional_config(&config_dir.join("active_config"), 4096)?;
+    let active_path = config_dir.join("active_config");
+    let content = optional_config_checked(&active_path, 4096)
+        .map_err(|reason| (Some(active_path.clone()), reason))?;
     if content.is_empty() {
-        Some("default".to_string())
+        Ok(("default".to_string(), false))
+    } else if is_valid_config_name(&content) {
+        Ok((content, true))
     } else {
-        is_valid_config_name(&content).then_some(content)
+        Err((
+            Some(active_path),
+            format!("invalid active configuration name '{content}'"),
+        ))
     }
 }
 
@@ -354,6 +376,8 @@ pub(in crate::gcloud) struct GlobalFlags {
 pub(in crate::gcloud) struct LoadedConfig {
     pub(in crate::gcloud) config_dir: PathBuf,
     pub(in crate::gcloud) active_name: String,
+    #[cfg(target_os = "macos")]
+    pub(in crate::gcloud) has_active_config_file: bool,
     props: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -365,21 +389,73 @@ pub(in crate::gcloud) struct LoadedConfig {
 ///
 /// Returns `None` to fall back transparently to real `gcloud` on invalid/empty overrides
 /// (e.g. `CLOUDSDK_CORE_PROJECT=""`) or unreadable `active_config`.
+#[cfg(test)]
 fn load_effective_config(
     argv0: &str,
     flags: &GlobalFlags,
     vars: &HashMap<String, Var>,
     temp: &[(String, String)],
 ) -> Option<LoadedConfig> {
-    let config_dir = std::path::absolute(resolve_config_dir(vars, temp)?).ok()?;
-    let active_name =
-        resolve_active_config_name(flags.configuration.as_deref(), vars, temp, &config_dir)?;
+    load_effective_config_with(argv0, flags, vars, temp, false, |_| ()).ok()
+}
+
+fn load_effective_config_with<E>(
+    argv0: &str,
+    flags: &GlobalFlags,
+    vars: &HashMap<String, Var>,
+    temp: &[(String, String)],
+    allow_empty_ini_project: bool,
+    on_err: impl FnOnce(Option<(&Path, &str, bool)>) -> E,
+) -> Result<LoadedConfig, E> {
+    let Some(raw_dir) = resolve_config_dir(vars, temp) else {
+        return Err(on_err(None));
+    };
+    let Ok(config_dir) = std::path::absolute(raw_dir) else {
+        return Err(on_err(None));
+    };
+    match std::fs::metadata(&config_dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(on_err(Some((&config_dir, "not a directory", true))));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let reason = e.to_string();
+            return Err(on_err(Some((&config_dir, &reason, true))));
+        }
+    }
+    let (active_name, has_active_config_file) = match resolve_active_config_name_checked(
+        flags.configuration.as_deref(),
+        vars,
+        temp,
+        &config_dir,
+    ) {
+        Ok(v) => v,
+        Err((Some(path), reason)) => {
+            return Err(on_err(Some((&path, &reason, false))));
+        }
+        Err((None, reason)) => {
+            return Err(on_err(Some((&config_dir, &reason, true))));
+        }
+    };
 
     let mut props: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     // Layer 1: installation properties
     if let Some(inst_path) = find_installation_properties(argv0, vars, temp) {
-        parse_ini_into(&optional_config(&inst_path, 1024 * 1024)?, &mut props)?;
+        let content = match optional_config_checked(&inst_path, 1024 * 1024) {
+            Ok(c) => c,
+            Err(reason) => {
+                return Err(on_err(Some((&inst_path, &reason, false))));
+            }
+        };
+        if parse_ini_into(&content, &mut props).is_none() {
+            return Err(on_err(Some((
+                &inst_path,
+                "malformed INI configuration file",
+                false,
+            ))));
+        }
     }
 
     // Layer 2: active configuration INI file
@@ -387,7 +463,19 @@ fn load_effective_config(
         let cfg_file = config_dir
             .join("configurations")
             .join(format!("config_{active_name}"));
-        parse_ini_into(&optional_config(&cfg_file, 1024 * 1024)?, &mut props)?;
+        let content = match optional_config_checked(&cfg_file, 1024 * 1024) {
+            Ok(c) => c,
+            Err(reason) => {
+                return Err(on_err(Some((&cfg_file, &reason, false))));
+            }
+        };
+        if parse_ini_into(&content, &mut props).is_none() {
+            return Err(on_err(Some((
+                &cfg_file,
+                "malformed INI configuration file",
+                false,
+            ))));
+        }
     }
 
     // Layer 3: CLOUDSDK_<SECTION>_<PROP> environment variables
@@ -400,7 +488,7 @@ fn load_effective_config(
             if v.is_empty() {
                 // Empty env var triggers gcloud validation errors (e.g. empty project);
                 // fall back to real gcloud for exact error parity.
-                return None;
+                return Err(on_err(None));
             }
             props.entry(sec).or_default().insert(prop, v.clone());
         }
@@ -409,7 +497,7 @@ fn load_effective_config(
     // Layer 4: CLI flags
     if let Some(ref p) = flags.project {
         if p.is_empty() {
-            return None;
+            return Err(on_err(None));
         }
         props
             .entry("core".to_string())
@@ -418,7 +506,7 @@ fn load_effective_config(
     }
     if let Some(ref a) = flags.account {
         if a.is_empty() {
-            return None;
+            return Err(on_err(None));
         }
         props
             .entry("core".to_string())
@@ -427,7 +515,7 @@ fn load_effective_config(
     }
     if let Some(ref bp) = flags.billing_project {
         if bp.is_empty() {
-            return None;
+            return Err(on_err(None));
         }
         props
             .entry("billing".to_string())
@@ -442,17 +530,22 @@ fn load_effective_config(
     }
 
     // If core/project ended up empty string in INI, fall back to real gcloud validation
-    if props
-        .get("core")
-        .and_then(|s| s.get("project"))
-        .is_some_and(|v| v.is_empty())
+    // unless caller validates effective values in step 0.
+    if !allow_empty_ini_project
+        && props
+            .get("core")
+            .and_then(|s| s.get("project"))
+            .is_some_and(|v| v.is_empty())
     {
-        return None;
+        return Err(on_err(None));
     }
 
-    Some(LoadedConfig {
+    let _ = has_active_config_file;
+    Ok(LoadedConfig {
         config_dir,
         active_name,
+        #[cfg(target_os = "macos")]
+        has_active_config_file,
         props,
     })
 }
@@ -754,6 +847,14 @@ impl LoadedConfig {
             .map(String::as_str)
     }
 
+    #[cfg(target_os = "macos")]
+    fn has_empty_core_project(&self) -> bool {
+        self.props
+            .get("core")
+            .and_then(|s| s.get("project"))
+            .is_some_and(String::is_empty)
+    }
+
     fn nonstandard_auth_reason(&self) -> Option<&'static str> {
         let set = |s, k| {
             self.property(s, k)
@@ -900,7 +1001,60 @@ fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput
             auth::AuthAction::PrintAccessToken { format: None, .. }
         );
         if !is_plain_print_token {
-            let cfg = load_effective_config(prog, &auth_flags, env.vars, env.temp)?;
+            let cmd_name = auth_action.cmd_name();
+            let cfg = match load_effective_config_with(
+                prog,
+                &auth_flags,
+                env.vars,
+                env.temp,
+                true,
+                |failure| match failure {
+                    None => None,
+                    Some((path, reason, true)) => {
+                        let msg = match auth_action {
+                            auth::AuthAction::List { .. } | auth::AuthAction::Revoke { .. } => {
+                                format!(
+                                    "cannot inspect {}: {reason}",
+                                    path.join("credentials.db").display()
+                                )
+                            }
+                            auth::AuthAction::AdcRevoke => format!(
+                                "cannot inspect {}: {reason}",
+                                path.join("application_default_credentials.json").display()
+                            ),
+                            _ => format!(
+                                "cannot inspect configuration directory {}: {reason}",
+                                path.display()
+                            ),
+                        };
+                        Some(auth::err_out(cmd_name, &msg))
+                    }
+                    Some((path, reason, false)) => Some(auth::err_out(
+                        cmd_name,
+                        &format!("cannot read {}: {reason}", path.display()),
+                    )),
+                },
+            ) {
+                Ok(c) => c,
+                Err(out) => return out,
+            };
+            if matches!(
+                auth_action,
+                auth::AuthAction::Revoke { .. } | auth::AuthAction::AdcRevoke
+            ) && cfg.has_empty_core_project()
+            {
+                let cfg_file = cfg
+                    .config_dir
+                    .join("configurations")
+                    .join(format!("config_{}", cfg.active_name));
+                return Some(auth::err_out(
+                    cmd_name,
+                    &format!(
+                        "The project property in [{}] is set to the empty string, which is invalid.",
+                        cfg_file.display()
+                    ),
+                ));
+            }
             return auth::run(&auth_action, &cfg, &auth_flags, env.vars, env.temp);
         }
     }
@@ -1211,9 +1365,26 @@ pub fn try_run_gcloud(
     if let Read::Token(Some(account)) = &op {
         flags.account = Some((*account).to_owned());
     }
-    let Some(cfg) = load_effective_config(prog, &flags, vars, temp) else {
+    let allow_empty_ini_project = matches!(
+        op,
+        Read::Token(_) | Read::ConfigGet(..) | Read::ConfigList(..)
+    ) || flags.project.is_some();
+    let Ok(cfg) =
+        load_effective_config_with(prog, &flags, vars, temp, allow_empty_ini_project, |_| ())
+    else {
         return hand_over(prog, &env, "configuration override or invalid config file");
     };
+    let check_project = !matches!(
+        op,
+        Read::Token(_) | Read::ConfigGet(..) | Read::ConfigList(..)
+    );
+    if check_project {
+        if let Some(ref p) = flags.project {
+            if let Err(out) = check_read_project_id("gcloud", p) {
+                return Some(out);
+            }
+        }
+    }
     let is_token_only = matches!(op, Read::Token(_));
     let mut fields = Vec::new();
     match op {
@@ -1278,10 +1449,12 @@ pub fn try_run_gcloud(
                 fields.push(("limit".into(), Json::Int(n)))
             }
             if !matches!(kind, "projects_list" | "project_describe") {
-                let Some(project) = cfg.property("core", "project").filter(|s| identifier(s))
-                else {
+                let Some(project) = cfg.property("core", "project") else {
                     return hand_over(prog, &env, "missing core/project configuration");
                 };
+                if let Err(out) = check_read_project_id(kind, project) {
+                    return Some(out);
+                }
                 field(&mut fields, "project", project);
             }
             let location = match kind {
@@ -1319,6 +1492,17 @@ pub fn try_run_gcloud(
                 field(&mut fields, "cluster", cluster);
             } else if let Some(n) = name {
                 field(&mut fields, "name", n);
+            }
+        }
+    }
+    if check_project {
+        if let Some(proj) = fields
+            .iter()
+            .find(|(k, _)| k == "project")
+            .and_then(|(_, v)| v.as_str())
+        {
+            if let Err(out) = check_read_project_id("gcloud", proj) {
+                return Some(out);
             }
         }
     }
@@ -1407,7 +1591,9 @@ pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<C
         None
     };
     let flags = GlobalFlags::default();
-    let cfg = load_effective_config(prog, &flags, env.vars, env.temp)?;
+    let Ok(cfg) = load_effective_config_with(prog, &flags, env.vars, env.temp, true, |_| ()) else {
+        return None;
+    };
     if !cfg.standard_auth()
         || cfg
             .property("core", "pass_credentials_to_gsutil")
@@ -1597,6 +1783,17 @@ fn parse_config_args<'a>(args: &'a [String], cmd_label: &str) -> ConfigArgs<'a> 
     out
 }
 
+fn check_read_project_id(cmd_path: &str, project: &str) -> Result<(), CliOutput> {
+    if config_write::is_valid_project_id(project) {
+        return Ok(());
+    }
+    let msg = match config_write::validate_project(project) {
+        Err(e) => e.to_string(),
+        Ok(()) => format!("Invalid project ID [{project}]."),
+    };
+    Err(gcloud_error(cmd_path, 1, &msg))
+}
+
 fn gcloud_error(cmd_path: &str, code: i32, msg: &str) -> CliOutput {
     crate::google::local(
         code,
@@ -1778,7 +1975,15 @@ fn try_run_config(
                     ));
                 }
             };
-            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+            let allow_empty_ini_project = !(section == "core" && prop == "project");
+            let Ok(cfg) = load_effective_config_with(
+                prog,
+                &parsed.flags,
+                vars,
+                temp,
+                allow_empty_ini_project,
+                |_| (),
+            ) else {
                 return ConfigDispatch::Unsupported(
                     "configuration override or invalid config file".into(),
                 );
@@ -1801,7 +2006,8 @@ fn try_run_config(
                     ));
                 }
             };
-            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+            let Ok(cfg) = load_effective_config_with(prog, &parsed.flags, vars, temp, true, |_| ())
+            else {
                 return ConfigDispatch::Unsupported(
                     "configuration override or invalid config file".into(),
                 );
@@ -2167,7 +2373,8 @@ fn try_run_config(
                             "true" | "1" | "yes" | "y" | "on"
                         )
                     })
-                || load_effective_config(prog, &parsed.flags, vars, temp)
+                || load_effective_config_with(prog, &parsed.flags, vars, temp, true, |_| ())
+                    .ok()
                     .and_then(|c| c.property("core", "disable_prompts").map(str::to_owned))
                     .is_some_and(|v| {
                         matches!(
@@ -2450,9 +2657,7 @@ fn run_config_list(
             }
             if let Some(entries) = cfg.props.get(&sec) {
                 for (k, v) in entries {
-                    if !v.is_empty() {
-                        m.insert(k.clone(), Some(v.clone()));
-                    }
+                    m.insert(k.clone(), Some(v.clone()));
                 }
             }
             if !m.is_empty() {
@@ -2470,12 +2675,16 @@ fn run_config_list(
                 Ok(p) => p,
                 Err(msg) => return Ok(gcloud_error("config.list", 1, &msg)),
             };
-            let val = cfg
-                .props
-                .get(&sec)
-                .and_then(|s| s.get(&prop))
-                .filter(|v| !v.is_empty())
-                .cloned();
+            let val = cfg.props.get(&sec).and_then(|s| s.get(&prop)).cloned();
+            if sec == "core" && prop == "project" && val.as_deref() == Some("") {
+                let msg = config_write::validate_project("")
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| {
+                        "The project property is set to the empty string, which is invalid.".into()
+                    });
+                return Ok(gcloud_error("config.list", 1, &msg));
+            }
             if val.is_none() {
                 if let Err(e) = config_write::find_property(&sec, &prop) {
                     return Ok(gcloud_error("config.list", 1, &e.to_string()));
@@ -2500,9 +2709,7 @@ fn run_config_list(
         for (sec, entries) in &cfg.props {
             let m = display.entry(sec.clone()).or_default();
             for (k, v) in entries {
-                if !v.is_empty() {
-                    m.insert(k.clone(), Some(v.clone()));
-                }
+                m.insert(k.clone(), Some(v.clone()));
             }
             if m.is_empty() {
                 display.remove(sec);
@@ -2512,6 +2719,7 @@ fn run_config_list(
 
     let mut stdout = String::new();
     let mut stderr = String::new();
+    let mut status = 0;
 
     match fmt {
         ConfigListFormat::Ini => {
@@ -2521,6 +2729,10 @@ fn run_config_list(
                 stdout.push_str("]\n");
                 for (k, v_opt) in entries {
                     match v_opt {
+                        Some(v) if v.is_empty() => {
+                            stdout.push_str(k);
+                            stdout.push_str(" =\n");
+                        }
                         Some(v) => {
                             stdout.push_str(k);
                             stdout.push_str(" = ");
@@ -2538,6 +2750,23 @@ fn run_config_list(
                 "\nYour active configuration is: [{}]\n",
                 cfg.active_name
             ));
+            // Match SDK 594.0.1 `config/list.py` Epilog: reading core/project validates
+            // an explicitly empty value after displaying the configuration.
+            if cfg
+                .props
+                .get("core")
+                .and_then(|s| s.get("project"))
+                .is_some_and(String::is_empty)
+            {
+                let msg = config_write::validate_project("")
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| {
+                        "The project property is set to the empty string, which is invalid.".into()
+                    });
+                stderr.push_str(&format!("ERROR: (gcloud.config.list) {msg}\n"));
+                status = 1;
+            }
         }
         ConfigListFormat::Json => {
             let root = display_map_to_json(&display);
@@ -2573,7 +2802,7 @@ fn run_config_list(
         }
     }
 
-    Ok(crate::google::local(0, stdout, stderr))
+    Ok(crate::google::local(status, stdout, stderr))
 }
 
 fn display_map_to_json(display: &BTreeMap<String, BTreeMap<String, Option<String>>>) -> Json {

@@ -910,7 +910,7 @@ fn is_lower_id_label(s: &str, require_alpha_start: bool) -> bool {
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn is_valid_project_id(value: &str) -> bool {
+pub(crate) fn is_valid_project_id(value: &str) -> bool {
     let id_part = match value.split_once(':') {
         None => value,
         Some((domain, rest)) => {
@@ -946,7 +946,7 @@ fn looks_like_project_name(value: &str) -> bool {
         || value.contains([' ', '!', '"', '\''])
 }
 
-fn validate_project(value: &str) -> Result<(), ConfigError> {
+pub(crate) fn validate_project(value: &str) -> Result<(), ConfigError> {
     if value.is_empty() {
         return Err(invalid_prop(
             "core",
@@ -1842,20 +1842,149 @@ pub(crate) fn set_property(
     property: &str,
     value: &str,
 ) -> Result<(), ConfigError> {
-    let sec = section.to_ascii_lowercase();
-    let prop = property.to_ascii_lowercase();
-    if !is_safe_section_key(&sec) || !is_safe_property_key(&prop) {
-        return Err(ConfigError::InvalidProperty(
-            "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
-        ));
+    set_properties(config_dir, configuration, &[(section, property, value)])
+}
+
+/// Read-only check verifying that `entries` can be written to the target
+/// configuration without creating or modifying any file.
+#[cfg(target_os = "macos")]
+pub(crate) fn check_target_config_writable(
+    config_dir: &Path,
+    configuration: Option<&str>,
+    entries: &[(&str, &str, &str)],
+) -> Result<(), ConfigError> {
+    for &(section, property, value) in entries {
+        let sec = section.to_ascii_lowercase();
+        let prop = property.to_ascii_lowercase();
+        if !is_safe_section_key(&sec) || !is_safe_property_key(&prop) {
+            return Err(ConfigError::InvalidProperty(
+                "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
+            ));
+        }
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(ConfigError::InvalidValue(format!(
+                "The property [{sec}/{prop}] value cannot contain newline or NUL characters."
+            )));
+        }
+        if find_property(&sec, &prop).is_ok() {
+            validate_property_value(&sec, &prop, value)?;
+        }
     }
-    if value.contains(['\r', '\n', '\0']) {
-        return Err(ConfigError::InvalidValue(format!(
-            "The property [{sec}/{prop}] value cannot contain newline or NUL characters."
-        )));
+    let target_name = effective_active_name(config_dir, configuration, false)?;
+    let Some(file_path) = config_file_path(config_dir, &target_name) else {
+        return Err(ConfigError::ReadOnlyConfiguration(target_name));
+    };
+    let mut existing_props: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    match fs::symlink_metadata(&file_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(ConfigError::Io(format!(
+                    "Properties file [{}] is a directory.",
+                    file_path.display()
+                )));
+            }
+            match fs::metadata(&file_path) {
+                Ok(target_meta) if target_meta.is_dir() => {
+                    return Err(ConfigError::Io(format!(
+                        "Properties file [{}] is a directory.",
+                        file_path.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ConfigError::Io(format!(
+                        "Properties file [{}] is a dangling symlink.",
+                        file_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(ConfigError::Io(format!(
+                        "Unable to inspect properties file [{}]: {e}",
+                        file_path.display()
+                    )));
+                }
+            }
+            let Some(content) = crate::google::read_text(&file_path, MAX_INI_BYTES) else {
+                return Err(ConfigError::Io(format!(
+                    "Unable to read properties file [{}].",
+                    file_path.display()
+                )));
+            };
+            super::parse_ini_into(&content, &mut existing_props).ok_or_else(|| {
+                ConfigError::Io(format!(
+                    "Failed to parse properties file [{}].",
+                    file_path.display()
+                ))
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !(configuration.is_none() && target_name == DEFAULT_CONFIG_NAME) {
+                return Err(ConfigError::NotFound(format!(
+                    "Cannot set property in configuration [{target_name}], it does not exist."
+                )));
+            }
+        }
+        Err(e) => {
+            return Err(ConfigError::Io(format!(
+                "Unable to inspect properties file [{}]: {e}",
+                file_path.display()
+            )));
+        }
     }
-    if find_property(&sec, &prop).is_ok() {
-        validate_property_value(&sec, &prop, value)?;
+    // Validate EFFECTIVE core/account and core/project after applying `entries`
+    // so an already-stored invalid project stops at step 0 when no override is given.
+    for &(section, property, value) in entries {
+        existing_props
+            .entry(section.to_ascii_lowercase())
+            .or_default()
+            .insert(property.to_ascii_lowercase(), value.to_string());
+    }
+    if let Some(core) = existing_props.get("core") {
+        for key in ["account", "project"] {
+            if let Some(val) = core.get(key) {
+                validate_property_value("core", key, val)?;
+            }
+        }
+    }
+    crate::gcloud::store::check_parent_dir_writable(&file_path)
+        .map_err(|e| ConfigError::Io(e.to_string()))?;
+    // If `active_config` does not yet exist and we will target implicit default,
+    // verify `config_dir` itself (or nearest existing ancestor) is writable too.
+    if configuration.is_none() && target_name == DEFAULT_CONFIG_NAME {
+        crate::gcloud::store::check_parent_dir_writable(&config_dir.join("active_config"))
+            .map_err(|e| ConfigError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Write one or more `(section, property, value)` entries atomically in a
+/// single rewrite of the target `gcloud` configuration INI file.
+///
+/// All entries are validated before acquiring `config_sentinel` or modifying
+/// any file.
+pub(crate) fn set_properties(
+    config_dir: &Path,
+    configuration: Option<&str>,
+    entries: &[(&str, &str, &str)],
+) -> Result<(), ConfigError> {
+    let mut normalized = Vec::with_capacity(entries.len());
+    for &(section, property, value) in entries {
+        let sec = section.to_ascii_lowercase();
+        let prop = property.to_ascii_lowercase();
+        if !is_safe_section_key(&sec) || !is_safe_property_key(&prop) {
+            return Err(ConfigError::InvalidProperty(
+                "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
+            ));
+        }
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(ConfigError::InvalidValue(format!(
+                "The property [{sec}/{prop}] value cannot contain newline or NUL characters."
+            )));
+        }
+        if find_property(&sec, &prop).is_ok() {
+            validate_property_value(&sec, &prop, value)?;
+        }
+        normalized.push((sec, prop, value));
     }
     let lock = ConfigLock::acquire(config_dir)?;
     let target_name = effective_active_name(config_dir, configuration, configuration.is_none())?;
@@ -1872,10 +2001,12 @@ pub(crate) fn set_property(
         }
     }
     let mut props = read_ini_file(&file_path)?;
-    props
-        .entry(sec)
-        .or_default()
-        .insert(prop, value.to_string());
+    for (sec, prop, value) in normalized {
+        props
+            .entry(sec)
+            .or_default()
+            .insert(prop, value.to_string());
+    }
     let rendered = format_ini(&props);
     atomic_write(&file_path, rendered.as_bytes())?;
     lock.touch_sentinel();

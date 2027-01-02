@@ -12,15 +12,12 @@
 #![allow(dead_code)]
 
 use std::fmt;
-use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 
 use crate::curl_ffi::CurlClient;
-use crate::gcloud::store::{CachedToken, Store, StoreError};
+use crate::gcloud::store::{CachedToken, RefreshLock, Store, StoreError};
 use crate::google::http;
 use crate::ipc::{self, Json};
 
@@ -366,38 +363,6 @@ fn base64_std_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-struct RefreshLock {
-    _file: std::fs::File,
-}
-
-impl RefreshLock {
-    fn acquire(config_dir: &Path) -> Result<Self, TokenError> {
-        if !config_dir.exists() {
-            let mut b = std::fs::DirBuilder::new();
-            b.recursive(true).mode(0o700);
-            b.create(config_dir).map_err(|e| {
-                TokenError::Store(StoreError::Io(format!("create config dir: {e}")))
-            })?;
-        }
-        let lock_path = config_dir.join(".rush_token_refresh.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|e| TokenError::Store(StoreError::Io(format!("open refresh lock: {e}"))))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(TokenError::Store(StoreError::Io(
-                "failed to acquire cross-process token refresh lock".into(),
-            )));
-        }
-        Ok(Self { _file: file })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -800,14 +765,11 @@ pub(crate) fn get_cli_access_token(
         .filter(|s| !s.is_empty())
         .ok_or(TokenError::NoActiveAccount)?;
     let store = Store::open(config_dir)?;
-    let cred = store
-        .credential(account)?
-        .ok_or_else(|| TokenError::NoCredentials(account.to_string()))?;
 
     let use_cache = scopes_override.is_none();
     let now = now_epoch();
 
-    // Fast path: unexpired cached token in `access_tokens.db`.
+    // Fast path: unexpired cached token in `access_tokens.db` (lock-free).
     if use_cache {
         if let Some(cached) = store.access_token(account)? {
             if is_fresh(&cached, now) && rejected_token != Some(cached.token.as_str()) {
@@ -816,11 +778,16 @@ pub(crate) fn get_cli_access_token(
         }
     }
 
-    // Serialize refreshes across processes for this config_dir so concurrent
-    // callers do not stampede or overwrite each other.
+    // Serialize refreshes across processes using the shared `.rush_token_refresh.lock`
+    // so concurrent refreshes, `activate`, and `revoke` cannot race.
+    #[cfg(test)]
+    run_prelock_hook(config_dir, account);
     let _lock = RefreshLock::acquire(config_dir)?;
 
-    // Re-check `access_tokens.db` after acquiring the lock!
+    // Re-read BOTH `credentials.db` and `access_tokens.db` after acquiring the lock!
+    let cred = store
+        .credential(account)?
+        .ok_or_else(|| TokenError::NoCredentials(account.to_string()))?;
     let prev_rapt = if use_cache {
         if let Some(cached) = store.access_token(account)? {
             if is_fresh(&cached, now_epoch()) && rejected_token != Some(cached.token.as_str()) {
@@ -877,6 +844,9 @@ pub(crate) fn get_cli_identity_token(
         .filter(|s| !s.is_empty())
         .ok_or(TokenError::NoActiveAccount)?;
     let store = Store::open(config_dir)?;
+    let _lock = RefreshLock::acquire(config_dir)?;
+    // Re-read `credentials.db` after acquiring the lock so concurrent `activate`
+    // or `revoke` takes effect cleanly.
     let cred = store
         .credential(account)?
         .ok_or_else(|| TokenError::NoCredentials(account.to_string()))?;
@@ -890,7 +860,6 @@ pub(crate) fn get_cli_identity_token(
                         .into(),
                 ));
             }
-            let _lock = RefreshLock::acquire(config_dir)?;
             let prev_rapt = store.access_token(account)?.and_then(|c| c.rapt_token);
             let refreshed = refresh_authorized_user(
                 &cred,
@@ -1188,5 +1157,64 @@ mod tests {
             scrub_secrets("-----BEGIN PRIVATE KEY-----\nMIIE...", &[]),
             "[REDACTED PRIVATE KEY]"
         );
+    }
+
+    #[test]
+    fn refresh_rereads_credentials_after_lock_handles_revoke_and_activate() {
+        let dir = std::path::PathBuf::from(format!("/tmp/rgc-tok-ac7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let email = "ac7@example.com";
+        let old_cred = Json::Object(vec![
+            ("type".into(), Json::Str("authorized_user".into())),
+            ("client_id".into(), Json::Str("old-cid".into())),
+            ("client_secret".into(), Json::Str("old-csec".into())),
+            ("refresh_token".into(), Json::Str("1//old-r".into())),
+        ]);
+        store.save_credential(email, &old_cred).unwrap();
+
+        // Simulate `revoke` completing right before `get_cli_access_token` acquires the lock.
+        PRELOCK_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|cfg_dir, acct| {
+                let s = Store::open(cfg_dir).unwrap();
+                s.remove(acct).unwrap();
+            }));
+        });
+        let res = get_cli_access_token(&dir, Some(email), None, None, None);
+        assert!(
+            matches!(res, Err(TokenError::NoCredentials(_))),
+            "after concurrent revoke, refresh must NOT mint a token: {res:?}"
+        );
+
+        // Simulate `activate` writing a new cached token right before lock acquisition.
+        store.save_credential(email, &old_cred).unwrap();
+        PRELOCK_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|cfg_dir, acct| {
+                let s = Store::open(cfg_dir).unwrap();
+                s.save_access_token(acct, "ya29.new-after-activate", now_epoch() + 3600)
+                    .unwrap();
+            }));
+        });
+        let tok = get_cli_access_token(&dir, Some(email), None, None, None).unwrap();
+        assert_eq!(tok.token, "ya29.new-after-activate");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+type PrelockHookFn = Box<dyn FnOnce(&Path, &str)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static PRELOCK_HOOK: std::cell::RefCell<Option<PrelockHookFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_prelock_hook(config_dir: &Path, account: &str) {
+    if let Some(f) = PRELOCK_HOOK.with(|h| h.borrow_mut().take()) {
+        f(config_dir, account);
     }
 }
