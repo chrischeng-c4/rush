@@ -134,6 +134,24 @@ impl TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
+        fn unlock(dir: &Path) {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    unlock(&path);
+                } else if meta.is_file() {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        unlock(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -1236,4 +1254,793 @@ fn cli_login_end_to_end_reads_fake_api_without_and_with_daemon() {
     assert!(calls
         .iter()
         .all(|(_, auth)| auth == &format!("Bearer {FAKE_ACCESS_TOKEN}")));
+}
+
+fn sqlite_exec(db: &Path, sql: &str) {
+    let out = common::command("/usr/bin/python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; con=sqlite3.connect(sys.argv[1]); con.executescript(sys.argv[2]); con.commit(); con.close()",
+        ])
+        .arg(db)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sqlite_exec failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn sqlite_query(db: &Path, sql: &str) -> String {
+    let out = common::command("/usr/bin/python3")
+        .args([
+            "-c",
+            "import json, sqlite3, sys; con=sqlite3.connect(sys.argv[1]); rows=con.execute(sys.argv[2]).fetchall(); print(json.dumps(rows)); con.close()",
+        ])
+        .arg(db)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sqlite_query failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn seed_account(cfg: &Path, account: &str, refresh: &str, cached_token: Option<&str>) {
+    fs::create_dir_all(cfg.join("configurations")).unwrap();
+    let cred = format!(
+        r#"{{"client_id":"{FAKE_CLIENT_ID}","client_secret":"","refresh_token":"{refresh}","revoke_uri":"https://oauth2.googleapis.com/revoke","scopes":["{CLOUD_SCOPE}"],"token_uri":"https://oauth2.googleapis.com/token","type":"authorized_user","universe_domain":"googleapis.com"}}"#
+    );
+    let sql = format!(
+        "CREATE TABLE IF NOT EXISTS credentials (account_id TEXT PRIMARY KEY, value BLOB);\n\
+         REPLACE INTO credentials (account_id, value) VALUES ('{account}', '{cred}');\n"
+    );
+    sqlite_exec(&cfg.join("credentials.db"), &sql);
+    fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let tok_sql = if let Some(tok) = cached_token {
+        format!(
+            "CREATE TABLE IF NOT EXISTS access_tokens (account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT, regional_access_boundary TEXT, regional_access_boundary_expiry TIMESTAMP);\n\
+             REPLACE INTO access_tokens (account_id, access_token, token_expiry) VALUES ('{account}', '{tok}', '2099-01-01 00:00:00');\n"
+        )
+    } else {
+        "CREATE TABLE IF NOT EXISTS access_tokens (account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT, regional_access_boundary TEXT, regional_access_boundary_expiry TIMESTAMP);\n".to_string()
+    };
+    sqlite_exec(&cfg.join("access_tokens.db"), &tok_sql);
+    fs::set_permissions(
+        cfg.join("access_tokens.db"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+}
+
+#[test]
+fn login_step0_failures_stop_before_browser_network_or_file_changes() {
+    // 1. Read-only credentials.db
+    {
+        let home = TempHome::new("s0-ro-cred");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
+        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let before = home.files_snapshot();
+        let out = run_with_timeout(
+            home.command(
+                &format!(
+                    "gcloud auth login --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+            ),
+            "step0 ro credentials.db",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(log.lock().unwrap().is_empty(), "must not hit OAuth server");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("http://localhost:"),
+            "must not start browser flow:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(home.files_snapshot(), before);
+    }
+
+    // 2. NONE configuration with --activate
+    {
+        let home = TempHome::new("s0-none");
+        let client_path = home.write_client_json("client.json", false);
+        home.write_file(".config/gcloud/active_config", "NONE", 0o600);
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let before = home.files_snapshot();
+        let out = run_with_timeout(
+            home.command(
+                &format!(
+                    "gcloud auth login --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+            ),
+            "step0 NONE config",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(home.files_snapshot(), before);
+    }
+
+    // 3. Invalid --project value
+    {
+        let home = TempHome::new("s0-bad-proj");
+        let client_path = home.write_client_json("client.json", false);
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let before = home.files_snapshot();
+        let out = run_with_timeout(
+            home.command(
+                &format!(
+                    "gcloud auth login --project='BAD PROJECT!' --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+            ),
+            "step0 invalid project",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(home.files_snapshot(), before);
+    }
+
+    // 4. Known [ACCOUNT] whose legacy_credentials/<account>/adc.json is a directory
+    {
+        let home = TempHome::new("s0-legacy-dir");
+        let client_path = home.write_client_json("client.json", false);
+        let bad_adc = home
+            .config_dir()
+            .join("legacy_credentials")
+            .join(FAKE_EMAIL)
+            .join("adc.json");
+        fs::create_dir_all(&bad_adc).unwrap();
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let before = home.files_snapshot();
+        let out = run_with_timeout(
+            home.command(
+                &format!(
+                    "gcloud auth login {FAKE_EMAIL} --force --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+            ),
+            "step0 legacy dir",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(home.files_snapshot(), before);
+    }
+
+    // 5. --update-adc with ADC path as directory
+    {
+        let home = TempHome::new("s0-adc-dir");
+        let client_path = home.write_client_json("client.json", false);
+        fs::create_dir_all(
+            home.config_dir()
+                .join("application_default_credentials.json"),
+        )
+        .unwrap();
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let before = home.files_snapshot();
+        let out = run_with_timeout(
+            home.command(
+                &format!(
+                    "gcloud auth login --update-adc --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+            ),
+            "step0 update-adc dir",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(home.files_snapshot(), before);
+    }
+
+    // 6. application-default login with ADC path as directory
+    {
+        let home = TempHome::new("s0-adc-login-dir");
+        let client_path = home.write_client_json("client.json", false);
+        fs::create_dir_all(
+            home.config_dir()
+                .join("application_default_credentials.json"),
+        )
+        .unwrap();
+        let (base, log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let before = home.files_snapshot();
+        let out = run_with_timeout(
+            home.command(
+                &format!(
+                    "gcloud auth application-default login --client-id-file={}",
+                    client_path.display()
+                ),
+                &base,
+            ),
+            "step0 adc login dir",
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("http://localhost:"),
+            "must not start browser flow"
+        );
+        assert_eq!(home.files_snapshot(), before);
+    }
+
+    // 7. CLI DB read-only must NOT block `application-default login` (identity isolation).
+    {
+        let home = TempHome::new("s0-adc-isolated");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
+        fs::set_permissions(cfg.join("credentials.db"), fs::Permissions::from_mode(0o400)).unwrap();
+        home.write_file(".config/gcloud/active_config", "NONE", 0o600);
+        let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth application-default login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(cfg.join("application_default_credentials.json").is_file());
+    }
+}
+
+#[test]
+fn login_steps_1_through_6_partial_failures_and_remediation() {
+    // Unknown account legacy dir fails BEFORE Step 1 (old token & DB untouched).
+    {
+        let home = TempHome::new("unknown-acct-legacy");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
+        let bad_adc = cfg
+            .join("legacy_credentials")
+            .join(FAKE_EMAIL)
+            .join("adc.json");
+        let (base, _) = fake_oauth(move |req| {
+            if req.target == "/token" {
+                fs::create_dir_all(&bad_adc).unwrap();
+                let id = fake_id_token(FAKE_EMAIL);
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"{FAKE_ACCESS_TOKEN}","refresh_token":"{FAKE_REFRESH_TOKEN}","id_token":"{id}","expires_in":3600,"token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
+                    ),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        assert_eq!(out.status.code(), Some(1));
+        assert_no_secrets("unknown-acct-legacy", &out, None);
+        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+            .contains("1//old-ref"));
+        assert!(
+            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens")
+                .contains("old-tok")
+        );
+    }
+
+    // Step 1 fail: trigger blocks DELETE on access_tokens.
+    {
+        let home = TempHome::new("step1-fail");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = prev@example.invalid\n",
+            0o600,
+        );
+        sqlite_exec(
+            &cfg.join("access_tokens.db"),
+            "CREATE TRIGGER block_del BEFORE DELETE ON access_tokens BEGIN SELECT RAISE(ABORT, 'blocked-del'); END;",
+        );
+        let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --force --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        assert_eq!(out.status.code(), Some(1));
+        assert_no_secrets("step1-fail", &out, None);
+        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+            .contains("1//old-ref"));
+        assert!(
+            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens")
+                .contains("old-tok")
+        );
+        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
+            .unwrap()
+            .contains("prev@example.invalid"));
+    }
+
+    // Step 2 fail: trigger blocks REPLACE/INSERT on credentials.
+    {
+        let home = TempHome::new("step2-fail");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = prev@example.invalid\n",
+            0o600,
+        );
+        sqlite_exec(
+            &cfg.join("credentials.db"),
+            "CREATE TRIGGER block_ins BEFORE INSERT ON credentials BEGIN SELECT RAISE(ABORT, 'blocked-ins'); END;",
+        );
+        let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --force --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        assert_eq!(out.status.code(), Some(1));
+        assert_no_secrets("step2-fail", &out, None);
+        assert_eq!(
+            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens"),
+            "[]",
+            "old token cache must already be cleared in step 1"
+        );
+        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+            .contains("1//old-ref"));
+        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
+            .unwrap()
+            .contains("prev@example.invalid"));
+    }
+
+    // Step 3 fail: legacy dir created after token exchange fails -> cred saved, config unchanged, remediation says --force.
+    {
+        let home = TempHome::new("step3-fail");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = prev@example.invalid\n",
+            0o600,
+        );
+        let legacy_dir = cfg.join("legacy_credentials").join(FAKE_EMAIL);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_for_cb = legacy_dir.clone();
+        let (base, oauth_log) = fake_oauth(move |req| {
+            if req.target == "/token" {
+                let _ = fs::set_permissions(&legacy_for_cb, fs::Permissions::from_mode(0o500));
+                let id = fake_id_token(FAKE_EMAIL);
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"{FAKE_ACCESS_TOKEN}","refresh_token":"{FAKE_REFRESH_TOKEN}","id_token":"{id}","expires_in":3600,"token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
+                    ),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --force --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        let _ = fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o700));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+        assert_no_secrets("step3-fail", &out, None);
+        assert!(
+            err.contains(&format!("gcloud config set account {FAKE_EMAIL}"))
+                && err.contains("--force"),
+            "expected remediation with --force, got:\n{err}"
+        );
+        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+            .contains(FAKE_REFRESH_TOKEN));
+        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
+            .unwrap()
+            .contains("prev@example.invalid"));
+        let token_calls_before = oauth_log.lock().unwrap().len();
+        let fix = run_with_timeout(
+            home.command(&format!("gcloud config set account {FAKE_EMAIL}"), &base),
+            "step3 remediation",
+        );
+        assert_eq!(fix.status.code(), Some(0));
+        assert_eq!(oauth_log.lock().unwrap().len(), token_calls_before);
+    }
+
+    // Step 4 fail: --update-adc fails after credentials.db saved -> old ADC & config unchanged.
+    {
+        let home = TempHome::new("step4-fail");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        let old_adc = home.write_file(
+            ".config/gcloud/application_default_credentials.json",
+            r#"{"type":"authorized_user","marker":"keep-adc"}"#,
+            0o600,
+        );
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = prev@example.invalid\n",
+            0o600,
+        );
+        let adc_for_cb = old_adc.clone();
+        let (base, _) = fake_oauth(move |req| {
+            if req.target == "/token" {
+                fs::remove_file(&adc_for_cb).unwrap();
+                fs::create_dir_all(&adc_for_cb).unwrap();
+                let id = fake_id_token(FAKE_EMAIL);
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"{FAKE_ACCESS_TOKEN}","refresh_token":"{FAKE_REFRESH_TOKEN}","id_token":"{id}","expires_in":3600,"token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
+                    ),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --update-adc --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+        assert_no_secrets("step4-fail", &out, None);
+        assert!(
+            err.contains(&format!("gcloud config set account {FAKE_EMAIL}"))
+                && err.contains("--force"),
+            "expected remediation with --force, got:\n{err}"
+        );
+        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+            .contains(FAKE_REFRESH_TOKEN));
+        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
+            .unwrap()
+            .contains("prev@example.invalid"));
+    }
+
+    // Step 5 fail: non-default --configuration=work + --project=new-proj fails on config write.
+    {
+        let home = TempHome::new("step5-fail");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = def@example.invalid\n",
+            0o600,
+        );
+        home.write_file(
+            ".config/gcloud/configurations/config_work",
+            "[core]\naccount = old-work@example.invalid\nproject = old-proj\n",
+            0o600,
+        );
+        let cfg_dir_for_cb = cfg.join("configurations");
+        let (base, oauth_log) = fake_oauth(move |req| {
+            if req.target == "/token" {
+                let _ = fs::set_permissions(&cfg_dir_for_cb, fs::Permissions::from_mode(0o500));
+                let id = fake_id_token(FAKE_EMAIL);
+                (
+                    200,
+                    format!(
+                        r#"{{"access_token":"{FAKE_ACCESS_TOKEN}","refresh_token":"{FAKE_REFRESH_TOKEN}","id_token":"{id}","expires_in":3600,"token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
+                    ),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --configuration=work --project=new-proj --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        let _ = fs::set_permissions(cfg.join("configurations"), fs::Permissions::from_mode(0o700));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+        assert_no_secrets("step5-fail", &out, None);
+        assert!(
+            err.contains(&format!(
+                "gcloud config set account {FAKE_EMAIL} --configuration work"
+            )) && err.contains("gcloud config set project new-proj --configuration work"),
+            "expected remediation with --configuration work, got:\n{err}"
+        );
+        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+            .contains(FAKE_REFRESH_TOKEN));
+        let work_ini = fs::read_to_string(cfg.join("configurations/config_work")).unwrap();
+        assert!(work_ini.contains("old-work@example.invalid"), "{work_ini}");
+        assert!(work_ini.contains("old-proj"), "{work_ini}");
+
+        // Running the printed remediation commands must work with 0 extra OAuth calls.
+        let calls_before = oauth_log.lock().unwrap().len();
+        let r1 = run_with_timeout(
+            home.command(
+                &format!("gcloud config set account {FAKE_EMAIL} --configuration work"),
+                &base,
+            ),
+            "step5 remediation account",
+        );
+        let r2 = run_with_timeout(
+            home.command(
+                "gcloud config set project new-proj --configuration work",
+                &base,
+            ),
+            "step5 remediation project",
+        );
+        assert_eq!(r1.status.code(), Some(0));
+        assert_eq!(r2.status.code(), Some(0));
+        assert_eq!(oauth_log.lock().unwrap().len(), calls_before);
+    }
+
+    // Step 6 fail: trigger blocks INSERT on access_tokens while DELETE succeeds -> exit 0 + WARNING.
+    {
+        let home = TempHome::new("step6-fail");
+        let client_path = home.write_client_json("client.json", false);
+        let cfg = home.config_dir();
+        seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-tok"));
+        home.write_file(".config/gcloud/active_config", "default", 0o600);
+        home.write_file(
+            ".config/gcloud/configurations/config_default",
+            "[core]\naccount = prev@example.invalid\n",
+            0o600,
+        );
+        sqlite_exec(
+            &cfg.join("access_tokens.db"),
+            "CREATE TRIGGER block_ins_tok BEFORE INSERT ON access_tokens BEGIN SELECT RAISE(ABORT, 'blocked-tok-ins'); END;",
+        );
+        let (base, _) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+        let login = RunningLogin::start(home.command(
+            &format!(
+                "gcloud auth login --force --client-id-file={}",
+                client_path.display()
+            ),
+            &base,
+        ));
+        let state = query_param(&login.url, "state").unwrap();
+        let redirect = query_param(&login.url, "redirect_uri").unwrap();
+        send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+        let out = login.finish();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "step 6 must exit 0:\n{err}");
+        assert!(err.contains("WARNING"), "step 6 must warn:\n{err}");
+        assert_no_secrets("step6-fail", &out, None);
+        assert!(sqlite_query(&cfg.join("credentials.db"), "SELECT value FROM credentials")
+            .contains(FAKE_REFRESH_TOKEN));
+        assert_eq!(
+            sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens"),
+            "[]",
+            "old token cache must be cleared and failed insert leaves no stale entry"
+        );
+        assert!(fs::read_to_string(cfg.join("configurations/config_default"))
+            .unwrap()
+            .contains(FAKE_EMAIL));
+    }
+}
+
+#[test]
+fn login_without_expires_in_clears_old_token_cache_with_and_without_daemon() {
+    let home = TempHome::new("no-expires");
+    let client_path = home.write_client_json("client.json", false);
+    let cfg = home.config_dir();
+    seed_account(&cfg, FAKE_EMAIL, "1//old-ref", Some("old-stale-token"));
+    home.write_file(".config/gcloud/active_config", "default", 0o600);
+    home.write_file(
+        ".config/gcloud/configurations/config_default",
+        &format!("[core]\naccount = {FAKE_EMAIL}\nproject = demo-proj\n"),
+        0o600,
+    );
+
+    let (oauth_base, _) = fake_oauth(|req| {
+        if req.target == "/token" {
+            let form = parse_form(&req.body);
+            if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
+                let id = fake_id_token(FAKE_EMAIL);
+                // Intentionally omit `expires_in`.
+                return (
+                    200,
+                    format!(
+                        r#"{{"access_token":"ya29.login-no-exp","refresh_token":"1//new-ref","id_token":"{id}","token_type":"Bearer","scope":"openid {CLOUD_SCOPE}"}}"#
+                    ),
+                );
+            }
+            if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                assert_eq!(
+                    form.get("refresh_token").map(String::as_str),
+                    Some("1//new-ref"),
+                    "refresh must use the new credential"
+                );
+                return (
+                    200,
+                    r#"{"access_token":"ya29.refreshed-fresh","expires_in":3600,"token_type":"Bearer"}"#
+                        .into(),
+                );
+            }
+        }
+        (404, "{}".into())
+    });
+    let (api_base, api_log) = fake_server_with_headers(|req, auth| {
+        if req.target.starts_with("/v1/projects") {
+            if auth != "Bearer ya29.refreshed-fresh" {
+                return (401, r#"{"error":{"code":401,"message":"stale token"}}"#.into());
+            }
+            (
+                200,
+                r#"{"projects":[{"projectId":"demo-proj","name":"Demo","lifecycleState":"ACTIVE"}]}"#
+                    .into(),
+            )
+        } else {
+            (404, "{}".into())
+        }
+    });
+
+    // Warm daemon RAM cache with the old stale token before login.
+    let daemon_dir = home.0.join("daemon");
+    let _daemon = DaemonGuard::start(
+        &daemon_dir,
+        &[
+            ("RUSH_GCLOUD_API_BASE", &api_base),
+            ("RUSH_GCLOUD_OAUTH_BASE", &oauth_base),
+        ],
+    );
+    let mut warm_cmd = home.command("gcloud auth print-access-token", &oauth_base);
+    warm_cmd
+        .env("RUSH_DAEMON_DIR", &daemon_dir)
+        .env("RUSH_GCLOUD_API_BASE", &api_base);
+    let warm_out = run_with_timeout(warm_cmd, "warm daemon cache");
+    assert_eq!(
+        String::from_utf8_lossy(&warm_out.stdout).trim(),
+        "old-stale-token"
+    );
+
+    // Login with --force and NO expires_in in response.
+    let mut login_cmd = home.command(
+        &format!(
+            "gcloud auth login --force --client-id-file={}",
+            client_path.display()
+        ),
+        &oauth_base,
+    );
+    login_cmd.env("RUSH_DAEMON_DIR", &daemon_dir);
+    let login = RunningLogin::start(login_cmd);
+    let state = query_param(&login.url, "state").unwrap();
+    let redirect = query_param(&login.url, "redirect_uri").unwrap();
+    send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+    let out = login.finish();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        sqlite_query(&cfg.join("access_tokens.db"), "SELECT access_token FROM access_tokens"),
+        "[]",
+        "old token cache must be cleared even when login returns no expires_in"
+    );
+
+    // Read WITH daemon must NOT serve old-stale-token.
+    let mut d_read = home.command("gcloud projects list --format=json", &oauth_base);
+    d_read
+        .env("RUSH_DAEMON_DIR", &daemon_dir)
+        .env("RUSH_GCLOUD_API_BASE", &api_base);
+    let d_out = run_with_timeout(d_read, "read with daemon after no-expires login");
+    assert_eq!(
+        d_out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&d_out.stderr)
+    );
+
+    // Read WITHOUT daemon must also use the refreshed token.
+    let mut n_read = home.command("gcloud projects list --format=json", &oauth_base);
+    n_read
+        .env("RUSH_DAEMON_DIR", home.0.join("no-d"))
+        .env("RUSH_GCLOUD_API_BASE", &api_base);
+    let n_out = run_with_timeout(n_read, "read without daemon after no-expires login");
+    assert_eq!(
+        n_out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&n_out.stderr)
+    );
+
+    let calls = api_log.lock().unwrap();
+    assert!(calls.len() >= 2);
+    assert!(calls
+        .iter()
+        .all(|(_, auth)| auth == "Bearer ya29.refreshed-fresh"));
 }

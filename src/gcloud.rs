@@ -4238,7 +4238,7 @@ mod tests {
         for unsup in [
             &["gcloud"][..],
             &["gcloud", "unknown"][..],
-            &["gcloud", "auth", "login"][..],
+            &["gcloud", "auth", "login", "--cred-file=cred.json"][..],
             &["gcloud", "container", "clusters", "create"][..],
             &["gcloud", "storage", "cp", "a", "b"][..],
         ] {
@@ -4251,6 +4251,31 @@ mod tests {
                 try_run_gcloud(&sv(unsup), &vars, &strict).is_none(),
                 "{unsup:?}"
             );
+        }
+        // `gcloud auth login` is natively implemented on macOS; without a configured
+        // Rustation OAuth client or `--client-id-file` it exits 1 with setup guidance
+        // (not exit 3 "unsupported") and performs no browser launch, network call, or write.
+        #[cfg(target_os = "macos")]
+        {
+            let before_entries: Vec<_> = std::fs::read_dir(&cfg_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            let login_out = try_run_gcloud(&sv(&["gcloud", "auth", "login"]), &vars, &[]).unwrap();
+            assert_eq!(login_out.status, 1, "expected exit 1 without OAuth client");
+            assert!(login_out.stdout.is_empty());
+            let login_err = String::from_utf8_lossy(&login_out.stderr);
+            assert!(
+                login_err.contains("No Rush OAuth client ID is configured")
+                    && login_err.contains("--client-id-file"),
+                "unexpected auth login stderr:\n{login_err}"
+            );
+            assert!(!login_err.contains("is not supported natively"));
+            let after_entries: Vec<_> = std::fs::read_dir(&cfg_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(after_entries, before_entries);
         }
 
         // config get-value & config get with all global flag forms
@@ -4726,7 +4751,7 @@ mod tests {
             ],
             &["gcloud", "storage", "ls", "gs://bucket/path"],
             &["gcloud", "auth"],
-            &["gcloud", "auth", "login"],
+            &["gcloud", "auth", "login", "--cred-file=cred.json"],
             &["gcloud", "auth", "print-access-token", "--unknown"],
         ];
         for case in fallback_cases {
