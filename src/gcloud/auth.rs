@@ -70,6 +70,45 @@ pub(crate) enum AuthAction<'a> {
     },
 }
 
+impl AuthAction<'_> {
+    pub(in crate::gcloud) fn cmd_name(&self) -> &'static str {
+        match self {
+            AuthAction::List { .. } => "auth.list",
+            AuthAction::Revoke { .. } => "auth.revoke",
+            AuthAction::ActivateServiceAccount { .. } => "auth.activate-service-account",
+            AuthAction::PrintAccessToken { .. } => "auth.print-access-token",
+            AuthAction::PrintIdentityToken { .. } => "auth.print-identity-token",
+            AuthAction::AdcPrintAccessToken { .. } => "auth.application-default.print-access-token",
+            AuthAction::AdcRevoke => "auth.application-default.revoke",
+            AuthAction::AdcSetQuotaProject { .. } => "auth.application-default.set-quota-project",
+        }
+    }
+}
+
+fn target_configuration<'a>(
+    cfg: &'a LoadedConfig,
+    flags: &GlobalFlags,
+    env: &Env<'_>,
+) -> (Option<&'a str>, String) {
+    let has_override = flags
+        .configuration
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || env.nonempty("CLOUDSDK_ACTIVE_CONFIG_NAME").is_some();
+    let target_cfg = if cfg.active_name == "default" && !cfg.has_active_config_file && !has_override
+    {
+        None
+    } else {
+        Some(cfg.active_name.as_str())
+    };
+    let cfg_flag = if has_override && cfg.active_name != "NONE" {
+        format!(" --configuration={}", cfg.active_name)
+    } else {
+        String::new()
+    };
+    (target_cfg, cfg_flag)
+}
+
 /// Classify whether `args` is a supported `gcloud auth ...` command for
 /// `--agent-coverage`.
 pub(crate) fn classify(args: &[String]) -> Option<&'static str> {
@@ -315,7 +354,7 @@ pub(in crate::gcloud) fn run(
         } => Some(run_list(cfg, *filter_account, *filter, *format)),
 
         AuthAction::Revoke { accounts, all } => {
-            Some(run_revoke(cfg, accounts, *all, oauth_base, &env))
+            Some(run_revoke(cfg, flags, accounts, *all, oauth_base, &env))
         }
 
         AuthAction::ActivateServiceAccount { account, key_file } => {
@@ -509,6 +548,7 @@ fn format_account_table(rows: &[AccountRow]) -> String {
 
 fn run_revoke(
     cfg: &LoadedConfig,
+    flags: &GlobalFlags,
     requested: &[&str],
     all: bool,
     oauth_base: Option<&str>,
@@ -536,12 +576,7 @@ fn run_revoke(
     }
 
     let active_account = cfg.property("core", "account").map(str::to_string);
-    let target_cfg =
-        if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
-            None
-        } else {
-            Some(cfg.active_name.as_str())
-        };
+    let (target_cfg, cfg_flag) = target_configuration(cfg, flags, env);
     let targets: Vec<String> = if all {
         available.clone()
     } else if !requested.is_empty() {
@@ -612,19 +647,27 @@ fn run_revoke(
     let mut revoked_user_cred = false;
     let mut completed: Vec<&str> = Vec::new();
 
-    let progress_note = |done: &[&str], idx: usize| -> String {
+    let progress_note = |done: &[&str],
+                         current_acct: &str,
+                         current_status: &str,
+                         idx: usize|
+     -> String {
         if targets.len() <= 1 {
             return String::new();
         }
-        let rest: Vec<&str> = targets[idx..].iter().map(String::as_str).collect();
         let done_s = if done.is_empty() {
             "none".to_string()
         } else {
             done.join(", ")
         };
-        format!(
-            " Completed: [{done_s}]; unprocessed: [{}].",
+        let rest: Vec<&str> = targets[idx + 1..].iter().map(String::as_str).collect();
+        let rest_s = if rest.is_empty() {
+            "none".to_string()
+        } else {
             rest.join(", ")
+        };
+        format!(
+            " Completed: [{done_s}]; failed account [{current_acct}]: {current_status}; unprocessed: [{rest_s}]."
         )
     };
 
@@ -636,19 +679,34 @@ fn run_revoke(
                     "auth.revoke",
                     &format!(
                         "No credentials available for account [{acct}].{}",
-                        progress_note(&completed, idx)
+                        progress_note(
+                            &completed,
+                            acct,
+                            "not revoked at Google, no local changes",
+                            idx
+                        )
                     ),
                 );
             }
             Err(e) => {
                 return err_out(
                     "auth.revoke",
-                    &format!("{e}{}", progress_note(&completed, idx)),
+                    &format!(
+                        "{e}{}",
+                        progress_note(
+                            &completed,
+                            acct,
+                            "not revoked at Google, no local changes",
+                            idx
+                        )
+                    ),
                 );
             }
         };
 
         let cred_type = cred.get_str("type").unwrap_or("");
+        let is_service_account =
+            cred_type == "service_account" || acct.ends_with(".gserviceaccount.com");
         let mut server_revoked = false;
         // Step 1: remote revocation (only authorized_user; unlocked).
         if cred_type == "authorized_user" {
@@ -668,12 +726,17 @@ fn run_revoke(
                         "auth.revoke",
                         &format!(
                             "Revoking [{acct}] at Google failed (local credentials unchanged): {e}{}",
-                            progress_note(&completed, idx)
+                            progress_note(
+                                &completed,
+                                acct,
+                                "Google revocation failed, local credentials unchanged",
+                                idx
+                            )
                         ),
                     );
                 }
             }
-        } else if cred_type == "service_account" || acct.ends_with(".gserviceaccount.com") {
+        } else if is_service_account {
             stderr.push_str(&format!(
                 "WARNING: [{acct}] appears to be a service account. Service account tokens cannot be revoked, but they will expire automatically. To prevent use of the service account token earlier than the expiration, delete or disable the parent service account. To explicitly delete the key associated with the service account use `gcloud iam service-accounts keys delete` instead`.\n"
             ));
@@ -683,10 +746,25 @@ fn run_revoke(
             ));
         }
 
-        let remote_note = if server_revoked {
-            format!("Token for [{acct}] was already revoked at Google (no longer usable); ")
+        let (remote_note, google_state) = if server_revoked {
+            (
+                format!("Token for [{acct}] was already revoked at Google (no longer usable); "),
+                "revoked at Google",
+            )
+        } else if is_service_account {
+            (
+                format!(
+                    "No remote revocation was sent to Google for service account [{acct}] (service account tokens cannot be revoked); "
+                ),
+                "not revoked at Google",
+            )
         } else {
-            String::new()
+            (
+                format!(
+                    "No remote revocation was sent to Google for [{acct}] (not revocable at Google); "
+                ),
+                "not revoked at Google",
+            )
         };
 
         // Steps 2–5: acquire the shared refresh lock (`RefreshLock` first, then `config_sentinel`).
@@ -697,7 +775,12 @@ fn run_revoke(
                     "auth.revoke",
                     &format!(
                         "{remote_note}failed to acquire credential lock for [{acct}]: {e}; local credentials and active configuration [core/account] were left unchanged.{}",
-                        progress_note(&completed, idx)
+                        progress_note(
+                            &completed,
+                            acct,
+                            &format!("{google_state}, failed to acquire lock, local credentials and config unchanged"),
+                            idx
+                        )
                     ),
                 );
             }
@@ -709,7 +792,12 @@ fn run_revoke(
                 "auth.revoke",
                 &format!(
                     "{remote_note}failed to remove cached token for [{acct}]: {e}; credentials and active configuration [core/account] were left unchanged.{}",
-                    progress_note(&completed, idx)
+                    progress_note(
+                        &completed,
+                        acct,
+                        &format!("{google_state}, token cache removal failed, credentials and config unchanged"),
+                        idx
+                    )
                 ),
             );
         }
@@ -720,8 +808,13 @@ fn run_revoke(
             return err_out(
                 "auth.revoke",
                 &format!(
-                    "{remote_note}failed to remove local credentials for [{acct}]: {e}; active configuration [core/account] was left unchanged.{}",
-                    progress_note(&completed, idx)
+                    "{remote_note}token cache was removed, but removing local credentials for [{acct}] failed: {e}; credentials.db and active configuration [core/account] were left unchanged.{}",
+                    progress_note(
+                        &completed,
+                        acct,
+                        &format!("{google_state}, token cache removed, credentials.db removal failed, credentials and config unchanged"),
+                        idx
+                    )
                 ),
             );
         }
@@ -733,7 +826,12 @@ fn run_revoke(
                 "auth.revoke",
                 &format!(
                     "{remote_note}credentials for [{acct}] were removed from the database, but removing legacy files failed: {e}.{}",
-                    progress_note(&completed, idx)
+                    progress_note(
+                        &completed,
+                        acct,
+                        &format!("{google_state}, DB credentials removed, legacy file removal failed"),
+                        idx
+                    )
                 ),
             );
         }
@@ -749,17 +847,15 @@ fn run_revoke(
             drop(lock);
             if let Err(e) = unset_res {
                 invalidate_daemon_cache(&cfg.config_dir, env);
-                let msg = if server_revoked {
-                    format!(
-                        "{remote_note}credentials for [{acct}] were removed locally, but clearing core/account failed: {e}. Run `gcloud config unset account` to clear the active account.{}",
-                        progress_note(&completed, idx)
+                let msg = format!(
+                    "{remote_note}credentials for [{acct}] were removed locally, but clearing core/account failed: {e}. Run `gcloud config unset account{cfg_flag}` to clear the active account.{}",
+                    progress_note(
+                        &completed,
+                        acct,
+                        &format!("{google_state}, DB credentials and legacy files removed, clearing core/account failed"),
+                        idx
                     )
-                } else {
-                    format!(
-                        "Credentials for [{acct}] were removed locally, but clearing core/account failed: {e}. Run `gcloud config unset account` to clear the active account.{}",
-                        progress_note(&completed, idx)
-                    )
-                };
+                );
                 return err_out("auth.revoke", &msg);
             }
         } else {
@@ -885,12 +981,7 @@ fn run_activate_service_account(
 
     // Step 0: check target configuration, property values, database paths, and
     // legacy directory BEFORE sending any OAuth exchange or writing anything.
-    let target_cfg =
-        if cfg.active_name == "default" && !cfg.config_dir.join("active_config").exists() {
-            None
-        } else {
-            Some(cfg.active_name.as_str())
-        };
+    let (target_cfg, cfg_flag) = target_configuration(cfg, flags, env);
     let mut cfg_props: Vec<(&str, &str, &str)> = vec![("core", "account", key_email)];
     if let Some(ref project) = flags.project {
         cfg_props.push(("core", "project", project.as_str()));
@@ -921,12 +1012,6 @@ fn run_activate_service_account(
         };
 
     // Steps 1–6 via shared write helper (fixed order, no automatic rollback).
-    let cfg_flag = flags
-        .configuration
-        .as_deref()
-        .filter(|n| !n.is_empty())
-        .map(|n| format!(" --configuration={n}"))
-        .unwrap_or_default();
     let proj_hint = flags
         .project
         .as_deref()

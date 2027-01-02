@@ -4364,29 +4364,42 @@ fn round5_step0_remediation_revoke_and_concurrency() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_srv);
         let barrier = Arc::new(Barrier::new(2));
         let cfg_b_path = cfg.join("configurations/config_b");
         let srv = thread::spawn(move || {
             let mut handlers = Vec::new();
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let br = Arc::clone(&barrier);
-                let cb = cfg_b_path.clone();
-                handlers.push(thread::spawn(move || {
-                    let _ = read_http_request(&mut stream);
-                    let res = br.wait();
-                    if res.is_leader() {
-                        let _ = fs::remove_file(&cb);
-                        let _ = fs::create_dir(&cb);
+            let mut seen = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        seen += 1;
+                        let is_race = seen <= 2;
+                        let br = Arc::clone(&barrier);
+                        let cb = cfg_b_path.clone();
+                        handlers.push(thread::spawn(move || {
+                            let _ = read_http_request(&mut stream);
+                            if is_race && br.wait().is_leader() {
+                                let _ = fs::remove_file(&cb);
+                                let _ = fs::create_dir(&cb);
+                            }
+                            let body = r#"{"access_token":"ya29.R5_CONC_TOK","expires_in":3600,"token_type":"Bearer"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }));
                     }
-                    let body = r#"{"access_token":"ya29.R5_CONC_TOK","expires_in":3600,"token_type":"Bearer"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
-                }));
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
             for h in handlers {
                 h.join().unwrap();
@@ -4437,7 +4450,6 @@ fn round5_step0_remediation_revoke_and_concurrency() {
         };
         let (r1, _, e1) = h1.join().unwrap();
         let (r2, _, e2) = h2.join().unwrap();
-        srv.join().unwrap();
         assert_eq!(r1, 0, "config a must succeed: {e1}");
         assert_eq!(r2, 1, "config b must fail at step 5: {e2}");
         assert!(
@@ -4471,6 +4483,8 @@ fn round5_step0_remediation_revoke_and_concurrency() {
             "gcloud auth print-access-token --configuration=a",
             &[("RUSH_GCLOUD_OAUTH_BASE", base.as_str())],
         ));
+        stop_srv.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
         assert_eq!(rt, 0, "winning config a must remain usable: {et}");
         assert_eq!(ot.trim(), "ya29.R5_CONC_TOK");
     }

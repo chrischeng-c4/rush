@@ -1874,6 +1874,7 @@ pub(crate) fn check_target_config_writable(
     let Some(file_path) = config_file_path(config_dir, &target_name) else {
         return Err(ConfigError::ReadOnlyConfiguration(target_name));
     };
+    let mut existing_props: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     match fs::symlink_metadata(&file_path) {
         Ok(meta) => {
             if meta.is_dir() {
@@ -1882,7 +1883,39 @@ pub(crate) fn check_target_config_writable(
                     file_path.display()
                 )));
             }
-            let _ = read_ini_file(&file_path)?;
+            match fs::metadata(&file_path) {
+                Ok(target_meta) if target_meta.is_dir() => {
+                    return Err(ConfigError::Io(format!(
+                        "Properties file [{}] is a directory.",
+                        file_path.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ConfigError::Io(format!(
+                        "Properties file [{}] is a dangling symlink.",
+                        file_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(ConfigError::Io(format!(
+                        "Unable to inspect properties file [{}]: {e}",
+                        file_path.display()
+                    )));
+                }
+            }
+            let Some(content) = crate::google::read_text(&file_path, MAX_INI_BYTES) else {
+                return Err(ConfigError::Io(format!(
+                    "Unable to read properties file [{}].",
+                    file_path.display()
+                )));
+            };
+            super::parse_ini_into(&content, &mut existing_props).ok_or_else(|| {
+                ConfigError::Io(format!(
+                    "Failed to parse properties file [{}].",
+                    file_path.display()
+                ))
+            })?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !(configuration.is_none() && target_name == DEFAULT_CONFIG_NAME) {
@@ -1896,6 +1929,21 @@ pub(crate) fn check_target_config_writable(
                 "Unable to inspect properties file [{}]: {e}",
                 file_path.display()
             )));
+        }
+    }
+    // Validate EFFECTIVE core/account and core/project after applying `entries`
+    // so an already-stored invalid project stops at step 0 when no override is given.
+    for &(section, property, value) in entries {
+        existing_props
+            .entry(section.to_ascii_lowercase())
+            .or_default()
+            .insert(property.to_ascii_lowercase(), value.to_string());
+    }
+    if let Some(core) = existing_props.get("core") {
+        for key in ["account", "project"] {
+            if let Some(val) = core.get(key) {
+                validate_property_value("core", key, val)?;
+            }
         }
     }
     crate::gcloud::store::check_parent_dir_writable(&file_path)
