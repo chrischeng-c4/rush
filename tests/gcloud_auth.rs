@@ -3822,7 +3822,9 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                 let t = tok_bg.lock().unwrap().clone();
                 (
                     200,
-                    format!(r#"{{"access_token":"{t}","expires_in":3600,"token_type":"Bearer"}}"#),
+                    format!(
+                        r#"{{"access_token":"{t}","expires_in":3600,"token_type":"Bearer","id_token":"fake.empty.idtok"}}"#
+                    ),
                 )
             }
             ("POST", "/revoke") => (200, "{}".into()),
@@ -4091,6 +4093,13 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                 );
             }
             if cfg_name == "trial" {
+                seed_sqlite_access_token(
+                    &cfg_empty,
+                    "u@example.com",
+                    "ya29.R5_EMPTY_PROJ_TOK",
+                    "2030-01-01 00:00:00",
+                    Some("fake.empty.idtok"),
+                );
                 fs::write(cfg_empty.join("active_config"), "default").unwrap();
                 fs::write(
                     cfg_empty.join("configurations/config_default"),

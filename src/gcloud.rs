@@ -387,6 +387,7 @@ pub(in crate::gcloud) struct LoadedConfig {
 ///
 /// Returns `None` to fall back transparently to real `gcloud` on invalid/empty overrides
 /// (e.g. `CLOUDSDK_CORE_PROJECT=""`) or unreadable `active_config`.
+#[cfg(test)]
 fn load_effective_config(
     argv0: &str,
     flags: &GlobalFlags,
@@ -1027,8 +1028,10 @@ fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput
                 Ok(c) => c,
                 Err(out) => return out,
             };
-            if !matches!(auth_action, auth::AuthAction::ActivateServiceAccount { .. })
-                && cfg.has_empty_core_project()
+            if matches!(
+                auth_action,
+                auth::AuthAction::Revoke { .. } | auth::AuthAction::AdcRevoke
+            ) && cfg.has_empty_core_project()
             {
                 let cfg_file = cfg
                     .config_dir
@@ -1352,7 +1355,13 @@ pub fn try_run_gcloud(
     if let Read::Token(Some(account)) = &op {
         flags.account = Some((*account).to_owned());
     }
-    let Some(cfg) = load_effective_config(prog, &flags, vars, temp) else {
+    let allow_empty_ini_project = matches!(
+        op,
+        Read::Token(_) | Read::ConfigGet(..) | Read::ConfigList(..)
+    ) || flags.project.is_some();
+    let Ok(cfg) =
+        load_effective_config_with(prog, &flags, vars, temp, allow_empty_ini_project, |_| ())
+    else {
         return hand_over(prog, &env, "configuration override or invalid config file");
     };
     let is_token_only = matches!(op, Read::Token(_));
@@ -1548,7 +1557,9 @@ pub(crate) fn run_gsutil(prog: &str, args: &[String], env: &Env<'_>) -> Option<C
         None
     };
     let flags = GlobalFlags::default();
-    let cfg = load_effective_config(prog, &flags, env.vars, env.temp)?;
+    let Ok(cfg) = load_effective_config_with(prog, &flags, env.vars, env.temp, true, |_| ()) else {
+        return None;
+    };
     if !cfg.standard_auth()
         || cfg
             .property("core", "pass_credentials_to_gsutil")
@@ -1919,7 +1930,15 @@ fn try_run_config(
                     ));
                 }
             };
-            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+            let allow_empty_ini_project = !(section == "core" && prop == "project");
+            let Ok(cfg) = load_effective_config_with(
+                prog,
+                &parsed.flags,
+                vars,
+                temp,
+                allow_empty_ini_project,
+                |_| (),
+            ) else {
                 return ConfigDispatch::Unsupported(
                     "configuration override or invalid config file".into(),
                 );
@@ -1942,7 +1961,8 @@ fn try_run_config(
                     ));
                 }
             };
-            let Some(cfg) = load_effective_config(prog, &parsed.flags, vars, temp) else {
+            let Ok(cfg) = load_effective_config_with(prog, &parsed.flags, vars, temp, true, |_| ())
+            else {
                 return ConfigDispatch::Unsupported(
                     "configuration override or invalid config file".into(),
                 );
@@ -2308,7 +2328,8 @@ fn try_run_config(
                             "true" | "1" | "yes" | "y" | "on"
                         )
                     })
-                || load_effective_config(prog, &parsed.flags, vars, temp)
+                || load_effective_config_with(prog, &parsed.flags, vars, temp, true, |_| ())
+                    .ok()
                     .and_then(|c| c.property("core", "disable_prompts").map(str::to_owned))
                     .is_some_and(|v| {
                         matches!(
