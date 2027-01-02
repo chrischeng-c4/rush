@@ -405,6 +405,21 @@ impl CurlClient {
         self.transfer("GET", url, headers, None, Some(options))
     }
 
+    /// Bounded POST to a single origin without following redirects (used for
+    /// OAuth token exchanges, revocations, and IAM permission checks).
+    pub(crate) fn post_no_redirect(
+        &mut self,
+        url: &str,
+        headers: &[String],
+        body: &[u8],
+        options: ApiOptions<'_>,
+    ) -> Result<HttpResponse, String> {
+        if headers.iter().any(|h| h.chars().any(char::is_control)) {
+            return Err("invalid API header".into());
+        }
+        self.transfer("POST", url, headers, Some(body), Some(options))
+    }
+
     /// Cloud Logging's read operation is a POST with the filter in the
     /// request body. Neither the action nor its target comes from RPC input.
     pub fn list_log_entries(

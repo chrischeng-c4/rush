@@ -37,10 +37,7 @@ impl TempHome {
     fn new(label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rush-gcloud-login-{label}-{}-{n}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("rgl-{label}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::create_dir_all(dir.join("daemon")).unwrap();
@@ -915,7 +912,6 @@ fn no_launch_browser_accepts_pasted_callback_url() {
         .join("application_default_credentials.json")
         .exists());
 }
-
 #[test]
 fn no_browser_and_remote_bootstrap_two_step_flow() {
     let home = TempHome::new("no-browser");
@@ -983,4 +979,261 @@ fn no_browser_and_remote_bootstrap_two_step_flow() {
         .config_dir()
         .join("application_default_credentials.json")
         .exists());
+}
+
+struct DaemonGuard {
+    child: Child,
+}
+
+impl DaemonGuard {
+    fn start(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
+        let mut cmd = common::command(RUSH);
+        common::isolated(&mut cmd)
+            .args(["--daemon", "--dir"])
+            .arg(dir)
+            .args(["--gate-limit", "4"])
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn rush --daemon");
+        let sock = dir.join("rpc.sock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                if stream.write_all(b"{\"op\":\"status\"}\n").is_ok() {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) > 0 && line.contains("\"ok\":true")
+                    {
+                        return Self { child };
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "rush --daemon did not start in time (sock={})\nstderr:\n{}",
+            sock.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+type HeaderLog = Arc<Mutex<Vec<(RecordedRequest, String)>>>;
+
+fn fake_server_with_headers(
+    handler: impl Fn(&RecordedRequest, &str) -> (u16, String) + Send + Sync + 'static,
+) -> (String, HeaderLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let records = log.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(&stream);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            let mut content_len = 0usize;
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(n) = lower.strip_prefix("content-length:") {
+                    content_len = n.trim().parse().unwrap_or(0);
+                } else if let Some(v) = lower.strip_prefix("authorization:") {
+                    let prefix_len = line.len() - v.len();
+                    auth = line[prefix_len..].trim().to_string();
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body_buf);
+            let req = RecordedRequest {
+                method,
+                target,
+                body: String::from_utf8_lossy(&body_buf).into_owned(),
+            };
+            let (status, reply) = handler(&req, &auth);
+            records.lock().unwrap().push((req, auth));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (base, log)
+}
+
+#[test]
+fn cli_login_end_to_end_reads_fake_api_without_and_with_daemon() {
+    let home = TempHome::new("e2e");
+    let client_path = home.write_client_json("client.json", false);
+    let (oauth_base, oauth_log) = fake_oauth(ok_token_handler(FAKE_EMAIL, CLOUD_SCOPE));
+    let (api_base, api_log) = fake_server_with_headers(|req, auth| {
+        if req.target.starts_with("/v1/projects") {
+            if auth != format!("Bearer {FAKE_ACCESS_TOKEN}") {
+                return (
+                    401,
+                    r#"{"error":{"code":401,"message":"bad token"}}"#.into(),
+                );
+            }
+            (
+                200,
+                r#"{"projects":[{"projectId":"demo-proj","name":"Demo Project","lifecycleState":"ACTIVE"}]}"#.into(),
+            )
+        } else {
+            (404, "{}".into())
+        }
+    });
+
+    // 1. Browser login (no original gcloud, pure PKCE without client_secret).
+    let login_cmd = format!(
+        "gcloud auth login --project=demo-proj --client-id-file={}",
+        client_path.display()
+    );
+    let login = RunningLogin::start(home.command(&login_cmd, &oauth_base));
+    let state = query_param(&login.url, "state").expect("missing state");
+    let redirect = query_param(&login.url, "redirect_uri").expect("missing redirect_uri");
+    let reply = send_callback(&redirect, &format!("state={state}&code={FAKE_AUTH_CODE}"));
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let out = login.finish();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "login stderr:\n{err}");
+    assert_no_secrets("e2e_login", &out, None);
+
+    // Check credentials.db, access_tokens.db, legacy_credentials, active_config, permissions.
+    let cfg = home.config_dir();
+    for db in ["credentials.db", "access_tokens.db"] {
+        let meta = fs::metadata(cfg.join(db)).unwrap_or_else(|e| panic!("missing {db}: {e}"));
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{db} mode");
+    }
+    assert_eq!(
+        fs::read_to_string(cfg.join("active_config")).unwrap(),
+        "default"
+    );
+    let ini = fs::read_to_string(cfg.join("configurations/config_default")).unwrap();
+    assert!(ini.contains(&format!("account = {FAKE_EMAIL}")), "{ini}");
+    assert!(ini.contains("project = demo-proj"), "{ini}");
+    let legacy_adc = cfg
+        .join("legacy_credentials")
+        .join(FAKE_EMAIL)
+        .join("adc.json");
+    assert_eq!(
+        fs::metadata(&legacy_adc).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let legacy_text = fs::read_to_string(&legacy_adc).unwrap();
+    assert!(
+        legacy_text.contains(r#""type": "authorized_user""#)
+            && legacy_text.contains(r#""client_secret": """#),
+        "unexpected legacy adc.json:\n{legacy_text}"
+    );
+    let db_check = common::command("/usr/bin/python3")
+        .args([
+            "-c",
+            "import json, sqlite3, sys; con=sqlite3.connect(sys.argv[1]); row=con.execute('SELECT value FROM credentials WHERE account_id=?', (sys.argv[2],)).fetchone(); data=json.loads(row[0].decode() if isinstance(row[0], bytes) else row[0]); assert data['token_uri']=='https://oauth2.googleapis.com/token', data",
+        ])
+        .arg(cfg.join("credentials.db"))
+        .arg(FAKE_EMAIL)
+        .output()
+        .unwrap();
+    assert!(
+        db_check.status.success(),
+        "credentials.db check failed: {}",
+        String::from_utf8_lossy(&db_check.stderr)
+    );
+    assert!(
+        !cfg.join("application_default_credentials.json").exists(),
+        "CLI login without --update-adc must not write ADC"
+    );
+    assert!(oauth_log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.target == "/token"));
+
+    // 2. Read fake API WITHOUT daemon (no original gcloud, no CLOUDSDK_AUTH_ACCESS_TOKEN).
+    let mut tok_cmd = home.command("gcloud auth print-access-token", &oauth_base);
+    tok_cmd.env("RUSH_GCLOUD_API_BASE", &api_base);
+    let tok_out = run_with_timeout(tok_cmd, "e2e print-access-token no daemon");
+    assert_eq!(
+        tok_out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&tok_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tok_out.stdout).trim(),
+        FAKE_ACCESS_TOKEN
+    );
+
+    let mut read_cmd = home.command("gcloud projects list --format=json", &oauth_base);
+    read_cmd.env("RUSH_GCLOUD_API_BASE", &api_base);
+    let read_out = run_with_timeout(read_cmd, "e2e projects list no daemon");
+    assert_eq!(
+        read_out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    let read_stdout = String::from_utf8_lossy(&read_out.stdout);
+    assert!(read_stdout.contains("demo-proj"), "stdout:\n{read_stdout}");
+
+    // 3. Read fake API WITH daemon (no original gcloud on either client or daemon PATH).
+    let daemon_dir = home.0.join("daemon");
+    let _daemon = DaemonGuard::start(
+        &daemon_dir,
+        &[
+            ("RUSH_GCLOUD_API_BASE", &api_base),
+            ("RUSH_GCLOUD_OAUTH_BASE", &oauth_base),
+        ],
+    );
+    let mut d_read_cmd = home.command("gcloud projects list --format=json", &oauth_base);
+    d_read_cmd
+        .env("RUSH_DAEMON_DIR", &daemon_dir)
+        .env("RUSH_GCLOUD_API_BASE", &api_base);
+    let d_read_out = run_with_timeout(d_read_cmd, "e2e projects list with daemon");
+    assert_eq!(
+        d_read_out.status.code(),
+        Some(0),
+        "daemon read stderr:\n{}",
+        String::from_utf8_lossy(&d_read_out.stderr)
+    );
+    let d_stdout = String::from_utf8_lossy(&d_read_out.stdout);
+    assert!(d_stdout.contains("demo-proj"), "daemon stdout:\n{d_stdout}");
+
+    let calls = api_log.lock().unwrap();
+    assert!(
+        calls.len() >= 2,
+        "expected fake API calls both without and with daemon, got {}",
+        calls.len()
+    );
+    assert!(calls
+        .iter()
+        .all(|(_, auth)| auth == &format!("Bearer {FAKE_ACCESS_TOKEN}")));
 }

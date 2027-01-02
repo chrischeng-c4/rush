@@ -485,12 +485,38 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
                 | "config configurations describe"
                 | "config configurations rename"
         );
+        let auth_err_prefix = match entry.command.as_str() {
+            "auth activate-service-account" => {
+                Some("ERROR: (gcloud.auth.activate-service-account)")
+            }
+            "auth application-default print-access-token" => {
+                Some("ERROR: (gcloud.auth.application-default.print-access-token)")
+            }
+            "auth application-default login" | "auth login" => {
+                Some("No Rush OAuth client ID is configured in this build yet")
+            }
+            "auth application-default set-quota-project" => {
+                Some("ERROR: (gcloud.auth.application-default.set-quota-project)")
+            }
+            "auth print-identity-token" => Some("ERROR: (gcloud.auth.print-identity-token)"),
+            "auth revoke" => Some("ERROR: (gcloud.auth.revoke)"),
+            _ => None,
+        };
         if is_config_write_or_named {
             // Auto-generated probe examples may pass an invalid name (`core/project`), a missing
             // configuration, or omit `--new-name`; assert Rush handled the error in-process.
             assert!(
                 out.status.code() == Some(0)
                     || stderr.contains("ERROR: (gcloud.config.configurations."),
+                "claimed in-process `{line}` exited {:?} with unexpected stderr={stderr:?}",
+                out.status.code()
+            );
+        } else if let Some(prefix) = auth_err_prefix {
+            // Bare fixture lacks `key.json`, credentials, and ADC, and probe uses `core/project`
+            // as a placeholder; verify in-process error handling here and run valid exit-0
+            // invocations against synthetic keys/credentials + loopback mock below.
+            assert!(
+                out.status.code() == Some(0) || stderr.contains(prefix),
                 "claimed in-process `{line}` exited {:?} with unexpected stderr={stderr:?}",
                 out.status.code()
             );
@@ -567,7 +593,13 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
                             let mut buf = [0u8; 4096];
                             let n = sock.read(&mut buf).unwrap_or(0);
                             let req = String::from_utf8_lossy(&buf[..n]);
-                            let body = if req.contains("/aggregated/instances") {
+                            let body = if req.contains("/token") {
+                                r#"{"access_token":"ya29.FAKE_COV_OAUTH_DO_NOT_LOG","expires_in":3600,"id_token":"fake.cov.id.token","token_type":"Bearer"}"#
+                            } else if req.contains("/revoke") {
+                                "{}"
+                            } else if req.contains(":testIamPermissions") {
+                                r#"{"permissions":["serviceusage.services.use"]}"#
+                            } else if req.contains("/aggregated/instances") {
                                 agg_body
                             } else if req.contains("/b/bucket/o/object") {
                                 obj_body
@@ -592,6 +624,93 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
         } else {
             ("http://127.0.0.1:1".to_string(), None)
         };
+
+        if server.is_some() {
+            // Verify every claimed `in-process` `auth` command genuinely succeeds (exit 0)
+            // with synthetic throwaway keys, ADC, and loopback mock OAuth/API endpoints.
+            let sa_pem = fx.join("cov-sa.pem");
+            let gen = common::command("/usr/bin/openssl")
+                .args([
+                    "genpkey",
+                    "-algorithm",
+                    "RSA",
+                    "-pkeyopt",
+                    "rsa_keygen_bits:2048",
+                    "-out",
+                ])
+                .arg(&sa_pem)
+                .output()
+                .expect("run openssl");
+            assert!(gen.status.success(), "openssl genpkey failed: {gen:?}");
+            let pem_text = std::fs::read_to_string(&sa_pem)
+                .unwrap()
+                .replace('\n', "\\n");
+            let sa_email = "cov-bot@demo-proj.iam.gserviceaccount.com";
+            let sa_key = fx.join("cov-sa.json");
+            std::fs::write(
+                &sa_key,
+                format!(
+                    r#"{{"type":"service_account","project_id":"demo-proj","private_key_id":"cov-k1","private_key":"{pem_text}","client_email":"{sa_email}","client_id":"123","token_uri":"https://oauth2.googleapis.com/token"}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&sa_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let adc_path = gcloud_cfg.join("application_default_credentials.json");
+            std::fs::write(
+                &adc_path,
+                r#"{"type":"authorized_user","client_id":"cov-cid","client_secret":"cov-csec","refresh_token":"1//cov-adc-refresh"}"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&adc_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let auth_env = [
+                ("RUSH_GCLOUD_API_BASE", api_base.as_str()),
+                ("RUSH_GCLOUD_OAUTH_BASE", api_base.as_str()),
+            ];
+            let sa_key_arg = format!(
+                "gcloud auth activate-service-account --key-file={}",
+                sa_key.display()
+            );
+            let revoke_arg = format!("gcloud auth revoke {sa_email}");
+            for line in [
+                sa_key_arg.as_str(),
+                "gcloud auth list",
+                "gcloud auth print-identity-token",
+                "gcloud auth application-default print-access-token",
+                "gcloud auth application-default set-quota-project demo-proj",
+                "gcloud auth application-default revoke --quiet",
+                revoke_arg.as_str(),
+            ] {
+                let out = run_one(line, &auth_env);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_ne!(
+                    out.status.code(),
+                    Some(99),
+                    "auth lifecycle `{line}` delegated to original gcloud! stderr={stderr:?}"
+                );
+                assert!(
+                    !stderr.contains("DELEGATED_TO_ORIGINAL_GCLOUD"),
+                    "auth lifecycle `{line}` hit trap: {stderr:?}"
+                );
+                assert!(
+                    !stderr.contains("ya29.FAKE_COV_OAUTH_DO_NOT_LOG"),
+                    "oauth token leaked into stderr for `{line}`"
+                );
+                assert_eq!(
+                    out.status.code(),
+                    Some(0),
+                    "auth lifecycle `{line}` failed: stderr={stderr:?}"
+                );
+            }
+
+            // Restore clean config/store state before the daemon checks below.
+            std::fs::write(gcloud_cfg.join("active_config"), &orig_active).unwrap();
+            std::fs::write(cfgs.join("config_default"), &orig_default).unwrap();
+            let _ = std::fs::remove_file(gcloud_cfg.join("credentials.db"));
+            let _ = std::fs::remove_file(gcloud_cfg.join("access_tokens.db"));
+            let _ = std::fs::remove_dir_all(gcloud_cfg.join("legacy_credentials"));
+        }
 
         struct DaemonGuard(std::process::Child, PathBuf);
         impl Drop for DaemonGuard {

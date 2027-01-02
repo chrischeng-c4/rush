@@ -14,9 +14,9 @@ pub(crate) mod http;
 mod kube;
 pub(crate) use kube::known_resource as kube_word;
 mod kustomize;
-pub(crate) mod storage;
 #[cfg(target_os = "macos")]
 pub(crate) mod oauth;
+pub(crate) mod storage;
 #[cfg(target_os = "macos")]
 mod workspace;
 mod yaml;

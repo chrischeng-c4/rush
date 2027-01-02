@@ -12,17 +12,15 @@
 //! - `lib/googlecloudsdk/api_lib/auth/util.py`
 //! - `lib/googlecloudsdk/core/config.py`
 
-use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::oauth::{self, WaitError, WaitOutcome};
-use crate::google::{field, local, pretty, read_text, CliOutput, Env};
+use crate::google::{field, local, read_text, CliOutput, Env};
 use crate::ipc::{self, Json};
 
 /// Rush's own OAuth 2.0 Desktop app client ID (GCP project: `Rustation`).
@@ -90,88 +88,35 @@ pub(crate) trait LoginBackend {
 
 struct RealBackend;
 
-impl RealBackend {
-    fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-        static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
-        let parent = path
-            .parent()
-            .ok_or_else(|| "cannot determine parent directory for ADC file".to_string())?;
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create config directory {}: {e}",
-                parent.display()
-            )
-        })?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            ".{}.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("credentials"),
-            std::process::id(),
-            seq
-        ));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed to create temporary credential file: {e}"))?;
-        let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
-        drop(f);
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("failed to write credential file: {e}"));
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("failed to replace credential file: {e}"));
-        }
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        Ok(())
-    }
-}
-
 impl LoginBackend for RealBackend {
-    fn credential(&self, _config_dir: &Path, _account: &str) -> Result<Option<Json>, String> {
-        // TODO(integrate-B): delegate to `super::store::Store::open(config_dir)?.credential(account)`.
-        Ok(None)
+    fn credential(&self, config_dir: &Path, account: &str) -> Result<Option<Json>, String> {
+        super::store::Store::open(config_dir)
+            .and_then(|s| s.credential(account))
+            .map_err(|e| e.to_string())
     }
 
-    fn save_credential(
-        &self,
-        _config_dir: &Path,
-        _account: &str,
-        _cred: &Json,
-    ) -> Result<(), String> {
-        // TODO(integrate-B): delegate to `super::store::Store::open(config_dir)?.save_credential(account, cred)`.
-        Err(
-            "credential store backend (src/gcloud/store.rs) is not yet integrated on this branch"
-                .into(),
-        )
+    fn save_credential(&self, config_dir: &Path, account: &str, cred: &Json) -> Result<(), String> {
+        super::store::Store::open(config_dir)
+            .and_then(|s| s.save_credential(account, cred))
+            .map_err(|e| e.to_string())
     }
 
     fn save_access_token(
         &self,
-        _config_dir: &Path,
-        _account: &str,
-        _token: &str,
-        _expiry: i64,
+        config_dir: &Path,
+        account: &str,
+        token: &str,
+        expiry: i64,
     ) -> Result<(), String> {
-        // TODO(integrate-B): delegate to `super::store::Store::open(config_dir)?.save_access_token(account, token, expiry)`.
-        Err(
-            "credential store backend (src/gcloud/store.rs) is not yet integrated on this branch"
-                .into(),
-        )
+        super::store::Store::open(config_dir)
+            .and_then(|s| s.save_access_token(account, token, expiry))
+            .map_err(|e| e.to_string())
     }
 
     fn write_adc(&self, config_dir: &Path, adc: &Json) -> Result<PathBuf, String> {
-        // TODO(integrate-B): delegate to `super::store::Store::open(config_dir)?.write_adc(adc)`.
-        let path = config_dir.join("application_default_credentials.json");
-        let text = pretty(adc.clone());
-        Self::atomic_write_private(&path, text.as_bytes())?;
-        Ok(path)
+        super::store::Store::open(config_dir)
+            .and_then(|s| s.write_adc(adc))
+            .map_err(|e| e.to_string())
     }
 
     fn set_property(
@@ -244,6 +189,7 @@ struct OAuthClient {
     client_secret: String,
     auth_uri: String,
     token_uri: String,
+    raw_token_uri: String,
 }
 
 #[derive(Debug)]
@@ -254,15 +200,12 @@ enum ParseResult {
 }
 
 /// Fast predicate used by `gcloud::classify` and `google::streams`.
+/// Returns `true` only when the command and all supplied flags are natively supported.
 pub(crate) fn is_login_command(args: &[String]) -> bool {
-    let mut words = args
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .map(String::as_str);
-    matches!(
-        (words.next(), words.next(), words.next()),
-        (Some("auth"), Some("login"), _) | (Some("auth"), Some("application-default"), Some("login"))
-    )
+    let Some((target, cmd_end)) = match_command(args) else {
+        return false;
+    };
+    matches!(parse_args(args, target, cmd_end), ParseResult::Ok(_))
 }
 
 fn match_command(args: &[String]) -> Option<(Target, usize)> {
@@ -603,6 +546,7 @@ fn load_client_file(env: &Env<'_>, path_str: &str) -> Result<OAuthClient, String
         client_secret,
         auth_uri,
         token_uri,
+        raw_token_uri: token_raw.to_string(),
     })
 }
 
@@ -625,6 +569,7 @@ fn resolve_client(env: &Env<'_>, args: &LoginArgs) -> Result<OAuthClient, String
             client_secret: String::new(),
             auth_uri,
             token_uri,
+            raw_token_uri: DEFAULT_TOKEN_URI.to_string(),
         });
     }
     Err(concat!(
@@ -922,7 +867,7 @@ fn build_user_credential_json(
         "scopes".into(),
         Json::Array(scopes.iter().map(|s| Json::Str(s.clone())).collect()),
     ));
-    field(&mut entries, "token_uri", &client.token_uri);
+    field(&mut entries, "token_uri", &client.raw_token_uri);
     field(&mut entries, "type", "authorized_user");
     field(&mut entries, "universe_domain", DEFAULT_UNIVERSE_DOMAIN);
     Json::Object(entries)
