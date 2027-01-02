@@ -2227,7 +2227,7 @@ fn classify_rejects_unsupported_flags_and_forms_on_auth_commands() {
         "gcloud auth application-default set-quota-project demo-proj --billing-project=demo-proj",
         "gcloud auth application-default set-quota-project p1 p2",
         "gcloud auth application-default set-quota-project --format=json",
-        "gcloud auth login",
+        "gcloud auth login --cred-file=cred.json",
     ] {
         assert_eq!(
             classify(unsupported),

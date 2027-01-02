@@ -10,5 +10,6 @@ files:
 src/gcloud.rs
 src/gcloud/auth.rs
 src/gcloud/config_write.rs
+src/gcloud/login.rs
 src/gcloud/store.rs
 src/gcloud/token.rs

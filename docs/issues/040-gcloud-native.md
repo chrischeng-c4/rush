@@ -102,6 +102,18 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
 
 `gws` 也需要 client。兩者可以放在同一個 GCP 專案，但範圍不同，建議各用一個 client，並先確認驗證和使用者上限是否以專案計算。
 
+#### 桌面型 client 與 PKCE 下是否仍需 `client_secret`（2027-01-01 查核官方文件）
+
+- **官方文件結論：**
+  1. [OAuth 2.0 for Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app) 明確指出桌面應用程式屬於公開用戶端（public client），無法保密，並將 PKCE（S256）列為建議（Rush 第 4.2 節則自行規定必用 S256）；在「Step 5: Exchange authorization code for refresh and access tokens」與「Refresh an access token」兩個端點參數表中，皆將 `client_secret` 標示為 **Optional**，官方範例 HTTP POST 請求亦省略 `client_secret`。
+  2. [Manage OAuth Clients](https://support.google.com/cloud/answer/6158849) 說明公開用戶端（原生應用程式）無法安全保存密鑰，且自 2025 年起新建 client 的 `client_secret` 只在建立當下可見一次，並明文禁止把 client secret 寫進程式碼或版本控制系統。
+  3. [Using OAuth 2.0 to Access Google APIs](https://developers.google.com/identity/protocols/oauth2) 提到建立已安裝應用程式憑證時仍會產生 `client_id` 與（某些情況下的）`client_secret`，並加註在桌面情境中該值不具機密性。
+  4. [OAuth API Verification FAQs](https://support.google.com/cloud/answer/9110914) 指出 OAuth 同意畫面、範圍審核與未驗證 app 的 100 名使用者上限皆以 **GCP 專案**為單位。因此 `gcloud` 與 `gws` 若放在同一個 Rustation 專案，會共用同意畫面、驗證狀態與 100 人上限。
+- **建立 Rustation client 後必須實測的風險：** 雖然官方文件將 `client_secret` 標示為 Optional，但 Google Cloud Console 建立 **Desktop app** 型態的 client 時仍會附帶產生一個 `client_secret`，且實務上 `https://oauth2.googleapis.com/token` 過去對附有 secret 的 Desktop client 在省略 `client_secret` 時曾回傳 `400 invalid_request ("client_secret is missing.")`。維護者建立完 Rustation 專案與桌面型 client 後，必須依 [Rustation OAuth client 建立指南](../gcloud-oauth-setup.md) 實測一次「純 PKCE、不送 `client_secret`」的授權碼換發與 refresh 流程；若 Google 實機仍強制要求 `client_secret`，因本專案不得將任何密鑰寫入 repo，需由維護者決定改採本機設定／`--client-id-file` 或其他方案。
+- **與原版 `gcloud`／ADC 函式庫的相容性：** 原版 SDK 594.0.1 使用的 `google.oauth2.credentials.Credentials.from_authorized_user_info` 檢查 `credentials.db` 與 `application_default_credentials.json` 必須存在 `"client_secret"` 鍵（值可為空字串 `""`）。Rush 在未配置 `client_secret` 時，憑證 JSON 會寫入 `"client_secret": ""`，送往 `token` 端點時則只在 `client_secret` 非空時才附加該欄位。
+- 維護者建立 Rustation 專案、同意畫面與桌面型 client 的逐步說明見 [docs/gcloud-oauth-setup.md](../gcloud-oauth-setup.md)。
+
+
 ### 4.4 階段 1 工作 A：設定、組態、版本與不支援形式
 
 範圍涵蓋 `gcloud config`（`get`、`get-value`、`set`、`unset`、`list`）、`gcloud config configurations`（`list`、`create`、`activate`、`describe`、`rename`、`delete`）、沒有原版時的 `gcloud --version`／`version`，以及所有尚未原生支援形式的分流與錯誤回報。所有設定讀寫都在用戶端行程內以 `in-process` 執行，不增加其他指令的啟動成本。
@@ -137,6 +149,27 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
   - 表格結構與 Google Cloud SDK 594.0.1 完全相同：`credentials(account_id TEXT PRIMARY KEY, value BLOB)` 與 `access_tokens(account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT, regional_access_boundary TEXT, regional_access_boundary_expiry TIMESTAMP)`，`token_expiry` 使用 Python `sqlite3` `PARSE_DECLTYPES` 相容的 UTC `YYYY-MM-DD HH:MM:SS` 格式。
   - **鎖定與權限。** 建立資料庫前先以 `0o600` 建立空檔（目錄 `0o700`），SQLite 使用預設 rollback journal 與 `busy_timeout = 5000` 及 `BEGIN IMMEDIATE` 序列化寫入；覆寫既有檔案時沿用原有權限且不寬於 `0o600`，暫存檔建立起即使用目標權限，`-journal` 等旁檔亦限制為 `0o600`。資料庫檔案是唯讀時回報錯誤，不自動改權限（刻意與原版不同）。
 - **憑證寫入原則：「先檢查、固定順序、失敗不自動復原」。**（依 [#393 決策](https://github.com/chrischeng-c4/rush/issues/393#issuecomment-8306661055)，取代先前的快照與復原機制，同時適用於 #397 的 `activate-service-account`、`revoke`、`application-default revoke` 與 #401 的 `auth login`、`application-default login`。）
+  - **採用此設計的理由：**
+    - 與原版一致：原版 SDK `ActivateCredentials`、`Store`、`Revoke` 失敗時皆不自動復原。
+    - 不會弄丟既有登入：使用中的帳號 `core/account` 最後才改，失敗時既有登入與其他帳號維持不變。
+    - 原版不認得 Rush 的鎖：改用跨程序鎖加自動復原仍需保留整套比對與復原程式，維護成本高且無法與原版互斥，因此不採用。
+  - **原版 SDK 594.0.1 的實際行為（量測結果）：**
+    起始狀態：同一帳號已有舊憑證，使用中的是另一個帳號。
+
+    | 情況 | 狀態 | 留下的結果 |
+    |---|---:|---|
+    | activate，設定檔不能寫 | 1 | 新憑證、新 token、legacy 檔都留著；`core/account` 不變 |
+    | activate，legacy 位置不能建立 | 1 | 新憑證、新 token 留著；`core/account` 不變 |
+    | activate，`credentials.db` 寫入失敗 | 1 | 舊憑證和 legacy 檔不變，新 token 已寫入 |
+    | activate，`access_tokens.db` 被鎖住 | 0 | 只有警告；其餘完成，舊 token 還在 |
+    | revoke，legacy 目錄不能寫 | 1 | 兩個資料庫的資料已刪除，檔案還在 |
+    | revoke，legacy 目錄不能檢查 | 0 | 兩個資料庫的資料已刪除，檔案還在，沒有說明 |
+
+    註：使用者憑證向 Google 撤銷（`revoke` 會先清 `core/account` 再向 Google 撤銷）僅讀原始碼確認，沒有對真實 Google 實測。
+  - **量測重做方法（升級 SDK 版本時可重跑）：**
+    - 使用 `third_party/ported/google-cloud-sdk-594.0.1/ORIGIN` 記錄的官方壓縮檔，執行前先核對 sha256；需要 Python 3.10 以上。
+    - 僅使用暫存 `HOME` 與 `CLOUDSDK_CONFIG`、自行產生的假金鑰，以及只監聽 `127.0.0.1` 的假 token 服務；以 `CLOUDSDK_AUTH_TOKEN_HOST` 與金鑰的 `token_uri` 指向假服務。
+    - 資料庫寫入失敗須以 SQLite trigger 或另一連線持有 `EXCLUSIVE` 鎖製造；將資料庫檔案設成唯讀無效，因為原版會自行改回可寫。
   - **步驟 0 檢查（不建立、不修改任何檔案，失敗則回狀態 1、零網路請求、不開瀏覽器）：**
     - 目標組態存在、不是 `NONE`、讀得懂，`core/account` 與 `core/project` 的值有效，設定檔所在目錄可寫。
     - `credentials.db`、`access_tokens.db` 與它們的目錄可寫；還不存在時檢查最近的上層目錄。
@@ -176,6 +209,37 @@ Google 不提供動態註冊，瀏覽器登入一定要有預先註冊的 client
   - daemon RAM 快取保留 `CachedToken.expiry`，有效期限取「15 分鐘」與「token 到期前安全餘裕」較早者，過期絕不回傳；切換帳號、更新或撤銷後立即失效。
   - daemon 不再依賴啟動外部 `gcloud auth print-access-token` 取證，改由 Rush 直接讀取設定目錄的 `credentials.db` / `access_tokens.db` 並自行更新 token；daemon 不可用時，用戶端亦可在行程內直接完成相同的讀取流程。
 
+### 4.6 階段 1 工作 C：瀏覽器登入與共用 OAuth 流程
+
+範圍涵蓋 `gcloud auth login`、`gcloud auth application-default login` 的原生瀏覽器與無瀏覽器登入流程，以及與 `gws` 共用的 OAuth 基礎模組。
+
+- **共用 OAuth 模組（`src/google/oauth.rs`）：** 從 `src/google/workspace/login.rs` 抽出 PKCE（S256）、`state` 隨機產生、本機回環（`127.0.0.1` 與 `::1` 同埠監聽與回呼解析）、逾時與訊號取消（`SIGINT`/`SIGTERM`/`SIGHUP`）、URL query 編解碼、表單編碼（`application/x-www-form-urlencoded`）與 `base64_url`。`gws auth login` 改呼叫共用模組，行為與現有測試維持完全不變。
+- **OAuth client 集中位置：** Rush 自己的 `gcloud` client ID 集中定義在 `src/gcloud/login.rs` 的單一常數（`RUSH_OAUTH_CLIENT_ID`），目前留空待維護者建立 Rustation client 後填入。絕不使用 Google 原版 `gcloud` 的 client，亦不得將任何 `client_secret` 寫入程式碼庫。未設定 client 時（且未提供 `--client-id-file` 或測試覆寫），不送出網路請求也不修改本機狀態，而在 stderr 清楚說明原因與替代方式（提供 `--client-id-file`、使用 `auth activate-service-account` 或 `CLOUDSDK_AUTH_ACCESS_TOKEN`）。
+- **寫入與檢查策略（與第 4.5 節相同，「先檢查、固定順序、失敗不自動復原」）：**
+  - **步驟 0（開瀏覽器與送出網路請求前）：**
+    - `auth login`：先檢查 `credentials.db`、`access_tokens.db`（以及 `--update-adc` 時的 ADC 路徑與目錄）可寫（`Store::check_common_write_targets`），`--activate` 時檢查目標組態存在、不是 `NONE`、可寫且 `--project`（若有）有效（`config_write::check_target_config_writable`），並一律檢查共用的 `legacy_credentials` 父目錄可檢查／可寫（`check_legacy_parent_writable`，拒絕一般檔案等非目錄阻礙）。若指定 `[ACCOUNT]` 已知帳號，一併先檢查該帳號的 `legacy_credentials/<account>/`（`Store::check_legacy_write_targets`）；否則在換發取得 email 後、進入步驟 1 前檢查。任何檢查失敗立即回狀態 1、不開瀏覽器、零網路請求、不建立或修改任何檔案。
+    - `application-default login`：先檢查 ADC 檔案不是目錄且其上層目錄可寫（不觸碰 `credentials.db`、`access_tokens.db` 或組態）。
+  - **步驟 1–6（`auth login` 共用 `store::Store::store_activated_credential`）：**
+    - 刪除 `run_flow` 自行維護的寫入順序，直接呼叫 `store::Store::store_activated_credential`（與 `activate-service-account` 共用同一個寫入函式），固定順序為：1. 取 `.rush_token_refresh.lock` 刪舊 token 快取 → 2. 寫 `credentials.db` → 3. 寫 `legacy_credentials/<account>/` → 4. `--update-adc` 時寫 ADC → 5. `--activate` 時呼叫 `config_write::set_properties` 一次寫入 `core/account` 與（若有）`core/project` → 6. 盡力寫入新 token 快取（失敗為狀態 0 加警告）。
+    - 步驟 1 之後不論成功或失敗都呼叫 `auth::invalidate_daemon_cache` 清除 daemon RAM 快取；即使 OAuth 回應沒有 `expires_in`，步驟 1 仍已刪除該帳號舊 token 快取，不會再用舊 token。
+    - 中途失敗不做自動復原；錯誤訊息說明已完成步驟、未完成步驟與補救指令（印出實際帳號，非使用中組態時加 `--configuration`；步驟 3、4 補齊檔案需加 `--force`，步驟 5 執行 `gcloud config set account <帳號>`／`project <專案>` 不需重新登入）。
+- **`gcloud auth login`：**
+  - 支援 `[ACCOUNT]`、`--brief`、`--force`、`--activate` / `--no-activate` / `--do-not-activate`、`--enable-gdrive-access`、`--update-adc`、`--no-launch-browser`、`--no-browser`、`--remote-bootstrap=<URL>`、`--client-id-file=<FILE>`，以及全域 `--project`、`--account`、`--configuration`、`--quiet` / `-q`。
+  - 階段 1 尚未支援的形式（`--cred-file`、`--login-config`、`--billing-project`、與 `--update-adc` 併用的 `--add-quota-project-to-adc`、未知旗標、自訂代理／CA／SSL 驗證／API endpoint override／非預設 universe domain，涵蓋環境變數與目前組態 INI）皆在開瀏覽器與送請求前依第 6 節判定：有原版交給原版一次，無原版回狀態 3。缺值旗標（如 `--account --unknown-flag`）與未搭配 `--update-adc` 的 `--add-quota-project-to-adc` 回狀態 2。
+  - 已有同帳號有效憑證且未加 `--force` 時會沿用（僅接受欄位完整的憑證，讀取錯誤回狀態 1）；沿用時若加 `--update-adc` 仍會先更新 ADC（並檢查 `GOOGLE_APPLICATION_CREDENTIALS` 提醒）再決定是否更新 `core/account`。
+  - 預設流程：監聽本機隨機回環埠、使用 PKCE（S256）與每次重新產生的 `state`，印出授權 URL 並於 macOS 嘗試開啟瀏覽器；瀏覽器完成頁僅顯示中性的無樣式英文提示（已收到回呼，請回終端機查看結果），不在換發與寫入前宣稱登入成功。收到單次有效回呼後立即關閉監聽器，向 `https://oauth2.googleapis.com/token`（不跟隨轉址，與第 4.5 節共用同一套端點與傳輸限制）換取 token，驗證 `cloud-platform` scope 與帳號 email（若有指定 `[ACCOUNT]` 須一致），再交由 `store_activated_credential` 寫入（憑證 JSON 內 `token_uri` 一律保留原本 HTTPS Google URL）。
+  - 無瀏覽器流程：`--no-launch-browser` 不自動開啟瀏覽器，仍以本機回環監聽並支援在終端機直接貼回包含 `code` 與 `state` 的回呼 URL（避免依賴僅限 Google 原版 client 的 `sdk.cloud.google.com/authcode.html`）；`--no-browser` 與 `--remote-bootstrap` 對照原版雙機輔助流程，由遠端印出帶 PKCE（S256）與 `state` 的 bootstrap 指令；輔助端僅接受合法的授權參數並要求 `code_challenge_method=S256`，確認預設為否（`--quiet` 亦取消），完成後將 SDK 格式的 `https://localhost:<port>/?state=...&code=...` 僅印到 stderr（stdout 為空），原端核對 `state` 後完成換發。**等待方式差異：** 本機回環監聽受逾時限制；`--no-browser` 等待人工貼回時與原版相同以互動輸入等待（可由 `SIGINT`/`SIGTERM`/`SIGHUP` 或 EOF 取消）。
+- **`gcloud auth application-default login`：**
+  - 支援 `[ACCOUNT]`、`--client-id-file=<FILE>`、`--scopes=<SCOPES>`、`--no-launch-browser`（僅限未同時指定 `--client-id-file`；兩者併用時依 SDK 在授權前拒絕並提示改用 `--no-browser`）、`--no-browser`、`--remote-bootstrap=<URL>` 與共用旗標。
+  - 階段 1 不在 `application-default login` 期間自動寫入 `quota_project_id`（需要時請另外執行 `gcloud auth application-default set-quota-project <PROJECT>`）；`--disable-quota-project` 與 `--billing-project` 依第 6 節判為不支援（有原版交給原版一次，無原版回狀態 3）。
+  - 指定 `[ACCOUNT]` 且未指定 `--scopes`、既有 ADC 已是同一帳號有效憑證時，會沿用而不重新授權或覆寫；未指定 `[ACCOUNT]`、僅要求並獲准 `cloud-platform` 且回應無 email（`id_token` 與 `userinfo` 皆無）時仍可寫入 ADC（省略 `account` 欄位）。設定 `GOOGLE_APPLICATION_CREDENTIALS` 時會先警告預設 ADC 不會取代該來源並詢問是否繼續。
+  - 未設定內建 OAuth client 時，stderr 只建議 ADC 可用的替代方案（`--client-id-file`、`GOOGLE_APPLICATION_CREDENTIALS`），不建議僅限 CLI 的 `CLOUDSDK_AUTH_ACCESS_TOKEN`。
+  - 預設請求 `openid`、`userinfo.email`、`cloud-platform`、`sqlservice.login`；若 `--scopes` 未包含 `cloud-platform` 則依原版拒絕。
+  - 只寫入 `<config_dir>/application_default_credentials.json`（權限 `0o600`、原子寫入），絕不寫入 `credentials.db`、不更新 `core/account`，確保 CLI 帳號與 ADC 兩套身分完全隔離。
+- **安全性與錯誤分類：**
+  - 取消、逾時、瀏覽器回傳 `error=`、`state` 不符、帳號不符、未同意 `cloud-platform`、換發失敗或網路錯誤時，不改動任何既有憑證或設定。
+  - 明確區分「未設定 OAuth client」、「登入被拒／憑證無效／取消／逾時」與「網路錯誤」，絕不回報為「不支援」。
+  - 授權碼、`code_verifier`、access token、refresh token、ID token 與 `client_secret` 絕不出現在記錄、trace、統計或錯誤訊息；token 請求只送往允許的主機（debug 測試經 `RUSH_GCLOUD_OAUTH_BASE` 指向本機回環位址）。
 ## 5. 架構
 
 1. **指令樹。** 由工具從固定版本的 SDK 產生指令、參數與說明的資料，連同版本和雜湊記錄下來。執行時不需要 SDK。放進執行檔前先量測大小與啟動成本；其他指令的啟動成本不得增加。

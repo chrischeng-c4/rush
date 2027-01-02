@@ -35,6 +35,8 @@ pub(crate) mod auth;
 pub(crate) mod config_write;
 #[cfg(target_os = "macos")]
 pub(crate) mod errors;
+#[cfg(target_os = "macos")]
+pub(crate) mod login;
 mod output;
 mod reads;
 pub(crate) mod store;
@@ -819,6 +821,10 @@ pub(in crate::gcloud) fn identifier(s: &str) -> bool {
 }
 
 pub fn classify(args: &[String]) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    if login::is_login_command(args) {
+        return Some("in-process");
+    }
     if is_supported_config_command(args) {
         return Some("in-process");
     }
@@ -973,6 +979,75 @@ fn transport_override_var(env: &Env<'_>) -> Option<&'static str> {
     .find(|key| env.nonempty(key).is_some())
 }
 
+#[cfg(target_os = "macos")]
+pub(in crate::gcloud) fn nonstandard_login_transport_reason(
+    prog: &str,
+    configuration: Option<&str>,
+    env: &Env<'_>,
+) -> Option<&'static str> {
+    if transport_override_var(env).is_some() {
+        return Some("custom proxy/CA transport configuration");
+    }
+    for key in [
+        "CLOUDSDK_PROXY_ADDRESS",
+        "CLOUDSDK_PROXY_TYPE",
+        "CLOUDSDK_PROXY_PORT",
+        "CLOUDSDK_PROXY_USERNAME",
+        "CLOUDSDK_PROXY_PASSWORD",
+        "CLOUDSDK_PROXY_RDNS",
+        "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
+        "CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION",
+        "CLOUDSDK_CORE_UNIVERSE_DOMAIN",
+    ] {
+        if let Some(val) = env.nonempty(key) {
+            if key == "CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION"
+                && matches!(val, "false" | "False" | "0")
+            {
+                continue;
+            }
+            if key == "CLOUDSDK_CORE_UNIVERSE_DOMAIN" && val == "googleapis.com" {
+                continue;
+            }
+            return Some("custom proxy/CA transport configuration");
+        }
+    }
+    let flags = GlobalFlags {
+        configuration: configuration.map(str::to_owned),
+        ..Default::default()
+    };
+    let Ok(cfg) = load_effective_config_with(prog, &flags, env.vars, env.temp, true, |_| ()) else {
+        return None;
+    };
+    let is_set = |sec: &str, prop: &str| {
+        cfg.property(sec, prop)
+            .is_some_and(|v| !matches!(v, "false" | "False" | "0"))
+    };
+    for (sec, prop) in [
+        ("proxy", "address"),
+        ("proxy", "type"),
+        ("proxy", "port"),
+        ("proxy", "username"),
+        ("proxy", "password"),
+        ("proxy", "rdns"),
+        ("core", "custom_ca_certs_file"),
+        ("auth", "disable_ssl_validation"),
+    ] {
+        if is_set(sec, prop) {
+            return Some("custom proxy/CA transport configuration");
+        }
+    }
+    if cfg.props.contains_key("api_endpoint_overrides") {
+        return Some("custom API endpoint overrides");
+    }
+    if cfg
+        .property("core", "universe_domain")
+        .is_some_and(|v| v != "googleapis.com")
+    {
+        return Some("custom universe domain");
+    }
+    None
+}
+
 /// Hook point for Work B (`src/gcloud/auth.rs`) and Work C (`src/gcloud/login.rs`).
 ///
 /// Return `Some(output)` when handled natively (including real auth/refresh/network
@@ -983,6 +1058,10 @@ fn dispatch_auth(prog: &str, args: &[String], env: &Env<'_>) -> Option<CliOutput
         a == "--impersonate-service-account" || a.starts_with("--impersonate-service-account=")
     }) {
         return hand_over(prog, env, "flag '--impersonate-service-account'");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(res) = login::try_run(prog, args, env) {
+        return Some(res);
     }
     #[cfg(target_os = "macos")]
     if let Some((auth_flags, auth_action)) = auth::parse(args) {
@@ -4228,7 +4307,7 @@ mod tests {
         for unsup in [
             &["gcloud"][..],
             &["gcloud", "unknown"][..],
-            &["gcloud", "auth", "login"][..],
+            &["gcloud", "auth", "login", "--cred-file=cred.json"][..],
             &["gcloud", "container", "clusters", "create"][..],
             &["gcloud", "storage", "cp", "a", "b"][..],
         ] {
@@ -4241,6 +4320,31 @@ mod tests {
                 try_run_gcloud(&sv(unsup), &vars, &strict).is_none(),
                 "{unsup:?}"
             );
+        }
+        // `gcloud auth login` is natively implemented on macOS; without a configured
+        // Rustation OAuth client or `--client-id-file` it exits 1 with setup guidance
+        // (not exit 3 "unsupported") and performs no browser launch, network call, or write.
+        #[cfg(target_os = "macos")]
+        {
+            let before_entries: Vec<_> = std::fs::read_dir(&cfg_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            let login_out = try_run_gcloud(&sv(&["gcloud", "auth", "login"]), &vars, &[]).unwrap();
+            assert_eq!(login_out.status, 1, "expected exit 1 without OAuth client");
+            assert!(login_out.stdout.is_empty());
+            let login_err = String::from_utf8_lossy(&login_out.stderr);
+            assert!(
+                login_err.contains("No Rush OAuth client ID is configured")
+                    && login_err.contains("--client-id-file"),
+                "unexpected auth login stderr:\n{login_err}"
+            );
+            assert!(!login_err.contains("is not supported natively"));
+            let after_entries: Vec<_> = std::fs::read_dir(&cfg_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(after_entries, before_entries);
         }
 
         // config get-value & config get with all global flag forms
@@ -4716,7 +4820,7 @@ mod tests {
             ],
             &["gcloud", "storage", "ls", "gs://bucket/path"],
             &["gcloud", "auth"],
-            &["gcloud", "auth", "login"],
+            &["gcloud", "auth", "login", "--cred-file=cred.json"],
             &["gcloud", "auth", "print-access-token", "--unknown"],
         ];
         for case in fallback_cases {

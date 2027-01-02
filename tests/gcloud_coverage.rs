@@ -492,6 +492,9 @@ fn claimed_commands_do_not_delegate_to_original_gcloud_at_runtime() {
             "auth application-default print-access-token" => {
                 Some("ERROR: (gcloud.auth.application-default.print-access-token)")
             }
+            "auth application-default login" | "auth login" => {
+                Some("No Rush OAuth client ID is configured in this build yet")
+            }
             "auth application-default set-quota-project" => {
                 Some("ERROR: (gcloud.auth.application-default.set-quota-project)")
             }

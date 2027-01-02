@@ -531,12 +531,9 @@ fn refresh_authorized_user(
         .ok_or_else(|| {
             TokenError::InvalidCredential("authorized_user credential missing client_id".into())
         })?;
-    let client_secret = cred
-        .get_str("client_secret")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            TokenError::InvalidCredential("authorized_user credential missing client_secret".into())
-        })?;
+    let client_secret = cred.get_str("client_secret").ok_or_else(|| {
+        TokenError::InvalidCredential("authorized_user credential missing client_secret".into())
+    })?;
     let refresh_token = cred
         .get_str("refresh_token")
         .filter(|s| !s.is_empty())
@@ -553,9 +550,11 @@ fn refresh_authorized_user(
     let mut params: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("client_id", client_id),
-        ("client_secret", client_secret),
         ("refresh_token", refresh_token),
     ];
+    if !client_secret.is_empty() {
+        params.push(("client_secret", client_secret));
+    }
     if let Some(ref sc) = scope_joined {
         params.push(("scope", sc.as_str()));
     }
