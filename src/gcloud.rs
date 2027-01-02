@@ -1364,6 +1364,17 @@ pub fn try_run_gcloud(
     else {
         return hand_over(prog, &env, "configuration override or invalid config file");
     };
+    let check_project = !matches!(
+        op,
+        Read::Token(_) | Read::ConfigGet(..) | Read::ConfigList(..)
+    );
+    if check_project {
+        if let Some(ref p) = flags.project {
+            if let Err(out) = check_read_project_id("gcloud", p) {
+                return Some(out);
+            }
+        }
+    }
     let is_token_only = matches!(op, Read::Token(_));
     let mut fields = Vec::new();
     match op {
@@ -1428,10 +1439,12 @@ pub fn try_run_gcloud(
                 fields.push(("limit".into(), Json::Int(n)))
             }
             if !matches!(kind, "projects_list" | "project_describe") {
-                let Some(project) = cfg.property("core", "project").filter(|s| identifier(s))
-                else {
+                let Some(project) = cfg.property("core", "project") else {
                     return hand_over(prog, &env, "missing core/project configuration");
                 };
+                if let Err(out) = check_read_project_id(kind, project) {
+                    return Some(out);
+                }
                 field(&mut fields, "project", project);
             }
             let location = match kind {
@@ -1469,6 +1482,17 @@ pub fn try_run_gcloud(
                 field(&mut fields, "cluster", cluster);
             } else if let Some(n) = name {
                 field(&mut fields, "name", n);
+            }
+        }
+    }
+    if check_project {
+        if let Some(proj) = fields
+            .iter()
+            .find(|(k, _)| k == "project")
+            .and_then(|(_, v)| v.as_str())
+        {
+            if let Err(out) = check_read_project_id("gcloud", proj) {
+                return Some(out);
             }
         }
     }
@@ -1747,6 +1771,17 @@ fn parse_config_args<'a>(args: &'a [String], cmd_label: &str) -> ConfigArgs<'a> 
         }
     }
     out
+}
+
+fn check_read_project_id(cmd_path: &str, project: &str) -> Result<(), CliOutput> {
+    if config_write::is_valid_project_id(project) {
+        return Ok(());
+    }
+    let msg = match config_write::validate_project(project) {
+        Err(e) => e.to_string(),
+        Ok(()) => format!("Invalid project ID [{project}]."),
+    };
+    Err(gcloud_error(cmd_path, 1, &msg))
 }
 
 fn gcloud_error(cmd_path: &str, code: i32, msg: &str) -> CliOutput {
@@ -2612,9 +2647,7 @@ fn run_config_list(
             }
             if let Some(entries) = cfg.props.get(&sec) {
                 for (k, v) in entries {
-                    if !v.is_empty() {
-                        m.insert(k.clone(), Some(v.clone()));
-                    }
+                    m.insert(k.clone(), Some(v.clone()));
                 }
             }
             if !m.is_empty() {
@@ -2632,12 +2665,16 @@ fn run_config_list(
                 Ok(p) => p,
                 Err(msg) => return Ok(gcloud_error("config.list", 1, &msg)),
             };
-            let val = cfg
-                .props
-                .get(&sec)
-                .and_then(|s| s.get(&prop))
-                .filter(|v| !v.is_empty())
-                .cloned();
+            let val = cfg.props.get(&sec).and_then(|s| s.get(&prop)).cloned();
+            if sec == "core" && prop == "project" && val.as_deref() == Some("") {
+                let msg = config_write::validate_project("")
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| {
+                        "The project property is set to the empty string, which is invalid.".into()
+                    });
+                return Ok(gcloud_error("config.list", 1, &msg));
+            }
             if val.is_none() {
                 if let Err(e) = config_write::find_property(&sec, &prop) {
                     return Ok(gcloud_error("config.list", 1, &e.to_string()));
@@ -2662,9 +2699,7 @@ fn run_config_list(
         for (sec, entries) in &cfg.props {
             let m = display.entry(sec.clone()).or_default();
             for (k, v) in entries {
-                if !v.is_empty() {
-                    m.insert(k.clone(), Some(v.clone()));
-                }
+                m.insert(k.clone(), Some(v.clone()));
             }
             if m.is_empty() {
                 display.remove(sec);
@@ -2674,6 +2709,7 @@ fn run_config_list(
 
     let mut stdout = String::new();
     let mut stderr = String::new();
+    let mut status = 0;
 
     match fmt {
         ConfigListFormat::Ini => {
@@ -2683,6 +2719,10 @@ fn run_config_list(
                 stdout.push_str("]\n");
                 for (k, v_opt) in entries {
                     match v_opt {
+                        Some(v) if v.is_empty() => {
+                            stdout.push_str(k);
+                            stdout.push_str(" =\n");
+                        }
                         Some(v) => {
                             stdout.push_str(k);
                             stdout.push_str(" = ");
@@ -2700,6 +2740,23 @@ fn run_config_list(
                 "\nYour active configuration is: [{}]\n",
                 cfg.active_name
             ));
+            // Match SDK 594.0.1 `config/list.py` Epilog: reading core/project validates
+            // an explicitly empty value after displaying the configuration.
+            if cfg
+                .props
+                .get("core")
+                .and_then(|s| s.get("project"))
+                .is_some_and(String::is_empty)
+            {
+                let msg = config_write::validate_project("")
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| {
+                        "The project property is set to the empty string, which is invalid.".into()
+                    });
+                stderr.push_str(&format!("ERROR: (gcloud.config.list) {msg}\n"));
+                status = 1;
+            }
         }
         ConfigListFormat::Json => {
             let root = display_map_to_json(&display);
@@ -2735,7 +2792,7 @@ fn run_config_list(
         }
     }
 
-    Ok(crate::google::local(0, stdout, stderr))
+    Ok(crate::google::local(status, stdout, stderr))
 }
 
 fn display_map_to_json(display: &BTreeMap<String, BTreeMap<String, Option<String>>>) -> Json {

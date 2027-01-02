@@ -910,7 +910,7 @@ fn is_lower_id_label(s: &str, require_alpha_start: bool) -> bool {
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn is_valid_project_id(value: &str) -> bool {
+pub(crate) fn is_valid_project_id(value: &str) -> bool {
     let id_part = match value.split_once(':') {
         None => value,
         Some((domain, rest)) => {
@@ -946,7 +946,7 @@ fn looks_like_project_name(value: &str) -> bool {
         || value.contains([' ', '!', '"', '\''])
 }
 
-fn validate_project(value: &str) -> Result<(), ConfigError> {
+pub(crate) fn validate_project(value: &str) -> Result<(), ConfigError> {
     if value.is_empty() {
         return Err(invalid_prop(
             "core",

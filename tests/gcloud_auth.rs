@@ -4869,7 +4869,11 @@ fn round5_step0_remediation_revoke_and_concurrency() {
         )
         .unwrap();
         for (mode_label, d_dir) in [("with-daemon", &daemon_dir), ("no-daemon", &no_daemon)] {
-            for valid_proj in ["chosen-proj", "example.com:proj", "123456789101"] {
+            for (valid_proj, encoded_proj) in [
+                ("chosen-proj", "chosen-proj"),
+                ("example.com:proj", "example.com%3Aproj"),
+                ("123456789101", "123456789101"),
+            ] {
                 mock.take_requests();
                 let cmd =
                     format!("gcloud container clusters list --format=json --project={valid_proj}");
@@ -4878,7 +4882,7 @@ fn round5_step0_remediation_revoke_and_concurrency() {
                     rc, 0,
                     "{mode_label} valid project `{valid_proj}` must exit 0: {err}"
                 );
-                let expected_path = format!("/v1/projects/{valid_proj}/locations/-/clusters");
+                let expected_path = format!("/v1/projects/{encoded_proj}/locations/-/clusters");
                 let reqs = mock.take_requests();
                 assert!(
                     reqs.iter().any(|r| r.path == expected_path),
