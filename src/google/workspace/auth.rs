@@ -8,6 +8,7 @@ use super::{account, login, setup};
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::{local, pretty, read_text, CliOutput, Env};
 use crate::ipc::Json;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 const STATUS_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -36,21 +37,34 @@ pub(crate) fn parse(args: &[String]) -> Option<Action> {
     })
 }
 
-pub(crate) fn run(action: Action, env: &Env<'_>) -> Option<CliOutput> {
-    let logging = ["GOOGLE_WORKSPACE_CLI_LOG", "GOOGLE_WORKSPACE_CLI_LOG_FILE"];
-    if logging.iter().any(|name| env.get(name).is_some()) || super::dotenv_may_apply() {
-        return None;
+pub(crate) fn run(action: Action, env: &Env<'_>) -> Result<CliOutput, Cow<'static, str>> {
+    if let Some(var) = ["GOOGLE_WORKSPACE_CLI_LOG", "GOOGLE_WORKSPACE_CLI_LOG_FILE"]
+        .into_iter()
+        .find(|name| env.get(name).is_some())
+    {
+        return Err(Cow::Borrowed(var));
     }
-    let dir = account::config_dir(env)?;
+    if super::dotenv_may_apply() {
+        return Err(Cow::Borrowed(".env configuration"));
+    }
+    let dir = account::config_dir(env)
+        .ok_or(Cow::Borrowed("configuration directory (HOME is not set)"))?;
     match action {
         Action::Status => status(env, &dir),
         Action::Export { unmasked } => export(env, &dir, unmasked),
-        Action::Logout => Some(logout(env, &dir)),
+        Action::Logout => Ok(logout(env, &dir)),
         // These send the user, a code or a token to Google; a proxy or
         // private trust store is still the original's job.
-        _ if !env.standard_transport() => None,
-        Action::Login(options) => login::run(env, &dir, &options),
-        Action::Setup(options) => setup::run(env, &dir, &options),
+        _ if !env.standard_transport() => Err(Cow::Owned(format!(
+            "custom proxy or CA setting ({})",
+            env.transport_setting().unwrap_or("proxy/CA")
+        ))),
+        Action::Login(options) => {
+            login::run(env, &dir, &options).ok_or(Cow::Borrowed("this `auth login` form"))
+        }
+        Action::Setup(options) => {
+            setup::run(env, &dir, &options).ok_or(Cow::Borrowed("this `auth setup` form"))
+        }
     }
 }
 
@@ -111,11 +125,11 @@ fn decrypt_file(store: &Store<'_>, path: &Path) -> Result<String, Option<String>
     String::from_utf8(plain).map_err(|e| Some(e.utf8_error().to_string()))
 }
 
-fn export(env: &Env<'_>, dir: &Path, unmasked: bool) -> Option<CliOutput> {
+fn export(env: &Env<'_>, dir: &Path, unmasked: bool) -> Result<CliOutput, Cow<'static, str>> {
     let path = dir.join("credentials.enc");
     if !path.exists() {
         let message = "No encrypted credentials found. Run 'gws auth login' first.";
-        return Some(failure(env, String::new(), 401, message));
+        return Ok(failure(env, String::new(), 401, message));
     }
     let mut warnings = String::new();
     let backend = account::backend(env, &mut warnings);
@@ -123,11 +137,11 @@ fn export(env: &Env<'_>, dir: &Path, unmasked: bool) -> Option<CliOutput> {
     let text = match decrypt_file(&store, &path) {
         Ok(text) => text,
         Err(detail) => {
+            let detail = detail.ok_or(Cow::Borrowed("non-interactive keychain access"))?;
             let message = format!(
-                "Failed to decrypt credentials: {}. May have been created on a different machine.",
-                detail?
+                "Failed to decrypt credentials: {detail}. May have been created on a different machine."
             );
-            return Some(failure(env, warnings + &store.notice(), 401, &message));
+            return Ok(failure(env, warnings + &store.notice(), 401, &message));
         }
     };
     let shown = match Json::parse_exact(&text) {
@@ -145,7 +159,7 @@ fn export(env: &Env<'_>, dir: &Path, unmasked: bool) -> Option<CliOutput> {
         }
         _ => format!("{text}\n"),
     };
-    Some(local(0, shown, warnings + &store.notice()))
+    Ok(local(0, shown, warnings + &store.notice()))
 }
 
 fn plain_path(env: &Env<'_>, dir: &Path) -> PathBuf {
@@ -243,7 +257,7 @@ fn check_token(env: &Env<'_>, body: &str, out: &mut Vec<(String, Json)>) -> Opti
     Some(())
 }
 
-fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
+fn status(env: &Env<'_>, dir: &Path) -> Result<CliOutput, Cow<'static, str>> {
     let plain = plain_path(env, dir);
     let encrypted = dir.join("credentials.enc");
     let config_path = dir.join("client_secret.json");
@@ -252,7 +266,7 @@ fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
     // The parser's own error text cannot be reproduced, so an unreadable
     // client configuration is the original's to report.
     let config = if config_path.exists() {
-        Some(client_config(&config_path)?)
+        Some(client_config(&config_path).ok_or(Cow::Borrowed("unparseable client_secret.json"))?)
     } else {
         None
     };
@@ -301,7 +315,9 @@ fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
     );
     if let Some(config) = &config {
         text("project_id", &config.project_id);
-        text("config_client_id", &short_id(&config.client_id)?);
+        let short =
+            short_id(&config.client_id).ok_or(Cow::Borrowed("non-ASCII client_id formatting"))?;
+        text("config_client_id", &short);
     }
     let mut flag = |key: &str, value: bool| out.push((key.to_string(), Json::Bool(value)));
     flag("encrypted_credentials_exists", has_encrypted);
@@ -320,7 +336,7 @@ fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
                 credentials = Some(json);
             }
             Err(detail) => {
-                detail?;
+                detail.ok_or(Cow::Borrowed("non-interactive keychain access"))?;
                 out.push(("encryption_valid".into(), Json::Bool(false)));
                 crate::google::field(
                     &mut out,
@@ -338,7 +354,8 @@ fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
     let credentials = credentials.and_then(|s| Json::parse_exact(&s).ok());
     if let Some(creds) = &credentials {
         if let Some(id) = creds.get_str("client_id") {
-            crate::google::field(&mut out, "client_id", &short_id(id)?);
+            let short = short_id(id).ok_or(Cow::Borrowed("non-ASCII client_id formatting"))?;
+            crate::google::field(&mut out, "client_id", &short);
         }
         let token = if has_encrypted {
             creds.get_str("refresh_token").is_some()
@@ -348,8 +365,8 @@ fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
         out.push(("has_refresh_token".into(), Json::Bool(token)));
         let parts = ["client_id", "client_secret", "refresh_token"].map(|k| creds.get_str(k));
         if let [Some(id), Some(secret), Some(refresh)] = parts {
-            if !env.standard_transport() {
-                return None;
+            if let Some(var) = env.transport_setting() {
+                return Err(Cow::Owned(format!("custom proxy or CA setting ({var})")));
             }
             let body = form(&[
                 ("client_id", id),
@@ -369,7 +386,7 @@ fn status(env: &Env<'_>, dir: &Path) -> Option<CliOutput> {
             out.push(("enabled_apis".into(), Json::Array(apis)));
         }
     }
-    Some(local(
+    Ok(local(
         0,
         pretty(Json::Object(out)),
         warnings + &store.notice(),

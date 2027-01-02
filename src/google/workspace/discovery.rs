@@ -4,6 +4,7 @@ use super::report::Failure;
 use super::value::{self, Value};
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::{http, read_text, Env};
+use std::borrow::Cow;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
@@ -92,8 +93,8 @@ fn reason(status: u16) -> &'static str {
 }
 
 pub(super) enum Loading {
-    /// Leave the command to the original.
-    Original,
+    /// Leave the command to the original, with what Rush cannot handle.
+    Original(Cow<'static, str>),
     Failed(Failure),
 }
 
@@ -162,7 +163,9 @@ fn store(file: &Path, body: &[u8]) {
 /// The document for `api` and `version`, cached for a day.
 pub(super) fn load(env: &Env<'_>, dir: &Path, api: &str, version: &str) -> Result<Value, Loading> {
     if !identifier(api) || !identifier(version) {
-        return Err(Loading::Original);
+        return Err(Loading::Original(Cow::Owned(format!(
+            "API or version '{api}/{version}'"
+        ))));
     }
     let file = dir.join("cache").join(format!("{api}_{version}.json"));
     let fresh = file
@@ -170,17 +173,31 @@ pub(super) fn load(env: &Env<'_>, dir: &Path, api: &str, version: &str) -> Resul
         .and_then(|m| m.modified())
         .is_ok_and(|at| at.elapsed().unwrap_or_default() < TTL);
     if fresh {
-        return read(&read_text(&file, LIMIT as u64).ok_or(Loading::Original)?);
+        return read(
+            &read_text(&file, LIMIT as u64).ok_or(Loading::Original(Cow::Borrowed(
+                "unreadable Discovery cache file",
+            )))?,
+        );
+    }
+    if let Some(var) = env.transport_setting() {
+        return Err(Loading::Original(Cow::Owned(format!(
+            "custom proxy or CA setting ({var})"
+        ))));
     }
     let mock = Mock::from(env.get("RUSH_GWS_API_BASE"));
-    if !env.standard_transport() || matches!(mock, Mock::Refused) {
-        return Err(Loading::Original);
+    if matches!(mock, Mock::Refused) {
+        return Err(Loading::Original(Cow::Borrowed(
+            "non-loopback RUSH_GWS_API_BASE",
+        )));
     }
     let mut client =
         CurlClient::new().map_err(|e| Loading::from(Failure::Discovery(e.to_string())))?;
     let first = format!("https://www.googleapis.com/discovery/v1/apis/{api}/{version}/rest");
     let second = format!("https://{api}.googleapis.com/$discovery/rest?version={version}");
-    let route = |url: &str| mock.route(url).ok_or(Loading::Original);
+    let route = |url: &str| {
+        mock.route(url)
+            .ok_or(Loading::Original(Cow::Borrowed("Discovery URL")))
+    };
     let (mut status, mut body) = get(&mut client, &route(&first)?)?;
     if !(200..300).contains(&status) {
         (status, body) = get(&mut client, &route(&second)?)?;
@@ -192,7 +209,8 @@ pub(super) fn load(env: &Env<'_>, dir: &Path, api: &str, version: &str) -> Resul
         ))
         .into());
     }
-    let text = String::from_utf8(body).map_err(|_| Loading::Original)?;
+    let text = String::from_utf8(body)
+        .map_err(|_| Loading::Original(Cow::Borrowed("non-UTF-8 Discovery document")))?;
     let doc = read(&text)?;
     store(&file, text.as_bytes());
     Ok(doc)

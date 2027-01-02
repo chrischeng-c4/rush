@@ -6,6 +6,7 @@
 //! crates/google-workspace-cli/src/main.rs (command dispatch, `--api-version`
 //! handling and the message texts).
 use super::{read_bytes, CliOutput, Env, TRANSPORT};
+use std::borrow::Cow;
 
 mod account;
 pub(crate) mod auth;
@@ -39,7 +40,7 @@ pub(in crate::google) use execute::serve;
 impl From<Loading> for Stop {
     fn from(loading: Loading) -> Stop {
         match loading {
-            Loading::Original => Stop::Original,
+            Loading::Original(why) => Stop::Original(why),
             Loading::Failed(failure) => Stop::Failed(failure),
         }
     }
@@ -102,28 +103,36 @@ fn service_words(words: &[String], service: &str) -> Vec<String> {
     out
 }
 
+fn path_value<'a>(env: &'a Env<'_>) -> &'a str {
+    env.temp
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .or_else(|| env.vars.get("PATH").map(|v| v.val.as_str()))
+        .unwrap_or("/usr/bin:/bin")
+}
+
 /// Whether an original gws could be run in place of this one.
-fn original_installed(env: &Env<'_>) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    env.get("PATH").is_some_and(|path| {
-        path.split(':').any(|dir| {
-            std::path::Path::new(dir)
-                .join("gws")
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-    })
+fn original_installed(arg0: &str, env: &Env<'_>) -> bool {
+    if arg0.contains('/') {
+        use std::os::unix::fs::PermissionsExt;
+        return std::path::Path::new(arg0)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    }
+    crate::shell::Shell::search_path(path_value(env), "gws").is_some()
 }
 
 /// Screening responses is not done here yet.
-fn screening(env: &Env<'_>) -> bool {
+fn screening_var(env: &Env<'_>) -> Option<&'static str> {
     [
         "GOOGLE_WORKSPACE_CLI_SANITIZE_TEMPLATE",
         "GWS_SANITIZE_TEMPLATE",
         "GOOGLE_WORKSPACE_CLI_SANITIZE_MODE",
     ]
-    .iter()
-    .any(|name| env.get(name).is_some())
+    .into_iter()
+    .find(|name| env.get(name).is_some())
 }
 
 /// The words which name resources and a method: those which are neither a
@@ -145,34 +154,64 @@ fn method_words(args: &[String]) -> Vec<&str> {
     out
 }
 
-/// Whether the words alone show that the original will run this command, so
-/// that no Discovery document has to be read or fetched for it.
-fn surely_original(api: &str, args: &[String]) -> bool {
+/// What the words alone show Rush cannot handle yet, without reading Discovery.
+fn unsupported_hint(
+    alias: &str,
+    api: &str,
+    args: &[String],
+    env: &Env<'_>,
+) -> Option<Cow<'static, str>> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        return false;
+        return None;
+    }
+    let words = method_words(args);
+    // `help` asks about the words after it.
+    if words.contains(&"help") {
+        return None;
     }
     let given = |flag: &str| {
         args.iter()
             .any(|a| a.split_once('=').map_or(a.as_str(), |f| f.0) == flag)
     };
-    if ["--json", "--upload", "--sanitize"].into_iter().any(given) {
-        return true;
+    if given("--sanitize") {
+        return Some(Cow::Borrowed("--sanitize (Model Armor)"));
     }
-    let words = method_words(args);
-    // `help` asks about the words after it.
-    if words.contains(&"help") {
-        return false;
+    if let Some(var) = screening_var(env) {
+        return Some(Cow::Owned(format!("{var} (Model Armor)")));
     }
-    if words.first().is_some_and(|w| w.starts_with('+')) {
-        return !(api == "sheets" && words[0] == "+read");
+    if let Some(&helper) = words.first().filter(|w| w.starts_with('+')) {
+        if api == "sheets" && helper == "+read" {
+            return None;
+        }
+        return Some(Cow::Owned(format!("helper '{alias} {helper}'")));
     }
-    let Some((_, methods)) = writes::WRITES.iter().find(|(name, _)| *name == api) else {
-        return false;
+    if let Some((_, methods)) = writes::WRITES.iter().find(|(name, _)| *name == api) {
+        if let Some(path) = (2..=words.len()).find_map(|n| {
+            let path = words[..n].join(".");
+            methods.split(' ').any(|m| m == path).then_some(path)
+        }) {
+            return Some(Cow::Owned(format!("write method '{api}.{path}'")));
+        }
+    }
+    if given("--upload") {
+        return Some(Cow::Borrowed("--upload (media upload)"));
+    }
+    if given("--json") {
+        return Some(Cow::Borrowed("--json (request body)"));
+    }
+    None
+}
+
+/// Whether the words alone show that the original will run this command, so
+/// that no Discovery document has to be read or fetched for it.
+#[cfg(test)]
+fn surely_original(api: &str, args: &[String]) -> bool {
+    let vars = std::collections::HashMap::new();
+    let env = Env {
+        vars: &vars,
+        temp: &[],
     };
-    (2..=words.len()).any(|n| {
-        let path = words[..n].join(".");
-        methods.split(' ').any(|m| m == path)
-    })
+    unsupported_hint(api, api, args, &env).is_some()
 }
 
 /// Help text, or a usage error as gws reports it.
@@ -198,8 +237,10 @@ fn auth_command(words: &[String], env: &Env<'_>) -> Result<CliOutput, Stop> {
         }
         _ => {}
     }
-    let action = auth::parse(words).ok_or(Stop::Original)?;
-    auth::run(action, env).ok_or(Stop::Original)
+    let action = auth::parse(words).ok_or(Stop::Original(Cow::Borrowed(
+        "this `auth` subcommand or flags",
+    )))?;
+    auth::run(action, env).map_err(Stop::Original)
 }
 
 /// The method the subcommands name.
@@ -212,7 +253,12 @@ fn method<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
     at.get("methods")?.get(name)
 }
 
-fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOutput, Stop> {
+fn service_command(
+    arg0: &str,
+    words: &[String],
+    first: &str,
+    env: &Env<'_>,
+) -> Result<CliOutput, Stop> {
     let mut version = None;
     for pair in words.windows(2).filter(|w| w[0] == "--api-version") {
         version = Some(pair[1].as_str());
@@ -224,13 +270,14 @@ fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOu
     let service = surface::service(name).map_err(Failure::Validation)?;
     let version = version.or(suffix).unwrap_or(service.version);
     let args = service_words(words, first);
+    let hint = unsupported_hint(name, service.api, &args, env);
     // With no original to run it, usage errors are still reported here.
-    let handed_over = surely_original(service.api, &args)
-        || (screening(env) && !args.iter().any(|a| a == "-h" || a == "--help"));
-    if handed_over && original_installed(env) {
-        return Err(Stop::Original);
+    if let Some(reason) = hint.as_ref().filter(|_| original_installed(arg0, env)) {
+        return Err(Stop::Original(reason.clone()));
     }
-    let dir = account::config_dir(env).ok_or(Stop::Original)?;
+    let dir = account::config_dir(env).ok_or(Stop::Original(Cow::Borrowed(
+        "configuration directory (HOME is not set)",
+    )))?;
     let doc = if service.api == "workflow" {
         Value::object([
             ("name", Value::str("workflow")),
@@ -240,7 +287,18 @@ fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOu
             ),
         ])
     } else {
-        discovery::load(env, &dir, service.api, version)?
+        match discovery::load(env, &dir, service.api, version) {
+            Ok(doc) => doc,
+            Err(Loading::Original(why)) => {
+                let reason = if env.transport_setting().is_some() {
+                    why
+                } else {
+                    hint.unwrap_or(why)
+                };
+                return Err(Stop::Original(reason));
+            }
+            Err(Loading::Failed(failure)) => return Err(Stop::Failed(failure)),
+        }
     };
     let tree = surface::tree(&doc);
     let mut matches = match cli::parse(&tree, &args) {
@@ -258,13 +316,19 @@ fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOu
             Format::Json
         }),
     };
-    if matches.flag("sanitize") || screening(env) {
-        return Err(Stop::Original);
+    if matches.flag("sanitize") {
+        return Err(Stop::Original(Cow::Borrowed("--sanitize (Model Armor)")));
+    }
+    if let Some(var) = screening_var(env) {
+        return Err(Stop::Original(Cow::Owned(format!("{var} (Model Armor)"))));
     }
     if matches.path.first().is_some_and(|p| p.starts_with('+')) {
         // `+read` is `values.get` with the default printer.
         if service.api != "sheets" || matches.path != ["+read"] {
-            return Err(Stop::Original);
+            return Err(Stop::Original(Cow::Owned(format!(
+                "helper '{name} {}'",
+                matches.path[0]
+            ))));
         }
         let params = Value::object([
             (
@@ -280,15 +344,31 @@ fn service_command(words: &[String], first: &str, env: &Env<'_>) -> Result<CliOu
         matches.set("params", params.compact());
         format = Format::Json;
     }
-    let method = method(&doc, &matches.path).ok_or(Stop::Original)?;
-    if method.str_at("httpMethod") != Some("GET") || matches.flag("json") || matches.flag("upload")
-    {
-        return Err(Stop::Original);
+    let method = method(&doc, &matches.path).ok_or_else(|| {
+        Stop::Original(Cow::Owned(format!(
+            "method '{}.{}'",
+            service.api,
+            matches.path.join(".")
+        )))
+    })?;
+    let http_method = method.str_at("httpMethod").unwrap_or("unknown");
+    if http_method != "GET" {
+        return Err(Stop::Original(Cow::Owned(format!(
+            "write method '{}.{}' ({http_method})",
+            service.api,
+            matches.path.join(".")
+        ))));
+    }
+    if matches.flag("upload") {
+        return Err(Stop::Original(Cow::Borrowed("--upload (media upload)")));
+    }
+    if matches.flag("json") {
+        return Err(Stop::Original(Cow::Borrowed("--json (request body)")));
     }
     execute::run(env, &dir, &doc, method, &matches, format, warning)
 }
 
-fn run(words: &[String], env: &Env<'_>) -> Result<CliOutput, Stop> {
+fn run(arg0: &str, words: &[String], env: &Env<'_>) -> Result<CliOutput, Stop> {
     const NO_SERVICE: &str =
         "No service specified. Usage: gws <service> <resource> [sub-resource] <method> [flags]";
     if words.is_empty() {
@@ -297,7 +377,11 @@ fn run(words: &[String], env: &Env<'_>) -> Result<CliOutput, Stop> {
         return Err(Stop::Done(out));
     }
     let first = command_word(words).ok_or_else(|| Failure::Validation(NO_SERVICE.into()))?;
-    let config = || account::config_dir(env).ok_or(Stop::Original);
+    let config = || {
+        account::config_dir(env).ok_or(Stop::Original(Cow::Borrowed(
+            "configuration directory (HOME is not set)",
+        )))
+    };
     match first {
         "--help" | "-h" => Ok(super::local(0, surface::usage(), String::new())),
         "--version" | "-V" | "version" => Ok(super::local(
@@ -308,20 +392,38 @@ fn run(words: &[String], env: &Env<'_>) -> Result<CliOutput, Stop> {
         "schema" => schema::run(env, &config()?, words),
         "generate-skills" => skills::run(env, &config()?, &words[1..]),
         "auth" => auth_command(words, env),
-        _ => service_command(words, first, env),
+        _ => service_command(arg0, words, first, env),
     }
 }
 
-/// `None` leaves the command to the original.
-pub(super) fn execute(words: &[String], env: &Env<'_>) -> Option<CliOutput> {
-    let logging = ["GOOGLE_WORKSPACE_CLI_LOG", "GOOGLE_WORKSPACE_CLI_LOG_FILE"];
-    if logging.iter().any(|name| env.get(name).is_some()) || dotenv_may_apply() {
+/// Hand an unsupported form to the original when it is installed (or under
+/// `RUSH_TOOL_STRICT=1`); otherwise report why it failed instead of exit 127.
+fn hand_over(arg0: &str, env: &Env<'_>, reason: &str) -> Option<CliOutput> {
+    if env.get("RUSH_TOOL_STRICT") == Some("1") || original_installed(arg0, env) {
         return None;
     }
-    match run(words, env) {
+    Some(super::local(
+        3,
+        String::new(),
+        format!("rush: gws: {reason} is not supported natively and requires the original gws\n"),
+    ))
+}
+
+/// `None` leaves the command to the original.
+pub(super) fn execute(arg0: &str, words: &[String], env: &Env<'_>) -> Option<CliOutput> {
+    if let Some(var) = ["GOOGLE_WORKSPACE_CLI_LOG", "GOOGLE_WORKSPACE_CLI_LOG_FILE"]
+        .into_iter()
+        .find(|name| env.get(name).is_some())
+    {
+        return hand_over(arg0, env, var);
+    }
+    if dotenv_may_apply() {
+        return hand_over(arg0, env, ".env configuration");
+    }
+    match run(arg0, words, env) {
         Ok(out) | Err(Stop::Done(out)) => Some(out),
         Err(Stop::Failed(failure)) => Some(failure.output(env)),
-        Err(Stop::Original) => None,
+        Err(Stop::Original(reason)) => hand_over(arg0, env, &reason),
     }
 }
 

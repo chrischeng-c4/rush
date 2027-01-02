@@ -11,6 +11,7 @@ use super::{account, auth};
 use crate::curl_ffi::{ApiOptions, CurlClient};
 use crate::google::{rpc, CliOutput, Env};
 use crate::ipc::{Json, RPC_LIMIT};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -21,8 +22,9 @@ use std::time::Duration;
 const DOWNLOAD: usize = 256 * 1024 * 1024;
 
 pub(super) enum Stop {
-    /// Leave the command to the original. Only before anything was printed.
-    Original,
+    /// Leave the command to the original, with what Rush cannot handle.
+    /// Only before anything was printed.
+    Original(Cow<'static, str>),
     Failed(Failure),
     /// Already a complete result.
     Done(CliOutput),
@@ -480,7 +482,16 @@ pub(super) fn shown(text: String) -> String {
 }
 
 fn render(format: Format, page: &Value, first: Option<bool>) -> Result<String, Stop> {
-    format.render(page, first).map(shown).ok_or(Stop::Original)
+    let label = match format {
+        Format::Json => "json",
+        Format::Csv => "csv",
+        Format::Yaml => "yaml",
+        Format::Table => "table",
+    };
+    format
+        .render(page, first)
+        .map(shown)
+        .ok_or_else(|| Stop::Original(Cow::Owned(format!("formatting large responses as {label}"))))
 }
 
 fn save(reply: &Reply, output: Option<&Path>) -> Result<Value, Failure> {
@@ -591,8 +602,12 @@ pub(super) fn run(
         .get("output")
         .map(|p| inside_cwd(p, "--output"))
         .transpose()?;
-    if !dry_run && !env.standard_transport() {
-        return Err(Stop::Original);
+    if !dry_run {
+        if let Some(var) = env.transport_setting() {
+            return Err(Stop::Original(Cow::Owned(format!(
+                "custom proxy or CA setting ({var})"
+            ))));
+        }
     }
     // The destination is fixed by the document: check it before any token.
     if !discovery::allowed(&format!("{}{}", base(doc), template(method))) {
@@ -603,7 +618,9 @@ pub(super) fn run(
     }
     let mock = Mock::from(env.get("RUSH_GWS_API_BASE"));
     if matches!(mock, Mock::Refused) {
-        return Err(Stop::Original);
+        return Err(Stop::Original(Cow::Borrowed(
+            "non-loopback RUSH_GWS_API_BASE",
+        )));
     }
     let scope = method
         .get("scopes")
@@ -616,7 +633,7 @@ pub(super) fn run(
             Some(token)
         }
         Err(account::Failure::Missing) => None,
-        Err(account::Failure::Fallback) => return Err(Stop::Original),
+        Err(account::Failure::Fallback(why)) => return Err(Stop::Original(why)),
         Err(account::Failure::Undecryptable(before, message)) => {
             return Err(Stop::Done(auth::failure(env, before, 401, &message)))
         }
@@ -681,7 +698,9 @@ pub(super) fn run(
             Err(Unsent::Failed(e))
                 if first && (e.contains("curl error 23") || e.contains("curl error 28")) =>
             {
-                return Err(Stop::Original)
+                return Err(Stop::Original(Cow::Borrowed(
+                    "downloads larger than 256 MiB or slower than 30s",
+                )))
             }
             Err(Unsent::Failed(e)) => {
                 return Err(Failure::Internal {
@@ -714,7 +733,7 @@ pub(super) fn run(
         let out = match render(format, &json, paging.then_some(fetched == 1)) {
             Ok(out) => out,
             // Earlier pages are printed: the original would print them again.
-            Err(Stop::Original) if fetched > 1 => {
+            Err(Stop::Original(_)) if fetched > 1 => {
                 let message = "A page is too large to format";
                 return Err(Failure::Internal {
                     message: message.into(),

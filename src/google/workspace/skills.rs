@@ -179,7 +179,7 @@ impl Writer<'_> {
         } else {
             match discovery::load(env, config, entry.api, entry.version) {
                 Ok(doc) => doc,
-                Err(Loading::Original) => return Err(Stop::Original),
+                Err(Loading::Original(why)) => return Err(Stop::Original(why)),
                 Err(Loading::Failed(failure)) => {
                     let why = match failure {
                         Failure::Discovery(why) => why,

@@ -10,6 +10,7 @@ use crate::curl_ffi::CurlClient;
 use crate::google::{http, read_text, Env};
 use crate::ipc::Json;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 const USER_TOKEN_URI: &str = "https://accounts.google.com/o/oauth2/token";
@@ -140,8 +141,8 @@ fn parse_file(path: &Path) -> Option<Credential> {
 
 /// Why there is no token.
 pub(super) enum Failure {
-    /// The original can handle this call.
-    Fallback,
+    /// The original can handle this call, with why Rush did not.
+    Fallback(Cow<'static, str>),
     /// No credential of any kind is configured.
     Missing,
     /// The stored login cannot be decrypted. The original would delete it, so
@@ -151,6 +152,7 @@ pub(super) enum Failure {
 
 enum Loaded {
     Credential(Credential),
+    KeychainUnavailable,
     Undecryptable(&'static str),
 }
 
@@ -164,7 +166,7 @@ fn load(env: &Env<'_>, store: &Store<'_>) -> Option<Loaded> {
     if encrypted.exists() {
         return match store.decrypt(&std::fs::read(encrypted).ok()?) {
             Ok(plain) => parse(std::str::from_utf8(&plain).ok()?).map(Loaded::Credential),
-            Err(Error::Unavailable) => None,
+            Err(Error::Unavailable) => Some(Loaded::KeychainUnavailable),
             Err(error) => Some(Loaded::Undecryptable(error.message())),
         };
     }
@@ -355,28 +357,34 @@ pub(super) fn access_token(
         return Ok((token.to_string(), String::new()));
     }
     // A proxy or private trust store is still the original's job.
-    if !env.standard_transport() {
-        return Err(Failure::Fallback);
+    if let Some(var) = env.transport_setting() {
+        return Err(Failure::Fallback(Cow::Owned(format!(
+            "custom proxy or CA setting ({var})"
+        ))));
     }
-    let dir = config_dir(env).ok_or(Failure::Fallback)?;
+    let dir = config_dir(env).ok_or(Failure::Fallback(Cow::Borrowed(
+        "configuration directory (HOME is not set)",
+    )))?;
     let mut warnings = String::new();
     let backend = backend(env, &mut warnings);
     let store = store(env, &dir, backend);
     let loaded = load(env, &store).ok_or_else(|| {
         if configured(env, &dir) {
-            Failure::Fallback
+            Failure::Fallback(Cow::Borrowed("configured credentials"))
         } else {
             Failure::Missing
         }
     })?;
     match loaded {
+        Loaded::KeychainUnavailable => Err(Failure::Fallback(Cow::Borrowed(
+            "non-interactive keychain access",
+        ))),
         Loaded::Undecryptable(detail) => Err(Failure::Undecryptable(
             warnings + &store.notice(),
             format!("Failed to decrypt credentials: {detail}. May have been created on a different machine."),
         )),
-        Loaded::Credential(credential) => {
-            obtain(env, scope, &store, &credential, warnings).ok_or(Failure::Fallback)
-        }
+        Loaded::Credential(credential) => obtain(env, scope, &store, &credential, warnings)
+            .ok_or(Failure::Fallback(Cow::Borrowed("OAuth token refresh"))),
     }
 }
 
